@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Google Colab T4/L4/A100](https://img.shields.io/badge/Colab-Free%20T4%20%7C%20Pro%20L4%2FA100-F9AB00.svg)](notebooks/)
-[![Wiki](https://img.shields.io/badge/Docs-Wiki-informational.svg)](https://github.com/deancyl/colab-minimax-h3-studio/wiki)
+[![Docs](https://img.shields.io/badge/Docs-Wiki%20%26%20Guides-informational.svg)](docs/wiki/Home.md)
 
 **基于 Google Colab 的 MiniMax-H3 四维防漂移连贯长片工作室** — 一体化提供 **Windows 独立桌面客户端**、**Colab 一键运行 Notebook (`.ipynb`)** 与 **AI Agent Skill (`SKILL.md`)**。
 
@@ -102,14 +102,14 @@ cd desktop-studio
 
 ## 完整 Wiki 文档
 
-更深入的原理与排障手册已同步整理至 **[GitHub Wiki](https://github.com/deancyl/colab-minimax-h3-studio/wiki)**：
+更深入的原理与排障手册已收录于 **[`docs/wiki/`](docs/wiki/Home.md)**（并同步提供 GitHub Wiki 源文档）：
 
-- [🏠 Wiki 首页与组件选型](https://github.com/deancyl/colab-minimax-h3-studio/wiki)
-- [🎬 四维防漂移连贯长片架构 (FL2VA → Ref2VA)](https://github.com/deancyl/colab-minimax-h3-studio/wiki/Architecture-4D-Ref2VA)
-- [⚡ 多账号算力池、错峰竞速与容灾接力](https://github.com/deancyl/colab-minimax-h3-studio/wiki/Multi-Account-Pool-and-Failover)
-- [☁️ Google Drive 共享缓存与真断点续传](https://github.com/deancyl/colab-minimax-h3-studio/wiki/Google-Drive-Cache-and-Resume)
-- [🚀 快速部署、便携外发与 Agent Skill 导入](https://github.com/deancyl/colab-minimax-h3-studio/wiki/Quick-Start-and-Portable-Deploy)
-- [🛠️ 常见报错排障与避坑指南 (FAQ)](https://github.com/deancyl/colab-minimax-h3-studio/wiki/Troubleshooting-and-FAQ)
+- [🏠 Wiki 首页与组件选型](docs/wiki/Home.md)
+- [🎬 四维防漂移连贯长片架构 (FL2VA → Ref2VA)](docs/wiki/Architecture-4D-Ref2VA.md)
+- [⚡ 多账号算力池、错峰竞速与容灾接力](docs/wiki/Multi-Account-Pool-and-Failover.md)
+- [☁️ Google Drive 共享缓存与真断点续传](docs/wiki/Google-Drive-Cache-and-Resume.md)
+- [🚀 快速部署、便携外发与 Agent Skill 导入](docs/wiki/Quick-Start-and-Portable-Deploy.md)
+- [🛠️ 常见报错排障与避坑指南 (FAQ)](docs/wiki/Troubleshooting-and-FAQ.md)
 
 ---
 
