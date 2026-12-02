@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Local runtime state, credentials, browser profiles & generated media
+desktop-studio/data/
+desktop-studio/logs/
+desktop-studio/dist/
+desktop-studio/vendor/colab-bridge/data/
+desktop-studio/vendor/colab-bridge/logs/
+*.pid
+*.log
+*.mp4
+*.wav
+*.tmp
+*.corrupted.*
+.drive_*_auth.json
+tokens.json
+accounts.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
