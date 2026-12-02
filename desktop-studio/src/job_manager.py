@@ -24,10 +24,13 @@ try:
     from .remote_worker import DURATION_MAP, PRESET_MAP, TEMPLATES, guard_prompt_text
     from .video_media import (
         convert_audio_to_wav32k,
+        extract_best_tail_frame,
         extract_last_frame,
+        extract_mid_reference_frame,
         extract_preview_frames,
         merge_acts_seamless,
         probe_media,
+        select_best_anchor_frame,
         slice_audio_wav,
     )
 except (ImportError, ValueError):
@@ -35,10 +38,13 @@ except (ImportError, ValueError):
     from remote_worker import DURATION_MAP, PRESET_MAP, TEMPLATES, guard_prompt_text
     from video_media import (
         convert_audio_to_wav32k,
+        extract_best_tail_frame,
         extract_last_frame,
+        extract_mid_reference_frame,
         extract_preview_frames,
         merge_acts_seamless,
         probe_media,
+        select_best_anchor_frame,
         slice_audio_wav,
     )
 
@@ -163,9 +169,37 @@ def _is_failover_error(err_text: str, code: str = "") -> bool:
     markers = (
         "503", "502", "504", "429", "412", "404", "rate_limit", "too many", "toomanyassignments",
         "service unavailable", "connection was lost", "sessionnotfound", "not longer active",
-        "no longer active", "rpc_timeout", "proxy", "unavail", "quota", "timeout", "oom", "outofmemory",
+        "no longer active", "rpc_timeout", "proxy", "unavail", "quota", "timeout", "timed out",
+        "oom", "outofmemory", "sslerror", "ssleoferror", "unexpected_eof_while_reading",
+        "eof occurred in violation of protocol", "max retries exceeded", "connection aborted",
+        "connection reset", "remotedisconnected", "broken pipe", "httpsconnectionpool",
+        "connectionerror", "chunkedencodingerror", "protocolerror", "incompleteread",
+        "no space left", "localentrynotfounderror", "hf_hub", "killed",
     )
     return any(m in low or m in c.lower() for m in markers)
+
+
+def _is_non_retryable_remote_error(err_text: str, code: str = "") -> bool:
+    """Detect deterministic config/syntax/auth/budget errors that must fail fast instead of burning retries/CCU."""
+    low = (err_text or "").lower()
+    c_low = (code or "").lower()
+    if any(
+        tok in low or tok in c_low
+        for tok in (
+            "multi_prompts_gen_type",
+            "syntaxerror",
+            "invalid_hardware",
+            "no_gpu",
+            "止损红线",
+            "授权失效",
+            "最长守望时长",
+            "need_auth",
+            "invalid_grant",
+            "不支持的",
+        )
+    ):
+        return True
+    return False
 
 
 def _classify_acquire_error(err_text: str, code: str = "") -> str:
@@ -204,6 +238,9 @@ class H3JobManager:
         t4_stagger_sec: float = 1.5,
         t4_quota_cooldown_sec: float = 600.0,
         t4_too_many_cooldown_sec: float = 180.0,
+        pro_assign_retry_delays_sec: Optional[Sequence[float]] = None,
+        pro_goal_wait_schedule_sec: Optional[Sequence[float]] = None,
+        drive_upload_poll_sec: float = 12.0,
         remote_worker_path: Optional[Path] = None,
         drive_quota_projects: Optional[Dict[str, str]] = None,
         on_quota_projects_updated: Optional[Callable[[Dict[str, str]], None]] = None,
@@ -217,10 +254,27 @@ class H3JobManager:
         self.heartbeat_interval_sec = max(0.05, float(heartbeat_interval_sec))
         self.free_wait_keepalive_max_sec = max(0.2, float(free_wait_keepalive_max_sec))
         self.pro_audition_idle_stop_sec = max(0.2, float(pro_audition_idle_stop_sec))
-        self.t4_retry_schedule_sec = tuple(float(x) for x in (t4_retry_schedule_sec or (15.0, 25.0, 40.0, 55.0)))
+        self.t4_retry_schedule_sec = tuple(float(x) for x in (t4_retry_schedule_sec or (4.0, 6.0, 9.0, 12.0)))
         self.t4_stagger_sec = max(0.0, float(t4_stagger_sec))
         self.t4_quota_cooldown_sec = max(0.05, float(t4_quota_cooldown_sec))
         self.t4_too_many_cooldown_sec = max(0.05, float(t4_too_many_cooldown_sec))
+        self.pro_assign_retry_delays_sec = tuple(
+            max(0.0, float(x))
+            for x in (
+                pro_assign_retry_delays_sec
+                if pro_assign_retry_delays_sec is not None
+                else (8.0, 12.0, 18.0, 25.0)
+            )
+        )
+        self.pro_goal_wait_schedule_sec = tuple(
+            max(0.02, float(x))
+            for x in (
+                pro_goal_wait_schedule_sec
+                if pro_goal_wait_schedule_sec is not None
+                else (15.0, 25.0, 45.0, 75.0, 90.0)
+            )
+        )
+        self.drive_upload_poll_sec = max(0.02, float(drive_upload_poll_sec))
         self.remote_worker_path = (
             Path(remote_worker_path).resolve()
             if remote_worker_path
@@ -253,9 +307,19 @@ class H3JobManager:
             if not isinstance(data, dict) or not data.get("job_id"):
                 continue
             jid = str(data["job_id"])
-            if data.get("state") in {"running", "queued", "waiting_gpu"}:
+            is_interrupted_live = data.get("state") in {"running", "queued", "waiting_gpu"}
+            is_interrupted_goal_anchor = (
+                bool(data.get("goal_mode"))
+                and bool(data.get("goal_auto_anchor", True))
+                and data.get("state") == "awaiting_anchor"
+            )
+            if is_interrupted_live or is_interrupted_goal_anchor:
                 data["state"] = "paused"
-                data["status_text"] = "检测到上次任务中断，点击恢复可从断点续拍"
+                if data.get("goal_mode"):
+                    data["auto_resume_pending"] = True
+                    data["status_text"] = "检测到上次挂机任务因重启/断电中断，已就绪自动断点续拍"
+                else:
+                    data["status_text"] = "检测到上次任务中断，点击恢复可从断点续拍"
                 atomic_write_json(jf, data)
             self._jobs[jid] = data
 
@@ -320,8 +384,9 @@ class H3JobManager:
         *,
         check_remote: bool = True,
         exclude_job_id: str = "",
+        include_any_active_job: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Detect active local jobs or blocking remote runtimes on the selected accounts."""
+        """Detect active local jobs (account-overlapping or global) and blocking remote runtimes."""
         target_set = {str(a).strip() for a in accounts if str(a).strip()}
         if not target_set:
             return []
@@ -340,25 +405,36 @@ class H3JobManager:
                 rt_sess = str(rt.get("session_name") or "") if isinstance(rt, dict) else ""
                 job_accts = [str(a) for a in (j.get("accounts") or [])]
 
-                matched_acct = ""
-                if rt_acct and rt_acct in target_set:
-                    matched_acct = rt_acct
-                elif not rt_acct:
-                    overlap = [a for a in job_accts if a in target_set]
-                    if overlap:
-                        matched_acct = overlap[0]
-                else:
-                    overlap = [a for a in job_accts if a in target_set]
-                    if overlap and (len(job_accts) == 1 or len(target_set) == 1 or target_set.issubset(set(job_accts))):
-                        matched_acct = overlap[0]
+                overlap = [a for a in job_accts if a in target_set]
+                rt_overlap = bool(rt_acct and rt_acct in target_set)
 
-                if matched_acct:
+                if rt_overlap or overlap:
+                    matched_acct = rt_acct if rt_overlap else overlap[0]
                     key = ("job", str(j["job_id"]), matched_acct)
                     if key not in seen_keys:
                         seen_keys.add(key)
                         conflicts.append({
                             "kind": "local_job",
+                            "account_overlap": True,
                             "account": matched_acct,
+                            "accounts": job_accts,
+                            "job_id": str(j["job_id"]),
+                            "title": str(j.get("title") or j["job_id"]),
+                            "state": str(j.get("state") or ""),
+                            "session_name": rt_sess,
+                            "managed": True,
+                            "hardware": str(j.get("gpu") or "T4"),
+                        })
+                elif include_any_active_job:
+                    primary_acct = rt_acct or (job_accts[0] if job_accts else "当前任务")
+                    key = ("global_job", str(j["job_id"]))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        conflicts.append({
+                            "kind": "global_active_job",
+                            "account_overlap": False,
+                            "account": primary_acct,
+                            "accounts": job_accts,
                             "job_id": str(j["job_id"]),
                             "title": str(j.get("title") or j["job_id"]),
                             "state": str(j.get("state") or ""),
@@ -378,7 +454,7 @@ class H3JobManager:
                         if a_name in target_set:
                             remote_by_acc.setdefault(a_name, []).append(item)
 
-            local_covered = {c["account"] for c in conflicts}
+            local_covered = {c["account"] for c in conflicts if c.get("account_overlap")}
             if target_set.issubset(set(remote_by_acc.keys()) | local_covered):
                 for a_name, rts in remote_by_acc.items():
                     for item in rts:
@@ -391,6 +467,7 @@ class H3JobManager:
                             seen_keys.add(key)
                             conflicts.append({
                                 "kind": "remote_runtime",
+                                "account_overlap": True,
                                 "account": a_name,
                                 "job_id": "",
                                 "title": "在线 Colab 运行时" if managed else "网页端 Colab 实例",
@@ -508,6 +585,11 @@ class H3JobManager:
         drive_cache_account: str = "auto",
         drive_check_updates: bool = True,
         force_interrupt: bool = False,
+        allow_parallel: bool = False,
+        goal_mode: bool = False,
+        goal_auto_anchor: bool = True,
+        goal_max_hours: float = 6.0,
+        goal_min_ccu_guard: float = 15.0,
         user_ref: Optional[Tuple[str, bytes]] = None,
         user_bgm: Optional[Tuple[str, bytes]] = None,
     ) -> Dict[str, Any]:
@@ -521,6 +603,8 @@ class H3JobManager:
         policy_clean = (wait_policy or "balanced_15m").strip().lower()
         if policy_clean not in WAIT_POLICY_MAP:
             policy_clean = "balanced_15m"
+        if bool(goal_mode) and validated["mode"] == "free":
+            policy_clean = "persistent"
         aud_preset_clean = (audition_preset or "balanced").strip().lower()
         if aud_preset_clean not in {"balanced", "speed"}:
             aud_preset_clean = "balanced"
@@ -547,21 +631,45 @@ class H3JobManager:
         if skip_audition and not has_ref:
             raise ValueError("仅当上传了「主角定妆图」时才可跳过 5 秒试镜直接连拍。")
 
-        conflicts = self.find_account_conflicts(validated["accounts"], check_remote=True)
+        conflicts = self.find_account_conflicts(
+            validated["accounts"],
+            check_remote=True,
+            include_any_active_job=True,
+        )
         handoff_rt: Optional[Dict[str, Any]] = None
         if conflicts:
-            if not force_interrupt:
+            has_hard_overlap = any(c.get("account_overlap", True) for c in conflicts)
+            has_local_overlap = any(
+                c.get("account_overlap", True) and c.get("kind") == "local_job" for c in conflicts
+            )
+            if force_interrupt and allow_parallel and not has_local_overlap:
+                overlapping_only = [c for c in conflicts if c.get("account_overlap", True)]
+                handoff_rt = (
+                    self._interrupt_conflicting_work(
+                        overlapping_only,
+                        target_mode=validated["mode"],
+                        target_gpu=validated["gpu"],
+                    )
+                    if overlapping_only
+                    else None
+                )
+            elif force_interrupt:
+                handoff_rt = self._interrupt_conflicting_work(
+                    conflicts,
+                    target_mode=validated["mode"],
+                    target_gpu=validated["gpu"],
+                )
+            elif allow_parallel and not has_hard_overlap:
+                handoff_rt = None
+            else:
                 first = conflicts[0]
                 desc = f"{first['account']}（{first['title']}）"
-                raise AccountConflictError(
-                    f"账号 {desc} 当前有进行中任务或已占用 Colab 实例，直接新建会触发 412 冲突；确认打断并接管后将停止旧任务再执行。",
-                    conflicts=conflicts,
+                msg = (
+                    f"账号 {desc} 当前有进行中任务或已占用 Colab 实例，直接新建会互抢算力并触发 412 冲突；请确认是否打断旧任务再执行。"
+                    if has_hard_overlap
+                    else f"当前已有任务「{first['title']}」正在处理中（{first['account']}），同时启动新任务可能竞争网盘与本机资源，请二次确认。"
                 )
-            handoff_rt = self._interrupt_conflicting_work(
-                conflicts,
-                target_mode=validated["mode"],
-                target_gpu=validated["gpu"],
-            )
+                raise AccountConflictError(msg, conflicts=conflicts)
 
         dur_cfg = DURATION_MAP[dur_key]
         plan_acts, plan_frames, is_micro_720p = self._resolve_act_plan(
@@ -609,6 +717,17 @@ class H3JobManager:
             for i in range(1, plan_acts + 1)
         ]
 
+        _preset_cfg = PRESET_MAP[preset_key]
+        _gpu_up = str(validated["gpu"]).upper()
+        _is_a100_class = validated["mode"] == "pro" and _gpu_up in {"A100", "H100", "G4"}
+        _is_l4_pro = validated["mode"] == "pro" and _gpu_up == "L4"
+        if _is_a100_class:
+            _resolved_preset_label = str(_preset_cfg.get("a100_label") or _preset_cfg["label"])
+        elif _is_l4_pro:
+            _resolved_preset_label = str(_preset_cfg.get("l4_label") or _preset_cfg["label"])
+        else:
+            _resolved_preset_label = str(_preset_cfg["label"])
+
         job: Dict[str, Any] = {
             "job_id": job_id,
             "title": safe_title,
@@ -632,7 +751,7 @@ class H3JobManager:
             "frames_per_act": plan_frames,
             "micro_720p_sliced": is_micro_720p,
             "preset_key": preset_key,
-            "preset_label": PRESET_MAP[preset_key]["label"],
+            "preset_label": _resolved_preset_label,
             "audition_preset": aud_preset_clean,
             "auto_preview": bool(auto_preview),
             "drive_cache": bool(drive_cache),
@@ -660,6 +779,17 @@ class H3JobManager:
             "keepalive": {"active": False, "count": 0, "last_at": ""},
             "pro_countdown_sec": 0,
             "wait_policy": policy_clean,
+            "goal_mode": bool(goal_mode),
+            "goal_auto_anchor": bool(goal_auto_anchor),
+            "goal_max_hours": max(0.0, float(goal_max_hours)),
+            "goal_min_ccu_guard": max(0.0, float(goal_min_ccu_guard)),
+            "auto_resume_pending": False,
+            "goal_stats": {
+                "recoveries": 0,
+                "gpu_wait_rounds": 0,
+                "last_interrupt_reason": "",
+                "started_at": time.strftime("%Y-%m-%d %H:%M:%S") if goal_mode else "",
+            },
             "gpu_wait": {"round": 0, "attempts": 0, "next_retry_sec": 0, "last_reason": ""},
             "logs": [],
             "error": "",
@@ -673,9 +803,10 @@ class H3JobManager:
         if hit_warn:
             self._log(job_id, "⚠️ 文案含易触发动物幻觉词汇，已自动注入防动物约束。")
         if is_micro_720p:
+            per_act_hint = "~23–26 分钟" if preset_key == "quality" else "~12–14 分钟"
             self._log(
                 job_id,
-                f"🛡️ Free T4 720p 防回收保护已启用：自动拆分为 {plan_acts} 段 × 5 秒微幕（每段约 28 分钟即落盘并同步 Drive 断点）。",
+                f"🛡️ Free T4 防超时保护已启用：自动拆分为 {plan_acts} 段 × 5 秒短幕（每段约 {per_act_hint} 即落盘并同步网盘断点）。",
             )
         if handoff_rt:
             self._log(job_id, f"🔄 已打断前序任务并接管账号 {handoff_rt['account']} 的热 T4 实例（{handoff_rt['session_name']}），免重新排卡直连。")
@@ -909,19 +1040,29 @@ class H3JobManager:
             if rev is not None:
                 rev.set()
             job["state"] = "cancelled"
+            job["auto_resume_pending"] = False
             job["gpu_wait"] = {"round": 0, "attempts": 0, "next_retry_sec": 0, "last_reason": ""}
-            job["status_text"] = "已请求取消任务"
+            job["status_text"] = "已手动中止挂机并释放算力" if job.get("goal_mode") else "已请求取消任务"
             self._save_job_locked(job)
         self._stop_anchor_watcher(job_id)
         if (self._jobs.get(job_id) or {}).get("mode") == "pro":
             self._stop_all_pro_sessions_for_job(job_id)
         return True
 
+    def dismiss_auto_resume(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return False
+            job["auto_resume_pending"] = False
+            self._save_job_locked(job)
+            return True
+
     @staticmethod
     def _resolve_act_plan(mode: str, preset_key: str, dur_cfg: Dict[str, Any]) -> Tuple[int, int, bool]:
-        """Slice Free T4 720p (>5s) into 5s (124f) micro-acts (~28m each) to survive ~100m VM recycle."""
+        """Slice Free T4 heavy presets (quality 720p / quality_480p 8-step+2xSR, >5s) into 5s (124f) micro-acts to avoid 60m VM recycle."""
         secs = int(dur_cfg["seconds"])
-        if mode == "free" and preset_key == "quality" and secs > 5:
+        if mode == "free" and preset_key in {"quality", "quality_480p"} and secs > 5:
             return max(1, secs // 5), 124, True
         return int(dur_cfg["acts"]), int(dur_cfg["frames_per_act"]), False
 
@@ -935,6 +1076,12 @@ class H3JobManager:
         drive_cache_account: Optional[str] = None,
         drive_check_updates: Optional[bool] = None,
         wait_policy: Optional[str] = None,
+        force_interrupt: bool = False,
+        allow_parallel: bool = False,
+        goal_mode: Optional[bool] = None,
+        goal_auto_anchor: Optional[bool] = None,
+        goal_max_hours: Optional[float] = None,
+        goal_min_ccu_guard: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -969,13 +1116,26 @@ class H3JobManager:
             validated["accounts"],
             check_remote=False,
             exclude_job_id=job_id,
+            include_any_active_job=True,
         )
         if local_conflicts:
-            first = local_conflicts[0]
-            raise AccountConflictError(
-                f"账号 {first['account']} 当前正被其他运行中任务（{first['title']}）占用，请先停止该任务再断点续拍。",
-                conflicts=local_conflicts,
-            )
+            has_hard_overlap = any(c.get("account_overlap", True) for c in local_conflicts)
+            if force_interrupt:
+                self._interrupt_conflicting_work(
+                    local_conflicts,
+                    target_mode=mode_s,
+                    target_gpu=str(job.get("gpu") or "T4"),
+                )
+            elif allow_parallel and not has_hard_overlap:
+                pass
+            else:
+                first = local_conflicts[0]
+                msg = (
+                    f"账号 {first['account']} 当前正被任务「{first['title']}」占用，直接断点续拍会互抢算力；请确认是否停止旧任务后再续拍。"
+                    if has_hard_overlap
+                    else f"当前已有任务「{first['title']}」正在处理中（{first['account']}），同时断点续拍可能竞争资源，请二次确认。"
+                )
+                raise AccountConflictError(msg, conflicts=local_conflicts)
 
         upgraded_micro = False
         with self._lock:
@@ -1000,6 +1160,17 @@ class H3JobManager:
                 job["drive_check_updates"] = bool(drive_check_updates)
             if wait_policy is not None and str(wait_policy).strip().lower() in WAIT_POLICY_MAP:
                 job["wait_policy"] = str(wait_policy).strip().lower()
+            if goal_mode is not None:
+                job["goal_mode"] = bool(goal_mode)
+            if goal_auto_anchor is not None:
+                job["goal_auto_anchor"] = bool(goal_auto_anchor)
+            if goal_max_hours is not None:
+                job["goal_max_hours"] = max(0.0, float(goal_max_hours))
+            if goal_min_ccu_guard is not None:
+                job["goal_min_ccu_guard"] = max(0.0, float(goal_min_ccu_guard))
+            if job.get("goal_mode") and mode_s == "free":
+                job["wait_policy"] = "persistent"
+            job["auto_resume_pending"] = False
 
             phase = str(job.get("phase") or "audition")
             if phase == "audition" and job.get("anchor_ref_path") and Path(str(job["anchor_ref_path"])).is_file():
@@ -1291,12 +1462,17 @@ class H3JobManager:
             return "", ""
 
         drive_acct = str(ctx.get("account") or cache_account)
+        allow_ckpt_cache = bool(ctx.get("allow_ckpt_cache", True))
+        storage_tier = str(ctx.get("storage_tier") or ("full_cache" if allow_ckpt_cache else "checkpoint_only"))
         auth_payload = {
             "access_token": str(ctx["access_token"]),
             "quota_project_id": str(ctx.get("quota_project_id") or ""),
             "root_folder_id": str(ctx.get("root_folder_id") or ""),
             "ckpts_folder_id": str(ctx.get("ckpts_folder_id") or ""),
             "jobs_folder_id": str(ctx.get("jobs_folder_id") or ""),
+            "allow_ckpt_cache": allow_ckpt_cache,
+            "storage_tier": storage_tier,
+            "storage_free_gb": float(ctx.get("storage_free_gb") or 0.0),
             "job_id": job_id,
             "step_tag": step_tag,
         }
@@ -1319,6 +1495,7 @@ class H3JobManager:
             )
             free_gb = ctx.get("storage_free_gb")
             free_txt = f"（剩余 {free_gb} GB）" if free_gb else ""
+            tier_txt = "模型缓存+分幕断点" if allow_ckpt_cache else "轻量断点模式（<60GB 禁传 14GB 模型防爆 Gmail）"
             if drive_acct and drive_acct != "auto":
                 with self._lock:
                     j_res = self._jobs.get(job_id)
@@ -1328,7 +1505,7 @@ class H3JobManager:
                 if callable(self._on_drive_account_resolved):
                     with contextlib.suppress(Exception):
                         self._on_drive_account_resolved(drive_acct)
-            self._log(job_id, f"☁️ 已挂载 Google Drive 模型缓存账号：{drive_acct}{free_txt}")
+            self._log(job_id, f"☁️ 已挂载 Google Drive 存储仓：{drive_acct}{free_txt} · {tier_txt}")
             return f"/{remote_auth_rel}", drive_acct
         except Exception as exc:
             self._log(job_id, f"ℹ️ 注入 Drive 缓存令牌失败（回退 HuggingFace）：{str(exc)[:100]}")
@@ -1337,6 +1514,176 @@ class H3JobManager:
             with contextlib.suppress(OSError):
                 if tmp_auth.exists():
                     tmp_auth.unlink()
+
+    @staticmethod
+    def _validate_clip_integrity(
+        mp4_path: Path,
+        probe_frame_path: Path,
+        *,
+        min_duration: float = 2.0,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Verify MP4 is readable by ffprobe AND its tail frame genuinely decodes (catches truncated/corrupted files)."""
+        info = probe_media(mp4_path)
+        if not (info.get("ok") and float(info.get("duration") or 0.0) > min_duration):
+            return False, info
+        try:
+            probe_frame_path.parent.mkdir(parents=True, exist_ok=True)
+            extract_last_frame(mp4_path, probe_frame_path)
+            if not probe_frame_path.is_file() or probe_frame_path.stat().st_size < 128:
+                return False, info
+            return True, info
+        except Exception:
+            return False, info
+
+    def _sync_local_file_to_drive(
+        self,
+        *,
+        job_id: str,
+        filename: str,
+        local_path: Path,
+        cache_account: str,
+        fallback_accounts: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """Complementary local->Drive sync (idempotent MD5 check; protects checkpoints if Colab VM died early)."""
+        if not local_path.is_file() or not hasattr(self.adapter, "prepare_drive_cache") or not hasattr(self.adapter, "upload_drive_job_file"):
+            return False
+        with self._lock:
+            qp_snapshot = dict(self._drive_quota_projects)
+            pref_snapshot = self._drive_cache_preferred
+        cand = str(cache_account or "auto").strip() or "auto"
+        if cand == "auto" and fallback_accounts:
+            for fb in fallback_accounts:
+                if fb and fb != "auto":
+                    cand = str(fb)
+                    break
+        try:
+            ctx = self.adapter.prepare_drive_cache(
+                account=cand,
+                preferred_account=pref_snapshot,
+                cached_quota_projects=qp_snapshot,
+                include_token=False,
+                auto_enable=True,
+            )
+            if not isinstance(ctx, dict) or not ctx.get("enabled") or not ctx.get("jobs_folder_id"):
+                return False
+            free_gb = float(ctx.get("storage_free_gb") or 0.0)
+            total_gb = float(ctx.get("storage_total_gb") or 0.0)
+            if total_gb > 0.0 and free_gb < 2.0:
+                return False
+            resolved = str(ctx.get("account") or "")
+            if not resolved:
+                return False
+            res = self.adapter.upload_drive_job_file(
+                account=resolved,
+                quota_project_id=str(ctx.get("quota_project_id") or ""),
+                jobs_folder_id=str(ctx["jobs_folder_id"]),
+                job_id=job_id,
+                filename=filename,
+                local_path=str(local_path),
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                with self._lock:
+                    j_u = self._jobs.get(job_id)
+                    if j_u is not None and not j_u.get("drive_cache_resolved_account"):
+                        j_u["drive_cache_resolved_account"] = resolved
+                        self._save_job_locked(j_u)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _sync_job_manifest_to_drive(self, job_id: str) -> None:
+        job = self.get_job(job_id)
+        if not job or not job.get("drive_cache"):
+            return
+        manifest_path = self.jobs_dir / job_id / "manifest.json"
+        manifest = {
+            "job_id": job.get("job_id"),
+            "title": job.get("title"),
+            "mode": job.get("mode"),
+            "gpu": job.get("gpu"),
+            "duration_sec": job.get("duration_sec"),
+            "num_acts": job.get("num_acts"),
+            "frames_per_act": job.get("frames_per_act"),
+            "preset_key": job.get("preset_key"),
+            "audition_preset": job.get("audition_preset"),
+            "scene_lock": job.get("scene_lock"),
+            "acts_prompt": job.get("acts_prompt"),
+            "soundscape": job.get("soundscape"),
+            "seed": job.get("seed"),
+            "phase": job.get("phase"),
+            "anchor_choice": job.get("anchor_choice"),
+            "acts": [
+                {
+                    "act_index": a.get("act_index"),
+                    "status": a.get("status"),
+                    "duration_sec": a.get("duration_sec"),
+                }
+                for a in (job.get("acts") or [])
+            ],
+            "updated_at": job.get("updated_at"),
+        }
+        try:
+            atomic_write_json(manifest_path, manifest)
+            self._sync_local_file_to_drive(
+                job_id=job_id,
+                filename="manifest.json",
+                local_path=manifest_path,
+                cache_account=str(job.get("drive_cache_account") or "auto"),
+                fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+            )
+        except Exception:
+            pass
+
+    def _try_resume_file_from_drive(
+        self,
+        *,
+        job_id: str,
+        filename: str,
+        local_path: Path,
+        cache_account: str,
+        fallback_accounts: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """Download a job support file (e.g. anchor_ref.png) from Google Drive jobs/<job_id>/<filename>."""
+        if not hasattr(self.adapter, "prepare_drive_cache") or not hasattr(self.adapter, "download_drive_job_file"):
+            return False
+        with self._lock:
+            qp_snapshot = dict(self._drive_quota_projects)
+            pref_snapshot = self._drive_cache_preferred
+        probe_list: List[str] = [str(cache_account or "auto").strip() or "auto"]
+        for fb in (fallback_accounts or []):
+            clean_fb = str(fb or "").strip()
+            if clean_fb and clean_fb != "auto" and clean_fb not in probe_list:
+                probe_list.append(clean_fb)
+        tried_resolved: set = set()
+        for cand_acct in probe_list:
+            try:
+                ctx = self.adapter.prepare_drive_cache(
+                    account=cand_acct,
+                    preferred_account=pref_snapshot,
+                    cached_quota_projects=qp_snapshot,
+                    include_token=False,
+                    auto_enable=True,
+                )
+                if not isinstance(ctx, dict) or not ctx.get("enabled") or not ctx.get("jobs_folder_id"):
+                    continue
+                resolved = str(ctx.get("account") or "")
+                if not resolved or resolved in tried_resolved:
+                    continue
+                tried_resolved.add(resolved)
+                res = self.adapter.download_drive_job_file(
+                    account=resolved,
+                    quota_project_id=str(ctx.get("quota_project_id") or ""),
+                    jobs_folder_id=str(ctx["jobs_folder_id"]),
+                    job_id=job_id,
+                    filename=filename,
+                    local_path=str(local_path),
+                )
+                if isinstance(res, dict) and res.get("ok") and res.get("found") and local_path.is_file() and local_path.stat().st_size > 128:
+                    return True
+            except Exception:
+                continue
+        return False
 
     def _try_resume_clip_from_drive(
         self,
@@ -1383,8 +1730,12 @@ class H3JobManager:
                     local_path=str(local_out_mp4),
                 )
                 if isinstance(res, dict) and res.get("ok") and res.get("found") and local_out_mp4.is_file():
-                    info = probe_media(local_out_mp4)
-                    if info["ok"] and info["duration"] > 2.0:
+                    probe_png = local_out_mp4.parent / f".{step_tag}_verify_last.png"
+                    ok_clip, _ = self._validate_clip_integrity(local_out_mp4, probe_png)
+                    with contextlib.suppress(OSError):
+                        if probe_png.exists():
+                            probe_png.unlink()
+                    if ok_clip:
                         return True
             except Exception as exc:
                 self._log(job_id, f"ℹ️ 检查 Drive 云端断点 ({step_tag}/{cand_acct}) 跳过：{str(exc)[:100]}")
@@ -1425,24 +1776,111 @@ class H3JobManager:
                 self._save_job_locked(j_st)
         self._log(job_id, f"☁️ 正在检查并回写新模型与断点产物至 Google Drive（{drive_acct}）...")
         remote_out_abs = f"/{remote_base}/output.mp4"
-        sync_code = (
-            "import subprocess, sys\n"
-            f"p = subprocess.run(['/usr/bin/python3', '-u', '/content/h3_bin/remote_worker.py', "
-            f"'--sync-drive-upload', '--drive-auth', {remote_auth_abs!r}, '--job-output', {remote_out_abs!r}], "
-            "capture_output=True, text=True)\n"
-            "out = (p.stdout or '').strip().splitlines()\n"
-            "print(out[-1] if out else ('{\"ok\": false, \"error\": ' + repr((p.stderr or '')[-200:]) + '}'))\n"
+        remote_status_abs = f"/{remote_base}/drive_upload_status.json"
+        remote_log_abs = f"/{remote_base}/drive_upload.log"
+        launch_code = (
+            "import pathlib, subprocess\n"
+            f"st_p = pathlib.Path({remote_status_abs!r})\n"
+            "st_p.unlink(missing_ok=True)\n"
+            f"log_f = open({remote_log_abs!r}, 'w', encoding='utf-8')\n"
+            f"proc = subprocess.Popen(['/usr/bin/python3', '-u', '/content/h3_bin/remote_worker.py', "
+            f"'--sync-drive-upload', '--drive-auth', {remote_auth_abs!r}, '--job-output', {remote_out_abs!r}, "
+            f"'--status', {remote_status_abs!r}], stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)\n"
+            "print(f'LAUNCHED:{proc.pid}')\n"
         )
         try:
-            res = self.adapter.exec_code(
+            launch_res = self.adapter.exec_code(
                 account=acct,
                 session_name=sess,
-                code=sync_code,
+                code=launch_code,
                 auto_create=False,
-                timeout_sec=600.0,
+                timeout_sec=60.0,
             )
-            stdout = str((res or {}).get("stdout") or "").strip()
-            info = json.loads(stdout.splitlines()[-1]) if stdout else {}
+            launch_out = str((launch_res or {}).get("stdout") or "").strip()
+            info: Dict[str, Any] = {}
+            pid = 0
+            if launch_out:
+                last_line = launch_out.splitlines()[-1].strip()
+                if last_line.startswith("LAUNCHED:"):
+                    with contextlib.suppress(ValueError):
+                        pid = int(last_line.split(":", 1)[1].strip())
+                else:
+                    with contextlib.suppress(Exception):
+                        parsed = json.loads(last_line)
+                        if isinstance(parsed, dict) and "ok" in parsed:
+                            info = parsed
+
+            if not info and pid > 0:
+                poll_code = (
+                    "import json, os, pathlib\n"
+                    f"st_p = pathlib.Path({remote_status_abs!r})\n"
+                    "alive = False\n"
+                    f"try:\n    os.kill({pid}, 0)\n    alive = True\nexcept OSError:\n    alive = False\n"
+                    "st = {}\n"
+                    "if st_p.is_file():\n"
+                    "    try:\n        st = json.loads(st_p.read_text(encoding='utf-8-sig'))\n"
+                    "    except Exception:\n        st = {}\n"
+                    "print(json.dumps({'alive': alive, 'status': st}, ensure_ascii=False))\n"
+                )
+                deadline = time.monotonic() + 900.0
+                last_prog_sig = ""
+                while time.monotonic() < deadline:
+                    if cancel_ev.is_set() or self._shutting_down:
+                        return
+                    if cancel_ev.wait(self.drive_upload_poll_sec):
+                        return
+                    p_res = self.adapter.exec_code(
+                        account=acct,
+                        session_name=sess,
+                        code=poll_code,
+                        auto_create=False,
+                        timeout_sec=35.0,
+                    )
+                    p_out = str((p_res or {}).get("stdout") or "").strip()
+                    p_obj: Dict[str, Any] = {}
+                    if p_out:
+                        with contextlib.suppress(Exception):
+                            parsed_p = json.loads(p_out.splitlines()[-1])
+                            if isinstance(parsed_p, dict):
+                                p_obj = parsed_p
+                    alive = bool(p_obj.get("alive"))
+                    st = p_obj.get("status") if isinstance(p_obj.get("status"), dict) else {}
+                    st_name = str(st.get("state") or "")
+                    if st_name == "done" and isinstance(st.get("result"), dict):
+                        info = st["result"]
+                        break
+                    if st_name == "error":
+                        info = {"ok": False, "error": str(st.get("error") or "upload_error")}
+                        break
+                    if st_name == "uploading":
+                        up_gb = int(st.get("total_uploaded_bytes") or 0) / (1024.0 ** 3)
+                        tot_gb = max(0.01, int(st.get("total_bytes") or 0) / (1024.0 ** 3))
+                        pct = min(100, int(round((up_gb / tot_gb) * 100.0)))
+                        mbps = float(st.get("mbps") or 0.0)
+                        eta_s = int(st.get("eta_sec") or 0)
+                        f_idx = int(st.get("file_index") or 1)
+                        f_tot = max(1, int(st.get("total_files") or 1))
+                        cur_f = Path(str(st.get("current_file") or "")).name or "权重文件"
+                        eta_txt = f"{eta_s // 60} 分 {eta_s % 60} 秒" if eta_s >= 60 else (f"{eta_s} 秒" if eta_s > 0 else "计算中")
+                        sig = f"{f_idx}:{up_gb:.1f}:{pct}"
+                        if sig != last_prog_sig:
+                            last_prog_sig = sig
+                            msg_line = (
+                                f"☁️ 正在回写模型缓存至 Google Drive（{drive_acct}）：[{f_idx}/{f_tot}] {cur_f} · "
+                                f"{up_gb:.1f} / {tot_gb:.1f} GB（{pct}%，{mbps:.1f} MB/s，预计还剩 {eta_txt}）"
+                            )
+                            with self._lock:
+                                j_u = self._jobs.get(job_id)
+                                if j_u:
+                                    j_u["status_text"] = msg_line
+                                    self._save_job_locked(j_u)
+                            self._log(job_id, msg_line)
+                    elif not alive:
+                        info = {"ok": False, "error": "upload_process_exited"}
+                        break
+                if not info:
+                    info = {"ok": False, "error": "upload_timeout_900s"}
+
             if info.get("ok"):
                 up_cnt = len(info.get("uploaded") or [])
                 sk_cnt = int(info.get("skipped") or 0)
@@ -1477,6 +1915,13 @@ class H3JobManager:
                 if attempt >= max_attempts or not _is_failover_error(msg, code):
                     raise
                 self._log(job_id, f"⚠️ [{acct}] {op_name} 连接瞬断（第 {attempt}/{max_attempts} 次），原地重试...")
+                with self._lock:
+                    j_tr = self._jobs.get(job_id)
+                    if j_tr:
+                        gs_t = j_tr.setdefault("goal_stats", {})
+                        gs_t["recoveries"] = int(gs_t.get("recoveries") or 0) + 1
+                        gs_t["last_interrupt_reason"] = msg[:120]
+                        self._save_job_locked(j_tr)
                 if cancel_ev.wait(backoff_sec):
                     raise InterruptedError("任务已取消")
 
@@ -1867,6 +2312,9 @@ class H3JobManager:
         candidates = self._ordered_accounts(job)
         policy_key = str(job.get("wait_policy") or "balanced_15m")
         max_wait_sec = float((WAIT_POLICY_MAP.get(policy_key) or WAIT_POLICY_MAP["balanced_15m"])["max_wait_sec"])
+        goal_max_hours = float(job.get("goal_max_hours") or 0.0)
+        if bool(job.get("goal_mode")) and goal_max_hours > 0:
+            max_wait_sec = goal_max_hours * 3600.0
         with self._lock:
             retry_ev = self._retry_events.setdefault(job_id, threading.Event())
             retry_ev.clear()
@@ -1887,6 +2335,13 @@ class H3JobManager:
                 raise InterruptedError("任务已取消")
 
             round_num += 1
+            if bool(job.get("goal_mode")):
+                with self._lock:
+                    j_gr = self._jobs.get(job_id)
+                    if j_gr:
+                        gs_f = j_gr.setdefault("goal_stats", {})
+                        gs_f["gpu_wait_rounds"] = int(gs_f.get("gpu_wait_rounds") or 0) + 1
+                        self._save_job_locked(j_gr)
             round_probe_start = time.monotonic()
             won_pair = self._find_warm_free_t4(
                 job_id,
@@ -1897,141 +2352,125 @@ class H3JobManager:
                 allow_remote_list=(round_num == 1),
             )
             now_mono = time.monotonic()
-            ready_accts = [
-                a for a in candidates
-                if a not in auth_dead and cooldown_until.get(a, 0.0) <= now_mono
-            ]
-            # If user manually nudged or all remaining accounts only have transient cooldown, probe them.
-            if not ready_accts and won_pair is None:
+            # Query-first eligibility check (zero side-effect GET /tun/m/ccu-info):
+            # - If an account is rate-limited/ineligible for T4, keep observing via read-only query without hammering /assign.
+            # - If an account already has assignmentsCount > 0, try adopting first or mark 412 without blind /assign.
+            # - Once confirmed eligible & idle, aggressively grab serially!
+            eligible_to_grab: List[str] = []
+            throttled_by_query: List[str] = []
+            if not won_pair:
+                probe_fn = getattr(self.adapter, "probe_account_eligibility", None)
+                for a in list(candidates):
+                    if a in auth_dead:
+                        continue
+                    in_cd = cooldown_until.get(a, 0.0) > now_mono
+                    if callable(probe_fn):
+                        try:
+                            info = probe_fn(a, gpu="T4")
+                        except Exception:
+                            info = None
+                        if isinstance(info, dict) and info.get("ok"):
+                            if not info.get("gpu_eligible", True):
+                                throttled_by_query.append(a)
+                                err_kinds[a] = "quota"
+                                cooldown_until[a] = now_mono + min(60.0, self.t4_quota_cooldown_sec)
+                                continue
+                            if int(info.get("assignments_count") or 0) > 0:
+                                adopted = self._try_adopt_pending_t4(job_id, a, dead_warm)
+                                if adopted is not None:
+                                    won_pair = adopted
+                                    self._log(job_id, f"🏆 账号 {adopted[0]} 已有远端 T4 就绪，直接接管挂载！")
+                                    break
+                                err_kinds[a] = "too_many"
+                                cooldown_until[a] = now_mono + self.t4_too_many_cooldown_sec
+                                continue
+                            # Confirmed eligible & idle by live read-only query -> clear cooldown and aggressively grab!
+                            cooldown_until[a] = 0.0
+                            err_kinds.pop(a, None)
+                            eligible_to_grab.append(a)
+                            continue
+                    if not in_cd:
+                        eligible_to_grab.append(a)
+
+            ready_accts = list(eligible_to_grab)
+            if not ready_accts and won_pair is None and not throttled_by_query:
                 ready_accts = [a for a in candidates if a not in auth_dead]
 
-            if not won_pair and not ready_accts:
+            if not won_pair and not ready_accts and all(a in auth_dead for a in candidates):
                 raise RuntimeError("所选 Free 账号 Google 授权均已失效，请重新绑定账号后再试。")
 
-            if not won_pair:
+            if not won_pair and not ready_accts and throttled_by_query:
+                last_err_text = f"只读查询显示 {', '.join(throttled_by_query)} 当前暂不可申请 T4（限流观察中）"
+                self._log(job_id, f"🔎 第 {round_num} 轮只读预检：{last_err_text}，暂不盲打 /assign，继续观察...")
+
+            if not won_pair and ready_accts:
                 with self._lock:
                     j = self._jobs.get(job_id)
                     if j:
-                        j["status_text"] = f"🔍 第 {round_num} 轮正在探测 Free T4（{', '.join(ready_accts)}）..."
+                        j["status_text"] = f"🔍 第 {round_num} 轮正在串行抢占 Free T4（{', '.join(ready_accts)}）..."
                         self._save_job_locked(j)
-                self._log(job_id, f"🔍 第 {round_num} 轮探测 Free T4（可用池 {len(ready_accts)} 个账号）...")
-                for idx in range(0, len(ready_accts), 2):
+                self._log(job_id, f"🔍 第 {round_num} 轮串行抢占 Free T4（就绪池 {len(ready_accts)} 个账号）...")
+                timed_out_this_round: List[str] = []
+                for acct in ready_accts:
                     if cancel_ev.is_set() or self._shutting_down:
                         raise InterruptedError("任务已取消")
-                    pair_accts = ready_accts[idx: idx + 2]
-                    win_lock = threading.Lock()
-                    win_ev = threading.Event()
-                    done_count = [0]
-                    race_win: Dict[str, str] = {}
-                    race_errs: Dict[str, Exception] = {}
-
-                    def _probe(acct: str, slot_idx: int) -> None:
-                        try:
-                            if slot_idx > 0 and self.t4_stagger_sec > 0:
-                                if cancel_ev.wait(self.t4_stagger_sec) or win_ev.is_set():
-                                    return
-                            with win_lock:
-                                if race_win or cancel_ev.is_set() or self._shutting_down:
-                                    return
-                            sess = f"h3-free-{job_id[-6:]}"
-                            try:
-                                self.adapter.exec_code(
-                                    account=acct,
-                                    session_name=sess,
-                                    code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
-                                    gpu="T4",
-                                    high_mem=False,
-                                    auto_create=True,
-                                    timeout_sec=55.0,
-                                )
-                            except Exception as exc:
-                                with win_lock:
-                                    race_errs[acct] = exc
-                                return
-
-                            loser = False
-                            with win_lock:
-                                if "account" not in race_win and not cancel_ev.is_set() and not self._shutting_down:
-                                    race_win["account"] = acct
-                                    race_win["session_name"] = sess
-                                    win_ev.set()
-                                else:
-                                    loser = True
-                            if loser:
-                                self._log(job_id, f"♻️ 账号 {acct} 同时分配了多余 T4，已自动释放归还额度。")
-                                with contextlib.suppress(Exception):
-                                    self.adapter.stop_runtime(account=acct, session_name=sess, stop_all_for_account=False)
-                        finally:
-                            with win_lock:
-                                done_count[0] += 1
-                                if done_count[0] >= len(pair_accts):
-                                    win_ev.set()
-
-                    probe_threads = [
-                        threading.Thread(target=_probe, args=(a, slot), name=f"h3-probe-{a}", daemon=True)
-                        for slot, a in enumerate(pair_accts)
-                    ]
-                    for pt in probe_threads:
-                        pt.start()
-                    # Wake up immediately as soon as a fast winner grabs T4 (or all slots finish), never stall winner on hung sibling
-                    while not win_ev.wait(0.2):
-                        if cancel_ev.is_set() or self._shutting_down:
-                            raise InterruptedError("任务已取消")
-                    if "account" not in race_win:
-                        for pt in probe_threads:
-                            pt.join(timeout=2.0)
-
-                    total_attempts += len(pair_accts)
-                    now_after = time.monotonic()
-                    with win_lock:
-                        errs_snapshot = dict(race_errs)
-                    timed_out_this_pair: List[str] = []
-                    for acct_e, exc_e in errs_snapshot.items():
+                    sess = f"h3-free-{job_id[-6:]}"
+                    total_attempts += 1
+                    try:
+                        self.adapter.exec_code(
+                            account=acct,
+                            session_name=sess,
+                            code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
+                            gpu="T4",
+                            high_mem=False,
+                            auto_create=True,
+                            timeout_sec=55.0,
+                        )
+                        won_pair = (acct, sess)
+                        self._log(job_id, f"🏆 账号 {acct} 抢占免费 T4 成功（第 {round_num} 轮）！")
+                        break
+                    except Exception as exc_e:
+                        now_after = time.monotonic()
                         code_e = str(getattr(exc_e, "code", "") or "")
                         msg_e = str(exc_e)
                         last_err_text = msg_e
                         kind = _classify_acquire_error(msg_e, code_e)
-                        err_kinds[acct_e] = kind
+                        err_kinds[acct] = kind
                         if kind == "fatal":
                             raise exc_e
                         if kind == "auth":
-                            auth_dead.add(acct_e)
-                            self._log(job_id, f"🔒 账号 {acct_e} 授权失效，本轮已排除（请稍后重新绑定）。")
+                            auth_dead.add(acct)
+                            self._log(job_id, f"🔒 账号 {acct} 授权失效，本轮已排除（请稍后重新绑定）。")
                         elif kind == "quota":
-                            cooldown_until[acct_e] = now_after + self.t4_quota_cooldown_sec
-                            self._log(job_id, f"⏳ 账号 {acct_e} 今日免费 T4 配额受限，长冷却避让。")
+                            cooldown_until[acct] = now_after + self.t4_quota_cooldown_sec
+                            self._log(job_id, f"⏳ 账号 {acct} 今日免费 T4 配额受限，转入只读查询避让。")
                         elif kind == "too_many":
-                            if acct_e in pending_assign_accts and "account" not in race_win:
-                                adopted = self._try_adopt_pending_t4(job_id, acct_e, dead_warm)
+                            if acct in pending_assign_accts:
+                                adopted = self._try_adopt_pending_t4(job_id, acct, dead_warm)
                                 if adopted is not None:
-                                    pending_assign_accts.discard(acct_e)
-                                    race_win["account"], race_win["session_name"] = adopted
-                                    continue
-                            cooldown_until[acct_e] = now_after + self.t4_too_many_cooldown_sec
-                            self._log(job_id, f"ℹ️ 账号 {acct_e} 已有运行中的实例 (412)，暂避让不干扰网页端。")
+                                    pending_assign_accts.discard(acct)
+                                    won_pair = adopted
+                                    self._log(job_id, f"🏆 账号 {adopted[0]} 抢占免费 T4 成功（第 {round_num} 轮）！")
+                                    break
+                            cooldown_until[acct] = now_after + self.t4_too_many_cooldown_sec
+                            self._log(job_id, f"ℹ️ 账号 {acct} 已有运行中的实例 (412)，暂避让不干扰网页端。")
                         else:
                             low_e = msg_e.lower()
                             if any(tok in low_e or tok in code_e.lower() for tok in ("timed out", "timeout", "max retries", "rpc_timeout", "connection")):
-                                pending_assign_accts.add(acct_e)
-                                timed_out_this_pair.append(acct_e)
-                                if "account" not in race_win:
-                                    self._log(job_id, f"🔎 账号 {acct_e} 申请超时，先探查远端是否已分配 T4（避免重复申请触发 412）...")
-                                    adopted = self._try_adopt_pending_t4(job_id, acct_e, dead_warm)
-                                    if adopted is not None:
-                                        pending_assign_accts.discard(acct_e)
-                                        race_win["account"], race_win["session_name"] = adopted
-                                        continue
-                            cooldown_until[acct_e] = 0.0
+                                pending_assign_accts.add(acct)
+                                timed_out_this_round.append(acct)
+                                self._log(job_id, f"🔎 账号 {acct} 申请超时，先探查远端是否已分配 T4（避免重复申请触发 412）...")
+                                adopted = self._try_adopt_pending_t4(job_id, acct, dead_warm)
+                                if adopted is not None:
+                                    pending_assign_accts.discard(acct)
+                                    won_pair = adopted
+                                    self._log(job_id, f"🏆 账号 {adopted[0]} 抢占免费 T4 成功（第 {round_num} 轮）！")
+                                    break
+                            cooldown_until[acct] = 0.0
 
-                    # Demote slow/timed-out accounts to the end so responsive accounts are probed first next round
-                    for slow_a in timed_out_this_pair:
-                        if len(candidates) > 1 and slow_a in candidates:
-                            candidates = [c for c in candidates if c != slow_a] + [slow_a]
-
-                    if "account" in race_win:
-                        won_pair = (race_win["account"], race_win["session_name"])
-                        self._log(job_id, f"🏆 账号 {won_pair[0]} 抢占免费 T4 成功（第 {round_num} 轮）！")
-                        break
+                for slow_a in timed_out_this_round:
+                    if len(candidates) > 1 and slow_a in candidates:
+                        candidates = [c for c in candidates if c != slow_a] + [slow_a]
 
             if won_pair is not None:
                 acct_w, sess_w = won_pair
@@ -2080,6 +2519,13 @@ class H3JobManager:
                                 timeout_sec=30.0,
                             )
                             self._log(job_id, f"✅ 热机 {acct_w} 仍在线，继续原地续跑无需重新拉取权重。")
+                            with self._lock:
+                                j_rec_w = self._jobs.get(job_id)
+                                if j_rec_w:
+                                    gs_w = j_rec_w.setdefault("goal_stats", {})
+                                    gs_w["recoveries"] = int(gs_w.get("recoveries") or 0) + 1
+                                    gs_w["last_interrupt_reason"] = msg_s[:120]
+                                    self._save_job_locked(j_rec_w)
                             continue
                         except Exception:
                             pass
@@ -2093,6 +2539,9 @@ class H3JobManager:
                             j_dead["live_preview_url"] = ""
                             j_dead["live_preview_at"] = ""
                             j_dead["remote_preview_path"] = ""
+                            gs_d = j_dead.setdefault("goal_stats", {})
+                            gs_d["recoveries"] = int(gs_d.get("recoveries") or 0) + 1
+                            gs_d["last_interrupt_reason"] = msg_s[:120]
                             self._save_job_locked(j_dead)
                     cooldown_until[acct_w] = time.monotonic() + min(30.0, self.t4_retry_schedule_sec[0])
                     err_kinds[acct_w] = "transient"
@@ -2108,6 +2557,10 @@ class H3JobManager:
 
             wait_elapsed_sec += max(0.0, time.monotonic() - round_probe_start)
             if max_wait_sec > 0 and wait_elapsed_sec >= max_wait_sec:
+                if bool(job.get("goal_mode")) and goal_max_hours > 0:
+                    raise RuntimeError(
+                        f"Free 挂机已达最长守望时长（累计 {int(wait_elapsed_sec)}s / {round_num} 轮），暂未抢到 T4：{last_err_text or '503 Service Unavailable'}"
+                    )
                 raise RuntimeError(
                     f"已在累计排队 {int(wait_elapsed_sec)} 秒内重试抢占 {round_num} 轮（共 {total_attempts} 次），Free T4 暂未空出：{last_err_text or '503 Service Unavailable'}"
                 )
@@ -2206,6 +2659,17 @@ class H3JobManager:
                 progress_span=progress_span,
             )
 
+        if bool(job.get("goal_mode")):
+            return self._run_pro_with_goal_watchdog(
+                job_id=job_id,
+                step_tag=step_tag,
+                spec=spec,
+                local_out_mp4=local_out_mp4,
+                uploads=uploads,
+                cancel_ev=cancel_ev,
+                progress_span=progress_span,
+            )
+
         gpu = str(job["gpu"])
         high_mem = bool(job["high_mem"])
         candidates = self._ordered_accounts(job)
@@ -2217,36 +2681,112 @@ class H3JobManager:
 
             sess = f"h3-{mode}-{job_id[-6:]}"
             try:
-                self._log(job_id, f"[{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）...")
-                self.adapter.exec_code(
-                    account=acct,
-                    session_name=sess,
-                    code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
-                    gpu=gpu,
-                    high_mem=high_mem,
-                    auto_create=True,
-                    timeout_sec=180.0,
-                )
-                return self._execute_on_session(
-                    job_id=job_id,
-                    acct=acct,
-                    sess=sess,
-                    mode=mode,
-                    gpu=gpu,
-                    high_mem=high_mem,
-                    step_tag=step_tag,
-                    spec=spec,
-                    local_out_mp4=local_out_mp4,
-                    uploads=uploads,
-                    cancel_ev=cancel_ev,
-                    progress_span=progress_span,
-                )
+                retry_delays = self.pro_assign_retry_delays_sec
+                total_conn_attempts = 1 + len(retry_delays)
+                for _conn_idx in range(total_conn_attempts):
+                    if cancel_ev.is_set() or self._shutting_down:
+                        raise InterruptedError("任务已取消")
+                    attempt_tag = f"（第 {_conn_idx + 1}/{total_conn_attempts} 次尝试）" if _conn_idx > 0 else ""
+                    self._log(job_id, f"[{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）{attempt_tag}...")
+                    try:
+                        self.adapter.exec_code(
+                            account=acct,
+                            session_name=sess,
+                            code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
+                            gpu=gpu,
+                            high_mem=high_mem,
+                            auto_create=True,
+                            timeout_sec=180.0,
+                        )
+                        break
+                    except Exception as conn_exc:
+                        low_c = str(conn_exc).lower()
+                        code_c = str(getattr(conn_exc, "code", "") or "").lower()
+                        is_hard_block = any(
+                            tok in low_c or tok in code_c
+                            for tok in ("412", "too_many_assignments", "401", "403", "need_auth", "low_ccu_protection", "invalid_hardware")
+                        )
+                        is_ambiguous_assign = (not is_hard_block) and any(
+                            tok in low_c or tok in code_c
+                            for tok in ("timed out", "timeout", "rpc_timeout", "connection", "service unavailable", "503", "502", "504")
+                        )
+                        adopted_sess = ""
+                        if is_ambiguous_assign and hasattr(self.adapter, "adopt_runtime"):
+                            self._log(job_id, f"🔎 Pro 账号 {acct} 申请 {gpu} 遇网关超时/503，先探查远端是否已分配（防孤儿付费机暗烧 CCU）...")
+                            with contextlib.suppress(Exception):
+                                ad_res = self.adapter.adopt_runtime(account=acct, session_name=sess, gpu=gpu)
+                                if isinstance(ad_res, dict) and ad_res.get("adopted"):
+                                    adopted_sess = str(ad_res.get("session_name") or sess)
+                        if adopted_sess:
+                            sess = adopted_sess
+                            self._record_touched_session(job_id, acct, sess, mode)
+                            self.adapter.exec_code(
+                                account=acct,
+                                session_name=sess,
+                                code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
+                                gpu=gpu,
+                                high_mem=high_mem,
+                                auto_create=False,
+                                timeout_sec=45.0,
+                            )
+                            self._log(job_id, f"⚡ 已领养 Pro 账号 {acct} 远端就绪的 {gpu}（{sess}），已纳入止损监管。")
+                            break
+                        can_retry_same = (not is_hard_block) and (is_ambiguous_assign or code_c == "colab_api_error")
+                        if can_retry_same and _conn_idx < len(retry_delays):
+                            wait_s = retry_delays[_conn_idx]
+                            self._log(
+                                job_id,
+                                f"⏳ Pro 账号 {acct} 申请 {gpu} 遇 Google 机房 503/超时，{wait_s:.0f}s 后自动进行第 {_conn_idx + 2}/{total_conn_attempts} 次重试...",
+                            )
+                            if wait_s > 0 and cancel_ev.wait(wait_s):
+                                raise InterruptedError("任务已取消")
+                            continue
+                        raise
+
+                self._record_touched_session(job_id, acct, sess, mode)
+                for _pro_try in range(2):
+                    try:
+                        return self._execute_on_session(
+                            job_id=job_id,
+                            acct=acct,
+                            sess=sess,
+                            mode=mode,
+                            gpu=gpu,
+                            high_mem=high_mem,
+                            step_tag=step_tag,
+                            spec=spec,
+                            local_out_mp4=local_out_mp4,
+                            uploads=uploads,
+                            cancel_ev=cancel_ev,
+                            progress_span=progress_span,
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as run_exc:
+                        if _pro_try == 0 and _is_failover_error(str(run_exc), str(getattr(run_exc, "code", "") or "")):
+                            self._log(job_id, f"🩺 Pro 账号 {acct} 连接瞬断，原地探活已付费 {gpu} 避免误开第二张付费卡...")
+                            try:
+                                self.adapter.exec_code(
+                                    account=acct,
+                                    session_name=sess,
+                                    code="print('pro_warm_alive')",
+                                    auto_create=False,
+                                    timeout_sec=30.0,
+                                )
+                                self._log(job_id, f"✅ Pro 热机 {acct} 仍在线，原地续跑不另开新卡。")
+                                continue
+                            except Exception:
+                                pass
+                        raise
             except InterruptedError:
                 raise
             except BridgeAdapterError as exc:
                 last_err = exc
                 if _is_failover_error(str(exc), exc.code):
-                    self._log(job_id, f"⚠️ 账号 {acct} 遭遇可恢复异常 ({exc.code})，自动切换下一个同级账号重试...")
+                    if len(candidates) > 1:
+                        self._log(job_id, f"⚠️ 账号 {acct} 遭遇可恢复异常 ({exc.code})，自动切换下一个同级账号重试...")
+                    else:
+                        self._log(job_id, f"⚠️ 账号 {acct} 多次重试后仍无法分配 {gpu} ({exc.code})。")
                     continue
                 raise
             except Exception as exc:
@@ -2260,6 +2800,223 @@ class H3JobManager:
                 raise
 
         raise RuntimeError(f"当前账号池中所有账号均暂时不可用：{last_err or '全部 503/受限'}")
+
+    def _run_pro_with_goal_watchdog(
+        self,
+        *,
+        job_id: str,
+        step_tag: str,
+        spec: Dict[str, Any],
+        local_out_mp4: Path,
+        uploads: Sequence[Tuple[Path, str]],
+        cancel_ev: threading.Event,
+        progress_span: Tuple[float, float] = (0.0, 24.5),
+    ) -> Tuple[str, str]:
+        """Goal-Loop Pro GPU watchdog: continuous capacity monitoring, CCU guard, adopt-first & interrupt self-heal."""
+        job = self.get_job(job_id) or {}
+        gpu = str(job.get("gpu") or "L4")
+        high_mem = bool(job.get("high_mem"))
+        candidates = self._ordered_accounts(job)
+        max_hours = float(job.get("goal_max_hours") or 0.0)
+        min_ccu = float(job.get("goal_min_ccu_guard") or 0.0)
+        deadline_mono = (time.monotonic() + max_hours * 3600.0) if max_hours > 0 else 0.0
+
+        with self._lock:
+            retry_ev = self._retry_events.setdefault(job_id, threading.Event())
+            retry_ev.clear()
+
+        schedule = self.pro_goal_wait_schedule_sec
+        round_num = 0
+        total_attempts = 0
+        last_err_text = ""
+
+        while not self._shutting_down:
+            if cancel_ev.is_set():
+                raise InterruptedError("任务已取消")
+            if deadline_mono > 0 and time.monotonic() >= deadline_mono:
+                raise RuntimeError(f"Pro 挂机已达设定的最长守望时长（{max_hours:g} 小时），已安全止损停止。")
+
+            round_num += 1
+            with self._lock:
+                j_st = self._jobs.get(job_id)
+                if j_st:
+                    gs = j_st.setdefault("goal_stats", {})
+                    gs["gpu_wait_rounds"] = int(gs.get("gpu_wait_rounds") or 0) + 1
+                    self._save_job_locked(j_st)
+
+            all_low_ccu = True
+            any_ccu_checked = False
+            probe_fn = getattr(self.adapter, "probe_account_eligibility", None)
+
+            for acct in candidates:
+                if cancel_ev.is_set() or self._shutting_down:
+                    raise InterruptedError("任务已取消")
+
+                # 1. Read-only CCU & eligibility pre-flight (zero CCU drain)
+                if callable(probe_fn):
+                    try:
+                        p_info = probe_fn(acct, gpu=gpu)
+                    except Exception:
+                        p_info = None
+                    if isinstance(p_info, dict) and p_info.get("ok"):
+                        ccu_val = p_info.get("ccu_balance")
+                        if ccu_val is not None:
+                            any_ccu_checked = True
+                            if min_ccu > 0 and float(ccu_val) < min_ccu:
+                                self._log(
+                                    job_id,
+                                    f"🛡️ Pro 账号 {acct} 余额 {float(ccu_val):.1f} CCU 低于止损红线 ({min_ccu:.1f} CCU)，跳过该账号以防烧穿额度。",
+                                )
+                                last_err_text = f"CCU 余额 ({float(ccu_val):.1f}) 低于止损红线 ({min_ccu:.1f})"
+                                continue
+                            all_low_ccu = False
+                        if not p_info.get("gpu_eligible", True):
+                            self._log(job_id, f"🕒 Pro 账号 {acct} 当前暂未开放 {gpu} 资格，继续守望观察...")
+                            last_err_text = f"{acct} 暂不可申请 {gpu}"
+                            continue
+
+                total_attempts += 1
+                sess = f"h3-pro-{job_id[-6:]}"
+                try:
+                    with self._lock:
+                        j_r = self._jobs.get(job_id)
+                        if j_r:
+                            j_r["state"] = "running"
+                            j_r["gpu_wait"] = {"round": round_num, "attempts": total_attempts, "next_retry_sec": 0, "last_reason": ""}
+                            j_r["status_text"] = f"🎯 挂机守望第 {round_num} 轮：正在连接 {acct} 的 {gpu}..."
+                            self._save_job_locked(j_r)
+                    self._log(job_id, f"🎯 [挂机第 {round_num} 轮] [{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）...")
+                    try:
+                        self.adapter.exec_code(
+                            account=acct,
+                            session_name=sess,
+                            code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
+                            gpu=gpu,
+                            high_mem=high_mem,
+                            auto_create=True,
+                            timeout_sec=180.0,
+                        )
+                    except Exception as conn_exc:
+                        low_c = str(conn_exc).lower()
+                        code_c = str(getattr(conn_exc, "code", "") or "").lower()
+                        if any(tok in low_c or tok in code_c for tok in ("401", "403", "need_auth")):
+                            raise
+                        if any(tok in low_c or tok in code_c for tok in ("timed out", "timeout", "rpc_timeout", "connection", "service unavailable", "503", "502", "504")) and hasattr(self.adapter, "adopt_runtime"):
+                            self._log(job_id, f"🔎 [挂机] Pro 账号 {acct} 遇网关超时/503，先探查远端是否已分配 {gpu}（防孤儿付费机）...")
+                            adopted_sess = ""
+                            with contextlib.suppress(Exception):
+                                ad_res = self.adapter.adopt_runtime(account=acct, session_name=sess, gpu=gpu)
+                                if isinstance(ad_res, dict) and ad_res.get("adopted"):
+                                    adopted_sess = str(ad_res.get("session_name") or sess)
+                            if adopted_sess:
+                                sess = adopted_sess
+                                self._record_touched_session(job_id, acct, sess, "pro")
+                                self.adapter.exec_code(
+                                    account=acct,
+                                    session_name=sess,
+                                    code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('ready')",
+                                    gpu=gpu,
+                                    high_mem=high_mem,
+                                    auto_create=False,
+                                    timeout_sec=45.0,
+                                )
+                                self._log(job_id, f"⚡ [挂机] 已领养 Pro 账号 {acct} 远端就绪的 {gpu}（{sess}）。")
+                            else:
+                                raise
+                        else:
+                            raise
+
+                    self._record_touched_session(job_id, acct, sess, "pro")
+                    for _pro_try in range(2):
+                        try:
+                            return self._execute_on_session(
+                                job_id=job_id,
+                                acct=acct,
+                                sess=sess,
+                                mode="pro",
+                                gpu=gpu,
+                                high_mem=high_mem,
+                                step_tag=step_tag,
+                                spec=spec,
+                                local_out_mp4=local_out_mp4,
+                                uploads=uploads,
+                                cancel_ev=cancel_ev,
+                                progress_span=progress_span,
+                            )
+                        except InterruptedError:
+                            raise
+                        except Exception as run_exc:
+                            if _pro_try == 0 and _is_failover_error(str(run_exc), str(getattr(run_exc, "code", "") or "")):
+                                self._log(job_id, f"🩺 [挂机] Pro 账号 {acct} 连接瞬断，原地探活已付费 {gpu} 避免误开第二张付费卡...")
+                                try:
+                                    self.adapter.exec_code(
+                                        account=acct,
+                                        session_name=sess,
+                                        code="print('pro_warm_alive')",
+                                        auto_create=False,
+                                        timeout_sec=30.0,
+                                    )
+                                    self._log(job_id, f"✅ [挂机] Pro 热机 {acct} 仍在线，原地续跑。")
+                                    continue
+                                except Exception:
+                                    pass
+                            raise
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    msg_s = str(exc)
+                    code_s = str(getattr(exc, "code", "") or "")
+                    low_s = msg_s.lower()
+                    if any(tok in low_s or tok in code_s.lower() for tok in ("401", "403", "need_auth")):
+                        raise RuntimeError(f"Pro 账号 {acct} 授权失效，请重新登录：{msg_s}") from exc
+                    if msg_s.startswith("NO_GPU::"):
+                        raise RuntimeError(msg_s.split("NO_GPU::", 1)[1]) from exc
+                    if _is_non_retryable_remote_error(msg_s, code_s):
+                        self._stop_all_pro_sessions_for_job(job_id)
+                        raise RuntimeError(f"确定性错误（已止损停止挂机防空烧 CCU）：{msg_s}") from exc
+                    last_err_text = msg_s
+                    self._stop_all_pro_sessions_for_job(job_id)
+                    with self._lock:
+                        j_rec = self._jobs.get(job_id)
+                        if j_rec:
+                            gs = j_rec.setdefault("goal_stats", {})
+                            gs["recoveries"] = int(gs.get("recoveries") or 0) + 1
+                            gs["last_interrupt_reason"] = msg_s[:120]
+                            self._save_job_locked(j_rec)
+                    self._log(job_id, f"🔄 [挂机自愈] Pro 账号 {acct} 本轮未就绪/中断（{msg_s[:100]}），已清理现场准备继续守望...")
+
+            if any_ccu_checked and all_low_ccu and min_ccu > 0:
+                raise RuntimeError(f"触发 Pro CCU 余额止损红线（低于 {min_ccu:.1f} CCU），挂机已安全停止以保护额度。")
+
+            wait_s = schedule[min(round_num - 1, len(schedule) - 1)]
+            with self._lock:
+                j_w = self._jobs.get(job_id)
+                if j_w:
+                    j_w["state"] = "waiting_gpu"
+                    j_w["gpu_wait"] = {
+                        "round": round_num,
+                        "attempts": total_attempts,
+                        "next_retry_sec": int(round(wait_s)),
+                        "last_reason": last_err_text[:160],
+                    }
+                    j_w["status_text"] = f"🎯 Pro 挂机守望中（第 {round_num} 轮暂未抢到 {gpu}，{wait_s:.0f}s 后自动续抢 · 可随时手动打断）"
+                    self._save_job_locked(j_w)
+            self._log(job_id, f"🕒 [Pro 挂机守望] 第 {round_num} 轮暂未拿到 {gpu}，{wait_s:.0f}s 后自动开启第 {round_num + 1} 轮抢卡（可随时手动停止）...")
+
+            retry_ev.clear()
+            step_deadline = time.monotonic() + wait_s
+            while time.monotonic() < step_deadline:
+                if cancel_ev.is_set() or self._shutting_down:
+                    raise InterruptedError("任务已取消")
+                if retry_ev.is_set():
+                    retry_ev.clear()
+                    self._log(job_id, "⚡ 收到手动立即重抢指令，马上开启下一轮 Pro 抢卡...")
+                    break
+                rem = max(0.0, step_deadline - time.monotonic())
+                if cancel_ev.wait(min(0.5, rem)):
+                    raise InterruptedError("任务已取消")
+
+        raise InterruptedError("任务已取消")
 
     def _run_audition_worker(self, job_id: str) -> None:
         job = self.get_job(job_id)
@@ -2294,6 +3051,10 @@ class H3JobManager:
             "scene_lock": job["scene_lock"],
             "action_text": job["acts_prompt"][0],
             "preset_key": aud_preset,
+            "target_preset_key": str(job.get("preset_key") or aud_preset),
+            "target_gpu": str(job.get("gpu") or "T4"),
+            "is_audition": True,
+            "compute_mode": str(job.get("mode") or "free"),
             "num_frames": 124,
             "seed": int(job["seed"]),
             "soundscape": job["soundscape"],
@@ -2303,15 +3064,76 @@ class H3JobManager:
             "drive_check_updates": bool(job.get("drive_check_updates", True)),
         }
         try:
-            acct, sess = self._run_remote_single_clip(
-                job_id=job_id,
-                step_tag="audition",
-                spec=spec,
-                local_out_mp4=aud_mp4,
-                uploads=uploads,
-                cancel_ev=cancel_ev,
-                progress_span=(0.0, 24.5),
-            )
+            aud_probe_png = job_dir / "audition" / ".audition_verify_last.png"
+            aud_valid, _ = self._validate_clip_integrity(aud_mp4, aud_probe_png)
+            resumed_aud_src = "本地断点"
+            if not aud_valid and job.get("drive_cache"):
+                if aud_mp4.is_file():
+                    with contextlib.suppress(OSError):
+                        aud_mp4.unlink()
+                if self._try_resume_clip_from_drive(
+                    job_id=job_id,
+                    step_tag="audition",
+                    local_out_mp4=aud_mp4,
+                    cache_account=str(job.get("drive_cache_account") or "auto"),
+                    fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                ):
+                    aud_valid, _ = self._validate_clip_integrity(aud_mp4, aud_probe_png)
+                    resumed_aud_src = "Google Drive 云端断点"
+            with contextlib.suppress(OSError):
+                if aud_probe_png.exists():
+                    aud_probe_png.unlink()
+
+            if aud_valid:
+                acct, sess = "checkpoint", "resumed"
+                self._log(job_id, f"⏭️ 5 秒试镜已从{resumed_aud_src}恢复，跳过重复拍摄！")
+            else:
+                aud_goal_mode = bool(job.get("goal_mode"))
+                aud_attempt = 0
+                while True:
+                    aud_attempt += 1
+                    try:
+                        acct, sess = self._run_remote_single_clip(
+                            job_id=job_id,
+                            step_tag="audition",
+                            spec=spec,
+                            local_out_mp4=aud_mp4,
+                            uploads=uploads,
+                            cancel_ev=cancel_ev,
+                            progress_span=(0.0, 24.5),
+                        )
+                        break
+                    except InterruptedError:
+                        raise
+                    except Exception as aud_exc:
+                        msg_aud = str(aud_exc)
+                        is_fatal_aud = _is_non_retryable_remote_error(msg_aud) or (not _is_failover_error(msg_aud) and "确定性错误" in msg_aud)
+                        if (not aud_goal_mode) or is_fatal_aud or aud_attempt >= 8:
+                            raise
+                        with contextlib.suppress(OSError):
+                            if aud_mp4.is_file():
+                                aud_mp4.unlink()
+                        with self._lock:
+                            j_ag = self._jobs.get(job_id)
+                            if j_ag:
+                                gs_a = j_ag.setdefault("goal_stats", {})
+                                gs_a["recoveries"] = int(gs_a.get("recoveries") or 0) + 1
+                                gs_a["last_interrupt_reason"] = msg_aud[:120]
+                                self._save_job_locked(j_ag)
+                        self._log(
+                            job_id,
+                            f"🔄 [挂机自愈] 5 秒试镜遭遇异常（{msg_aud[:100]}），已清理残片并自动重试（第 {aud_attempt + 1} 次）...",
+                        )
+                        if cancel_ev.wait(2.0):
+                            raise InterruptedError("任务已取消")
+            if job.get("drive_cache"):
+                self._sync_local_file_to_drive(
+                    job_id=job_id,
+                    filename="audition.mp4",
+                    local_path=aud_mp4,
+                    cache_account=str(job.get("drive_cache_account") or "auto"),
+                    fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                )
             frames = extract_preview_frames(aud_mp4, job_dir / "audition", count=4)
             info = probe_media(aud_mp4)
             with self._lock:
@@ -2334,7 +3156,30 @@ class H3JobManager:
                     ],
                 }
                 self._save_job_locked(j)
+            self._sync_job_manifest_to_drive(job_id)
             self._log(job_id, f"✅ [{acct}] 5 秒试镜完成，已提取 4 张候选帧（会话 {sess}）。")
+
+            if bool(job.get("goal_mode")) and bool(job.get("goal_auto_anchor", True)) and frames:
+                cand_paths = [Path(str(f["path"])) for f in frames if f.get("path")]
+                best_idx, best_path, best_score = select_best_anchor_frame(cand_paths)
+                anchor_dst = job_dir / "input" / "anchor_ref.png"
+                anchor_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(best_path, anchor_dst)
+                with self._lock:
+                    j = self._jobs[job_id]
+                    j["anchor_ref_path"] = str(anchor_dst)
+                    j["anchor_choice"] = f"cand_{best_idx}"
+                    j["phase"] = "production"
+                    j["state"] = "running"
+                    j["status_text"] = f"🎯 挂机模式已自动优选第 {best_idx} 帧为定妆锚点，无缝进入全片连拍..."
+                    self._save_job_locked(j)
+                self._log(
+                    job_id,
+                    f"🎯 [挂机自动选帧] 已按清晰度与曝光评分自动锁定第 {best_idx} 帧（评分 {best_score:.1f}），复用当前热机直奔全片连拍！",
+                )
+                self._run_production_worker(job_id)
+                return
+
             self._start_anchor_watcher(job_id)
         except InterruptedError:
             self._log(job_id, "🛑 5 秒试镜已取消。")
@@ -2369,7 +3214,29 @@ class H3JobManager:
         bgm_wav = Path(str(job["bgm_wav_path"])) if job.get("bgm_wav_path") and Path(str(job["bgm_wav_path"])).is_file() else None
 
         try:
+            # Complementary anchor_ref.png protection: recover from Drive if missing locally, or back up if present
+            if not anchor_local.is_file() and job.get("drive_cache"):
+                anchor_local.parent.mkdir(parents=True, exist_ok=True)
+                if self._try_resume_file_from_drive(
+                    job_id=job_id,
+                    filename="anchor_ref.png",
+                    local_path=anchor_local,
+                    cache_account=str(job.get("drive_cache_account") or "auto"),
+                    fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                ):
+                    self._log(job_id, "☁️ 本地定妆锚点图缺失，已自动从 Google Drive 云端断点恢复！")
+            if anchor_local.is_file() and job.get("drive_cache"):
+                self._sync_local_file_to_drive(
+                    job_id=job_id,
+                    filename="anchor_ref.png",
+                    local_path=anchor_local,
+                    cache_account=str(job.get("drive_cache_account") or "auto"),
+                    fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                )
+                self._sync_job_manifest_to_drive(job_id)
+
             act_files: List[Path] = []
+            act_cut_ends: List[Optional[float]] = []
             aud_mp4 = Path(str(job.get("audition", {}).get("mp4_path") or ""))
             aud_preset_used = str(job.get("audition_preset") or "speed")
             can_reuse_audition = (
@@ -2394,9 +3261,14 @@ class H3JobManager:
                         raise InterruptedError("任务已取消")
 
                     act_mp4 = acts_dir / f"act_{idx:02d}.mp4"
-                    existing = probe_media(act_mp4)
+                    verify_png = job_dir / "input" / f"act_{idx:02d}_last.png"
+                    ok_local, existing = self._validate_clip_integrity(act_mp4, verify_png)
                     resumed_src = "本地断点"
-                    if not (existing["ok"] and existing["duration"] > 2.0) and job.get("drive_cache"):
+                    if not ok_local and job.get("drive_cache"):
+                        if act_mp4.is_file():
+                            self._log(job_id, f"⚠️ 检测到本地第 {idx} 幕断点文件损坏/截断，自动从 Google Drive 拉取健康副本自愈...")
+                            with contextlib.suppress(OSError):
+                                act_mp4.unlink()
                         if self._try_resume_clip_from_drive(
                             job_id=job_id,
                             step_tag=f"act_{idx:02d}",
@@ -2404,11 +3276,20 @@ class H3JobManager:
                             cache_account=str(job.get("drive_cache_account") or "auto"),
                             fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
                         ):
-                            existing = probe_media(act_mp4)
+                            ok_local, existing = self._validate_clip_integrity(act_mp4, verify_png)
                             resumed_src = "Google Drive 云端断点"
-                    if existing["ok"] and existing["duration"] > 2.0:
-                        self._log(job_id, f"⏭️ 第 {idx}/{num_acts} 幕已从{resumed_src}恢复（{existing['duration']:.1f}s），自动跳过！")
+                    if ok_local:
+                        self._log(job_id, f"⏭️ 第 {idx}/{num_acts} 幕已从{resumed_src}通过完整性校验并恢复（{existing['duration']:.1f}s），自动跳过！")
+                        if resumed_src == "本地断点" and job.get("drive_cache"):
+                            self._sync_local_file_to_drive(
+                                job_id=job_id,
+                                filename=f"act_{idx:02d}.mp4",
+                                local_path=act_mp4,
+                                cache_account=str(job.get("drive_cache_account") or "auto"),
+                                fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                            )
                         act_files.append(act_mp4)
+                        act_cut_ends.append(None)
                         with self._lock:
                             j = self._jobs[job_id]
                             j["acts"][idx - 1]["status"] = "done"
@@ -2421,14 +3302,22 @@ class H3JobManager:
                     uploads: List[Tuple[Path, str]] = []
                     r_anchor = f"content/h3_jobs/{job_id}/anchor_ref.png"
                     uploads.append((anchor_local, r_anchor))
+                    image_refs_remote: List[str] = [f"/{r_anchor}"]
 
                     if idx == 1:
                         r_start = r_anchor
                     else:
                         last_png = job_dir / "input" / f"act_{idx - 1:02d}_last.png"
-                        extract_last_frame(act_files[-1], last_png)
+                        _, prev_cut_end = extract_best_tail_frame(act_files[-1], last_png, window_frames=8)
+                        if len(act_cut_ends) >= idx - 1:
+                            act_cut_ends[idx - 2] = prev_cut_end
                         r_start = f"content/h3_jobs/{job_id}/act_{idx - 1:02d}_last.png"
                         uploads.append((last_png, r_start))
+                        prev_mid_png = job_dir / "input" / f"act_{idx - 1:02d}_mid_ref.png"
+                        if extract_mid_reference_frame(act_files[-1], prev_mid_png) is not None:
+                            r_prev_mid = f"content/h3_jobs/{job_id}/act_{idx - 1:02d}_mid_ref.png"
+                            uploads.append((prev_mid_png, r_prev_mid))
+                            image_refs_remote.append(f"/{r_prev_mid}")
 
                     r_audio = ""
                     if bgm_wav is not None:
@@ -2455,29 +3344,71 @@ class H3JobManager:
                         "scene_lock": job["scene_lock"],
                         "action_text": prompts_list[prompt_idx],
                         "preset_key": preset_key,
+                        "target_preset_key": preset_key,
+                        "target_gpu": str(job.get("gpu") or "T4"),
+                        "is_audition": False,
+                        "compute_mode": str(job.get("mode") or "free"),
                         "num_frames": frames_per_act,
                         "seed": int(job["seed"]) + idx,
                         "soundscape": job["soundscape"],
                         "image_start": f"/{r_start}",
-                        "image_refs": [f"/{r_anchor}"],
+                        "image_refs": image_refs_remote,
                         "audio_guide": f"/{r_audio}" if r_audio else "",
                         "drive_check_updates": bool(job.get("drive_check_updates", True)),
                     }
                     span_lo = round(25.0 + 70.0 * ((idx - 1) / num_acts), 1)
                     span_hi = round(25.0 + 70.0 * (idx / num_acts), 1)
-                    acct, _ = self._run_remote_single_clip(
-                        job_id=job_id,
-                        step_tag=f"act_{idx:02d}",
-                        spec=spec,
-                        local_out_mp4=act_mp4,
-                        uploads=uploads,
-                        cancel_ev=cancel_ev,
-                        progress_span=(span_lo, span_hi),
-                    )
+                    act_goal_mode = bool(job.get("goal_mode"))
+                    act_attempt = 0
+                    while True:
+                        act_attempt += 1
+                        try:
+                            acct, _ = self._run_remote_single_clip(
+                                job_id=job_id,
+                                step_tag=f"act_{idx:02d}",
+                                spec=spec,
+                                local_out_mp4=act_mp4,
+                                uploads=uploads,
+                                cancel_ev=cancel_ev,
+                                progress_span=(span_lo, span_hi),
+                            )
+                            break
+                        except InterruptedError:
+                            raise
+                        except Exception as act_exc:
+                            msg_a = str(act_exc)
+                            is_fatal_stop = _is_non_retryable_remote_error(msg_a) or "确定性错误" in msg_a
+                            if (not act_goal_mode) or is_fatal_stop or act_attempt >= 8:
+                                raise
+                            with contextlib.suppress(OSError):
+                                if act_mp4.is_file():
+                                    act_mp4.unlink()
+                            with self._lock:
+                                j_g = self._jobs.get(job_id)
+                                if j_g:
+                                    gs = j_g.setdefault("goal_stats", {})
+                                    gs["recoveries"] = int(gs.get("recoveries") or 0) + 1
+                                    gs["last_interrupt_reason"] = msg_a[:120]
+                                    self._save_job_locked(j_g)
+                            self._log(
+                                job_id,
+                                f"🔄 [挂机自愈] 第 {idx}/{num_acts} 幕中断（{msg_a[:100]}），已清理残片并自动重试（第 {act_attempt + 1} 次）...",
+                            )
+                            if cancel_ev.wait(2.0):
+                                raise InterruptedError("任务已取消")
                     act_info = probe_media(act_mp4)
+                    if job.get("drive_cache"):
+                        self._sync_local_file_to_drive(
+                            job_id=job_id,
+                            filename=f"act_{idx:02d}.mp4",
+                            local_path=act_mp4,
+                            cache_account=str(job.get("drive_cache_account") or "auto"),
+                            fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                        )
                     prev_dir = job_dir / "acts_previews" / f"act_prev_{idx:02d}"
                     prev_frames = extract_preview_frames(act_mp4, prev_dir, count=4)
                     act_files.append(act_mp4)
+                    act_cut_ends.append(None)
                     with self._lock:
                         j = self._jobs[job_id]
                         j["acts"][idx - 1].update({
@@ -2492,12 +3423,19 @@ class H3JobManager:
                         })
                         j["progress_pct"] = round(25.0 + 70.0 * (idx / num_acts), 1)
                         self._save_job_locked(j)
+                    self._sync_job_manifest_to_drive(job_id)
                     self._log(job_id, f"✅ 第 {idx}/{num_acts} 幕完成（{acct} · {act_info.get('duration', 0):.1f}s）。")
 
             final_name = f"{job['title']}_{target_sec}s_final.mp4"
             final_mp4 = job_dir / "output" / final_name
-            self._log(job_id, "🧩 正在无缝去重拼接全片并封装 faststart...")
-            merge_acts_seamless(act_files, final_mp4, target_seconds=target_sec, full_bgm_wav=bgm_wav)
+            self._log(job_id, "🧩 正在无缝去重拼接全片（精准尾帧衔接 + 音频平滑交叉淡化）并封装 faststart...")
+            merge_acts_seamless(
+                act_files,
+                final_mp4,
+                target_seconds=target_sec,
+                full_bgm_wav=bgm_wav,
+                act_cut_ends=act_cut_ends,
+            )
             final_info = probe_media(final_mp4)
 
             if job["mode"] == "pro":

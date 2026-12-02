@@ -692,6 +692,57 @@ progress#jobProgressBar {
   background: var(--surface-alt);
 }
 
+.stage-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin: 10px 0 8px;
+}
+
+.stage-step {
+  text-align: center;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-step.done {
+  background: var(--free-bg);
+  border-color: var(--free-bd);
+  color: var(--free-fg);
+}
+
+.stage-step.active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: var(--accent);
+  color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.status-human {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text);
+  margin: 4px 0 8px;
+  line-height: 1.45;
+}
+
+.logs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
 .logs-pre {
   margin: 8px 0 0;
   padding: 10px;
@@ -699,11 +750,18 @@ progress#jobProgressBar {
   background: #0b1019;
   color: #d6e2f5;
   font-family: Consolas, "Cascadia Mono", monospace;
-  font-size: 0.76rem;
-  max-height: 220px;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  max-height: 260px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.log-line {
+  padding: 1px 0;
 }
 
 dialog {

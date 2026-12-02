@@ -2,6 +2,41 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.2.0] - 2026-12-03
+
+重磅升级版本：**挂机模式（Goal-Loop）**、**Pro A100 (40GB/80GB) 与 Pro L4 非大内存方案 C 四档自适应引擎**、**长视频四重一致性保障** 与 **全链路实战鲁棒性加固**。
+
+### Added
+- **🎯 挂机模式（Goal-Loop · 无人值守自动续传与守卡）**：
+  - **Free 多号自动断电续传**：开启挂机后自动启用 `persistent` 无限守卡策略，支持试镜完成后基于拉普拉斯锐度 + 曝光评分自动优选最清晰锚点帧并复用热机直奔全片连拍；单幕遇 60 分钟回收 / 404 / `SSLEOFError` 等瞬断自动自愈并跨号接力，支持最长守望时长门禁与真实守望轮次统计。
+  - **Pro 持续算力守望与中断自愈**：突破 5 次短重试上限，遇 A100/L4 短期 503 缺货时按 `15s → 25s → 45s → 75s → 90s` 持续守望（每轮先做 `adopt_runtime` 防孤儿付费机）；内置 **CCU 余额止损红线**（默认 `15 CCU`）与确定性报错快速止损（绝不空烧 CCU）；中途断连先原地探活热机，失联则安全释旧机并回到守望循环断点续拍；全链路支持一键 **「手动打断挂机」** 并秒级释放付费卡。
+  - **断电/重启 10 秒自动续拍横幅**：软件重启检测到未完成挂机任务（含试镜刚完的 `awaiting_anchor` 状态）时，顶部弹出 10 秒倒计时自动续拍横幅（支持立即续拍或取消），并完整保留原任务的账号池、挂机开关、CCU 止损线与绑定网盘。
+- **🚀 Pro A100 (40GB / 80GB) 四档自适应引擎**：
+  - 全面移除死板 `--preload 24000`，升级 `mmgp` 原生 **Dynamic Preload**（`preload_mb=0`, `video_preload_mode="dynamic"`）。
+  - 14B/20B 分层骨干：`speed`/`balanced` 走 14B HyperFlow + `Sol VAE` + `Sol-Attn` + `Profile 1` 全常驻；`quality_480p` 升级 **20B Pruned PDD 8步 + Qwen3-VL-32B Q4 + 原生 `X2-Detail VAE` (`h3_vae*2`) 直出 `1664×960`**（40G INT8 / 80G BF16）；`quality` 升级 **20B Pruned 720p 两阶段 Regenerate 2K IC (`8+3` 步) + 32B Q4 + 纯 SDPA**。
+  - 支持试镜与正片同骨干复用（省双倍下载）及 Drive 精准权重隔离过滤，实时展示参考 CCU 预算区间。
+- **⚡ Pro L4 (24GB VRAM · Ada `sm_89` · 非大内存) 方案 C 四档引擎**：
+  - 移除硬锁 `--preload 12000`，统一采用 **`Profile 4 + Dynamic Preload`** 错峰卸载防非大内存 OOM。
+  - `speed`（14B 4步 + Sol VAE/Attn）、`balanced`（14B 8步 + Sol VAE/Attn 零新增下载）、`quality_480p`（**方案 C：14B 8步 + 原生 `X2-Detail INT8 VAE` 直出 `1664×960`**，仅 +2.64 GB 缓存彻底淘汰外挂 RealESRGAN 涂抹感）、`quality`（14B 720p 两阶段 `6+3` + 32B Q4 错峰卸载 + Sol VAE + 纯 SDPA，低内存 `<28GB` 自动回退 4B TE）。
+- **🎬 长视频四重一致性保障**：
+  - 新增 `score_frame_quality()` 与 `select_best_anchor_frame()` 自动评选最清晰定妆帧；
+  - 新增 `extract_best_tail_frame()` 在上一幕最后 8 帧中防糊防眨眼精选衔接帧并返回精准裁尾时间戳（兼容 FFmpeg 8.x `-fps_mode passthrough`）；
+  - 第 2+ 幕启用 **双参考锁脸（`<Picture 1>` 全局定妆照 + `<Picture 2>` 上幕中段延续帧）**；
+  - `merge_acts_seamless()` 支持按精选尾帧精准裁切 + 幕间音轨 `60ms` `acrossfade` 零爆音平滑过渡。
+- **🛡️ 调度、网盘与交互全面升级**：
+  - **Free 查后再抢串行策略**：先只读 `GET /tun/m/ccu-info` 判资格与余额，确认空闲后激进串行抢卡（`max_in_flight=1`）。
+  - **Drive 三档容量分级保护**：`>=60GB` 完整模型缓存 + 断点、`5..60GB` 轻量分幕断点模式（保护 15GB 免费网盘）、`<5GB` 显式提示空间不足；互补式三向断点续拍 + 损坏分幕自动从 Drive 自愈。
+  - **Drive 模型回写异步实时进度日志**：每 12 秒上报文件序号、已传/总 GB、实时 MB/s 与 ETA 并天然保活会话。
+  - **全局防冲突二次确认 + 混合冲突一键并行**：本地任务不重叠、仅目标账号挂有网页端旧实例时，支持一键「仅释放重叠网页端实例，并与现有任务并行启动」。
+  - **大白话增量可复制日志 & 5 阶段可视化进度条**：不打断文本选中与上翻阅读；修复错误日志被进度正则吞字、修复多行/空行提示词触发 Wan2GP `multi_prompts_gen_type='PG'` 报错。
+
+### Changed & Fixed
+- Pro 503 默认重试提升至 5 次（`8s → 12s → 18s → 25s`）并在每次 503 前先做 `adopt_runtime` 校验。
+- 全量纳入 `SSLError / SSLEOFError / UNEXPECTED_EOF_WHILE_READING / IncompleteRead / RemoteDisconnected / No space left` 瞬断识别，轮询层直接原地重连不影响云端生成。
+- 自动化测试由 23 项扩展至 **37 项全通过**。
+
+---
+
 ## [0.1.0] - 2026-12-02
 
 首个公开预览版本，打通 **Windows 独立桌面客户端 + Colab Notebook + AI Agent Skill** 全链路。

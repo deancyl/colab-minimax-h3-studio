@@ -392,13 +392,15 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
                     lim_gb = int(sq.get("limit", 0)) / (1024 ** 3) if sq.get("limit") else 0.0
                     use_gb = int(sq.get("usage", 0)) / (1024 ** 3) if sq.get("usage") else 0.0
                     free_gb = max(0.0, lim_gb - use_gb) if lim_gb > 0 else 0.0
-                    if lim_gb > 0 and free_gb < 25.0:
-                        reasons.append(f"{aname}: Drive 剩余空间不足 ({free_gb:.1f} GB < 25 GB)")
+                    if lim_gb > 0 and free_gb < 5.0:
+                        reasons.append(f"{aname}: Drive 剩余空间不足 ({free_gb:.1f} GB < 5 GB，已保护防爆 Gmail)")
                         continue
+                    is_full_cache = (lim_gb == 0.0) or (free_gb >= 60.0)
+                    storage_tier = "full_cache" if is_full_cache else "checkpoint_only"
 
                     quota_updates[aname] = pid
                     root_fid = _ensure_folder(tok, pid, root_name)
-                    ckpts_fid = _ensure_folder(tok, pid, "ckpts", parent_id=root_fid)
+                    ckpts_fid = _ensure_folder(tok, pid, "ckpts", parent_id=root_fid) if is_full_cache else ""
                     jobs_fid = _ensure_folder(tok, pid, "jobs", parent_id=root_fid)
                     out_res: Dict[str, Any] = {
                         "ok": True,
@@ -411,8 +413,17 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
                         "jobs_folder_id": jobs_fid,
                         "storage_total_gb": round(lim_gb, 1),
                         "storage_free_gb": round(free_gb, 1),
+                        "storage_tier": storage_tier,
+                        "allow_ckpt_cache": is_full_cache,
+                        "allow_job_checkpoints": True,
                         "quota_map_updates": quota_updates,
                     }
+                    if req_acc.lower() == "auto" and not is_full_cache and not allow_en:
+                        if "_fallback_ckpt_only" not in action_by_acc:
+                            if include_token:
+                                out_res["access_token"] = tok
+                            action_by_acc["_fallback_ckpt_only"] = out_res
+                        continue
                     if req_acc.lower() == "auto" and pref_acc and aname != pref_acc and pref_acc in action_by_acc:
                         out_res["preferred_action"] = action_by_acc[pref_acc]
                     if include_token:
@@ -421,6 +432,12 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
                 except Exception as exc:
                     reasons.append(f"{aname}: {exc}")
                     continue
+
+        if "_fallback_ckpt_only" in action_by_acc:
+            fb_res = dict(action_by_acc["_fallback_ckpt_only"])
+            if pref_acc and fb_res.get("account") != pref_acc and pref_acc in action_by_acc:
+                fb_res["preferred_action"] = action_by_acc[pref_acc]
+            return fb_res
 
         first_action = action_by_acc.get(req_acc) or action_by_acc.get(pref_acc) or (next(iter(action_by_acc.values()), None))
         fail_res: Dict[str, Any] = {
@@ -511,6 +528,159 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             return {"ok": False, "found": True, "error": "partial_download_incomplete"}
         os.replace(part_p, local_dest)
         return {"ok": True, "found": True, "file_id": fid, "size": local_dest.stat().st_size}
+
+    if action == "upload_drive_job_file":
+        import hashlib as _hl
+        import urllib.error as _uerr
+        import urllib.parse as _uparse
+        import urllib.request as _ureq
+
+        aname = str(params.get("account") or "").strip()
+        qp = str(params.get("quota_project_id") or "").strip()
+        jobs_fid = str(params.get("jobs_folder_id") or "").strip()
+        job_id_s = str(params.get("job_id") or "").strip()
+        filename = str(params.get("filename") or "").strip()
+        local_src = Path(str(params.get("local_path") or "")).resolve()
+        if not aname or not jobs_fid or not job_id_s or not filename or not local_src.is_file():
+            return {"ok": False, "uploaded": False, "error": "invalid_params"}
+
+        creds = svc.auth_manager.get_credentials(aname)
+        tok = str(creds.token or "")
+        hdrs = {"Authorization": f"Bearer {tok}"}
+        if qp:
+            hdrs["X-Goog-User-Project"] = qp
+
+        def _req_json_up(url: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+            h = dict(hdrs)
+            raw_b = None
+            if payload is not None:
+                raw_b = json.dumps(payload).encode("utf-8")
+                h["Content-Type"] = "application/json"
+            req = _ureq.Request(url, data=raw_b, headers=h, method=method)
+            try:
+                with _ureq.urlopen(req, timeout=30.0) as resp:
+                    txt = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, (json.loads(txt) if txt.strip() else {})
+            except _uerr.HTTPError as he:
+                txt = he.read().decode("utf-8", errors="replace")
+                try:
+                    return he.code, json.loads(txt)
+                except Exception:
+                    return he.code, {"raw": txt[:200]}
+
+        esc_j = job_id_s.replace("\\", "\\\\").replace("'", "\\'")
+        q_j = _uparse.quote(f"name = '{esc_j}' and '{jobs_fid}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false")
+        st_j, d_j = _req_json_up(f"https://www.googleapis.com/drive/v3/files?q={q_j}&fields=files(id)&pageSize=1")
+        j_files = d_j.get("files") or [] if st_j == 200 else []
+        if j_files and j_files[0].get("id"):
+            job_fid = str(j_files[0]["id"])
+        else:
+            st_c, d_c = _req_json_up(
+                "https://www.googleapis.com/drive/v3/files?fields=id",
+                method="POST",
+                payload={"name": job_id_s, "mimeType": "application/vnd.google-apps.folder", "parents": [jobs_fid]},
+            )
+            if st_c not in (200, 201) or not d_c.get("id"):
+                return {"ok": False, "uploaded": False, "error": f"create_job_folder_http_{st_c}"}
+            job_fid = str(d_c["id"])
+
+        total_sz = local_src.stat().st_size
+        h_md5 = _hl.md5()
+        with open(local_src, "rb") as fh:
+            for blk in iter(lambda: fh.read(1024 * 1024), b""):
+                h_md5.update(blk)
+        local_md5 = h_md5.hexdigest()
+
+        esc_f = filename.replace("\\", "\\\\").replace("'", "\\'")
+        q_f = _uparse.quote(f"name = '{esc_f}' and '{job_fid}' in parents and trashed = false")
+        st_f, d_f = _req_json_up(f"https://www.googleapis.com/drive/v3/files?q={q_f}&fields=files(id,size,md5Checksum)&pageSize=1")
+        existing_fid = ""
+        if st_f == 200 and (d_f.get("files") or []):
+            f0 = d_f["files"][0]
+            existing_fid = str(f0.get("id") or "")
+            if int(f0.get("size") or -1) == total_sz and str(f0.get("md5Checksum") or "").lower() == local_md5:
+                return {"ok": True, "uploaded": False, "skipped": True, "file_id": existing_fid, "size": total_sz}
+
+        init_hdrs = {
+            **hdrs,
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "application/octet-stream",
+            "X-Upload-Content-Length": str(total_sz),
+        }
+        if existing_fid:
+            init_url = f"https://www.googleapis.com/upload/drive/v3/files/{_uparse.quote(existing_fid)}?uploadType=resumable&fields=id,size"
+            init_method = "PATCH"
+            init_meta = {"name": filename}
+        else:
+            init_url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size"
+            init_method = "POST"
+            init_meta = {"name": filename, "parents": [job_fid]}
+
+        req_i = _ureq.Request(init_url, data=json.dumps(init_meta).encode("utf-8"), headers=init_hdrs, method=init_method)
+        with _ureq.urlopen(req_i, timeout=30.0) as resp_i:
+            sess_url = resp_i.headers.get("Location") or ""
+        if not sess_url:
+            return {"ok": False, "uploaded": False, "error": "missing_resumable_location"}
+
+        chunk_sz = 8 * 1024 * 1024
+        uploaded_fid = existing_fid
+        with open(local_src, "rb") as fh:
+            if total_sz == 0:
+                req_p = _ureq.Request(sess_url, data=b"", headers={"Content-Length": "0"}, method="PUT")
+                with _ureq.urlopen(req_p, timeout=60.0) as resp_p:
+                    body = json.loads(resp_p.read().decode("utf-8", errors="replace") or "{}")
+                    uploaded_fid = str(body.get("id") or uploaded_fid)
+            else:
+                offset = 0
+                while offset < total_sz:
+                    chunk = fh.read(chunk_sz)
+                    if not chunk:
+                        break
+                    end_b = offset + len(chunk) - 1
+                    p_hdrs = {
+                        "Content-Length": str(len(chunk)),
+                        "Content-Range": f"bytes {offset}-{end_b}/{total_sz}",
+                    }
+                    req_p = _ureq.Request(sess_url, data=chunk, headers=p_hdrs, method="PUT")
+                    try:
+                        with _ureq.urlopen(req_p, timeout=180.0) as resp_p:
+                            txt = resp_p.read().decode("utf-8", errors="replace")
+                            if txt.strip():
+                                body = json.loads(txt)
+                                uploaded_fid = str(body.get("id") or uploaded_fid)
+                    except _uerr.HTTPError as he:
+                        if he.code != 308:
+                            raise
+                    offset += len(chunk)
+        return {"ok": True, "uploaded": True, "skipped": False, "file_id": uploaded_fid, "size": total_sz}
+
+    if action == "probe_account_eligibility":
+        from pydantic import BaseModel, ConfigDict
+
+        class _RawCcu(BaseModel):
+            model_config = ConfigDict(extra="allow")
+
+        acct_name = str(params.get("account") or "").strip()
+        gpu_want = str(params.get("gpu") or "T4").strip().upper() or "T4"
+        if not acct_name:
+            raise ValueError("probe_account_eligibility requires account")
+        cli = svc._client_factory(acct_name)
+        raw_obj = cli._issue_request(f"{cli.colab_domain}/tun/m/ccu-info", schema=_RawCcu)
+        raw_d = raw_obj.model_dump() if hasattr(raw_obj, "model_dump") else {}
+        elig_gpus = [str(g).upper() for g in (raw_d.get("eligibleGpus") or [])]
+        inelig_gpus = [str(g).upper() for g in (raw_d.get("ineligibleGpus") or [])]
+        assign_cnt = int(raw_d.get("assignmentsCount") or 0)
+        bal = float(raw_d.get("currentBalance") or 0.0)
+        return {
+            "ok": True,
+            "account": acct_name,
+            "gpu": gpu_want,
+            "eligible_gpus": elig_gpus,
+            "ineligible_gpus": inelig_gpus,
+            "gpu_eligible": (gpu_want in elig_gpus) if (elig_gpus or inelig_gpus) else True,
+            "assignments_count": assign_cnt,
+            "ccu_balance": bal,
+        }
 
     raise ValueError(f"Unsupported bridge RPC action: {action!r}")
 

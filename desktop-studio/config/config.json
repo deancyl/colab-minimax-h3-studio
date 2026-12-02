@@ -1,7 +1,7 @@
 {
   "name": "colab-minimax-h3-gui",
   "title": "Colab MiniMax-H3 Studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "port": 18775,
   "colab_bridge_dir": "",
   "default_session_name": "h3-studio-task",

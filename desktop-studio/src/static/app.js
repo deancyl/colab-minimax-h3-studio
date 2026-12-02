@@ -16,10 +16,57 @@ const state = {
   pollTimer: null,
   drivePrefs: null,
   driveAccountDirty: false,
+  logPlainMode: true,
+  logAutoScrollPaused: false,
+  renderedLogJobId: "",
+  renderedLogMode: true,
+  renderedLogCount: 0,
+  renderedLastRawLine: "",
+  hasSyncedInitialJob: false,
+  specSyncedJobId: "",
+  pendingResumeJobId: "",
 };
 
 const HALLUCINATION_WORDS = ["骑马", "horse", "riding", "reins", "gallop", "马匹"];
 const GPU_SPEED_MULT = { T4: 1.0, L4: 0.48, G4: 0.42, A100: 0.25, H100: 0.16 };
+const GPU_CCU_RATE_PER_HR = {
+  T4: [1.2, 1.8],
+  L4: [2.0, 4.8],
+  G4: [4.5, 10.0],
+  A100: [5.5, 13.0],
+  H100: [10.0, 18.0],
+};
+const A100_CLASS_REL_MULT = { A100: 1.0, G4: 1.35, H100: 0.68 };
+
+function isA100ClassSelection() {
+  if (state.mode !== "pro") return false;
+  const gpu = ($("gpuSelect") && $("gpuSelect").value) || "L4";
+  return gpu === "A100" || gpu === "H100" || gpu === "G4";
+}
+
+function isL4Selection() {
+  if (state.mode !== "pro") return false;
+  const gpu = ($("gpuSelect") && $("gpuSelect").value) || "L4";
+  return gpu === "L4";
+}
+
+function syncPresetOptionLabels() {
+  const sel = $("presetSelect");
+  if (!sel || !state.presets || Object.keys(state.presets).length === 0) return;
+  const useA100 = isA100ClassSelection();
+  const useL4 = isL4Selection();
+  for (const opt of sel.options) {
+    const info = state.presets[opt.value];
+    if (!info) continue;
+    if (useA100 && info.a100_label) {
+      opt.textContent = info.a100_label;
+    } else if (useL4 && info.l4_label) {
+      opt.textContent = info.l4_label;
+    } else {
+      opt.textContent = info.label || opt.value;
+    }
+  }
+}
 
 function $(id) {
   return document.getElementById(id);
@@ -96,23 +143,66 @@ function updateEtaBadge() {
   const preset = state.presets[presetKey] || { label: presetKey, t4_min_per_5s: 9.0 };
   const audPresetObj = state.presets[audPreset] || { t4_min_per_5s: audPreset === "speed" ? 5.5 : 9.0 };
   const gpu = state.mode === "free" ? "T4" : ($("gpuSelect").value || "L4");
-  const mult = GPU_SPEED_MULT[gpu] || 1.0;
-  const actSec = dur === 5 ? 5 : 15;
-  const minPerAct = preset.t4_min_per_5s * (actSec / 5.0) * mult;
-  const totalMin = Math.max(1, Math.round(minPerAct * durInfo.acts));
-  const maxMin = Math.max(totalMin + 2, Math.round(totalMin * 1.25));
-  const audMin = Math.max(1, Math.round(audPresetObj.t4_min_per_5s * mult));
+  const isA100Class = isA100ClassSelection();
+  const isL4Pro = isL4Selection();
+  const isMicroSliced = state.mode === "free" && (presetKey === "quality" || presetKey === "quality_480p") && dur > 5;
+  const effActs = isMicroSliced ? Math.max(1, Math.round(dur / 5)) : durInfo.acts;
+  // 360-frame (15s) act runs 4 sliding windows (124f window, 18f overlap, 5f discard -> net 101f/window), not 3!
+  const windowsPerAct = isMicroSliced || dur === 5 ? 1 : 4;
+
+  let minPerAct;
+  let audMin;
+  if (isA100Class && typeof preset.a100_min_per_5s === "number") {
+    const rel = A100_CLASS_REL_MULT[gpu] || 1.0;
+    minPerAct = preset.a100_min_per_5s * windowsPerAct * rel;
+    const is20bTarget = presetKey === "quality_480p" || presetKey === "quality";
+    const audBase = is20bTarget && audPreset !== "quality_480p" && audPreset !== "quality"
+      ? 2.8
+      : (typeof audPresetObj.a100_min_per_5s === "number" ? audPresetObj.a100_min_per_5s : 2.3);
+    audMin = Math.max(1, Math.round(audBase * rel));
+  } else if (isL4Pro && typeof preset.l4_min_per_5s === "number") {
+    minPerAct = preset.l4_min_per_5s * windowsPerAct;
+    const audBaseL4 = typeof audPresetObj.l4_min_per_5s === "number" ? audPresetObj.l4_min_per_5s : 4.2;
+    audMin = Math.max(1, Math.round(audBaseL4));
+  } else {
+    const mult = GPU_SPEED_MULT[gpu] || 1.0;
+    minPerAct = preset.t4_min_per_5s * windowsPerAct * mult;
+    audMin = Math.max(1, Math.round(audPresetObj.t4_min_per_5s * mult));
+  }
+
+  const totalMin = Math.max(1, Math.round(minPerAct * effActs));
+  const maxMin = Math.max(totalMin + 2, Math.round(totalMin * 1.2));
   const reuseTip =
     dur === 5 && presetKey === audPreset
       ? "（5 秒成片与试镜同档，选帧后直接复用零重拍）"
-      : `（第 1 步试镜热机约 ${audMin} 分钟）`;
-  const coldTip = "；新开机首次拉取 ~22GB 权重约需额外 +11–13 分钟";
-  const free720Tip =
-    state.mode === "free" && presetKey === "quality"
-      ? " · Free T4 720p 可零 OOM 运行但单幕极慢，长片建议 480p 均衡/精修。"
-      : "。";
+      : (isA100Class && (presetKey === "quality_480p" || presetKey === "quality") && audPreset !== "quality_480p" && audPreset !== "quality")
+        ? `（第 1 步试镜约 ${audMin} 分钟 · 自动复用 20B 骨干零双倍下载）`
+        : `（第 1 步试镜约 ${audMin} 分钟）`;
+
+  let ccuTip = "";
+  if (state.mode === "pro") {
+    const rates = GPU_CCU_RATE_PER_HR[gpu] || [2.0, 5.0];
+    const ccuLo = Math.max(0.2, (totalMin / 60.0) * rates[0]);
+    const ccuHi = Math.max(ccuLo + 0.3, (maxMin / 60.0) * rates[1]);
+    ccuTip = ` · 预计热机消耗约 ${ccuLo.toFixed(1)}–${ccuHi.toFixed(1)} CCU`;
+  }
+
+  const coldTip = state.mode === "pro"
+    ? "；建议开启 5TB 网盘缓存省冷启下载烧费"
+    : "；首次开机拉模型约 +4–6 分钟（有网盘缓存可省去）";
+
+  let modeExtraTip = "。";
+  if (isA100Class && preset.a100_desc) {
+    modeExtraTip = ` · 引擎策略：${preset.a100_desc}。`;
+  } else if (isL4Pro && preset.l4_desc) {
+    modeExtraTip = ` · 引擎策略：${preset.l4_desc}。`;
+  } else if (state.mode === "free" && presetKey === "quality") {
+    modeExtraTip = ` · 自动走 6+2 步并切为 ${effActs}×5 秒短幕（每幕 ~23–26 分钟，防 60 分钟回收）。`;
+  } else if (presetKey === "quality_480p") {
+    modeExtraTip = ` · 每幕约 ${Math.round(minPerAct)} 分钟，拍完同机 AI 2x 超分至 1664×960${isMicroSliced ? `（已切为 ${effActs}×5 秒短幕防超时）` : ""}。`;
+  }
   $("etaBadge").textContent =
-    `预计正式连拍耗时：${dur} 秒 (${durInfo.acts} 幕) · ${gpu} 热机约 ${totalMin}–${maxMin} 分钟${reuseTip}${coldTip}${free720Tip}`;
+    `预计正式连拍耗时：${dur} 秒 (${effActs} 幕) · ${gpu} 约 ${totalMin}–${maxMin} 分钟${ccuTip}${reuseTip}${coldTip}${modeExtraTip}`;
 }
 
 function renderModeControls() {
@@ -130,6 +220,7 @@ function renderModeControls() {
     notice.textContent =
       "免费模式已隔离保护：仅使用 Free 账号并锁定 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。";
   }
+  syncPresetOptionLabels();
   renderAccountList();
   updateEtaBadge();
 }
@@ -234,11 +325,57 @@ function renderAccountList() {
   }
 }
 
+function updateSpecSyncHint(text, isDirty = false) {
+  const el = $("specSyncHint");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.textContent = text;
+  el.style.color = isDirty ? "var(--pro-fg)" : "var(--accent)";
+  el.hidden = false;
+}
+
+function markSpecFormEditedByUser() {
+  if (state.activeJob && state.specSyncedJobId === state.activeJob.job_id) {
+    const live = state.activeJob.state === "running" || state.activeJob.state === "waiting_gpu" || state.activeJob.state === "awaiting_anchor";
+    if (live) {
+      updateSpecSyncHint(
+        `已修改配置（将用于下一次新任务，不会改动当前运行中任务 ${state.activeJob.title || state.activeJob.job_id}）`,
+        true
+      );
+    } else {
+      updateSpecSyncHint("");
+    }
+  }
+}
+
 function restoreJobPrompts(job) {
   if (!job) return;
+  if (job.mode && (job.mode === "free" || job.mode === "pro")) {
+    const modeRadio = document.querySelector(`input[name="compute_mode"][value="${job.mode}"]`);
+    if (modeRadio) {
+      modeRadio.checked = true;
+      state.mode = job.mode;
+      renderModeControls();
+    }
+  }
+  if (job.gpu && $("gpuSelect") && [...$("gpuSelect").options].some((o) => o.value === job.gpu)) {
+    $("gpuSelect").value = job.gpu;
+    syncPresetOptionLabels();
+  }
+  if (job.wait_policy && $("waitPolicySelect") && [...$("waitPolicySelect").options].some((o) => o.value === job.wait_policy)) {
+    $("waitPolicySelect").value = job.wait_policy;
+  }
   if (job.duration_sec != null) {
     const durRadio = document.querySelector(`input[name="duration_sec"][value="${job.duration_sec}"]`);
     if (durRadio) durRadio.checked = true;
+  }
+  const audSel = $("auditionPresetSelect");
+  if (audSel && job.audition_preset && [...audSel.options].some((o) => o.value === job.audition_preset)) {
+    audSel.value = job.audition_preset;
   }
   const presetSel = $("presetSelect");
   if (presetSel && job.preset_key && [...presetSel.options].some((o) => o.value === job.preset_key)) {
@@ -264,6 +401,26 @@ function restoreJobPrompts(job) {
       ? "历史任务曾外挂 BGM 配乐（重跑需重新上传）"
       : "不上传则由模型自动生成背景音";
   }
+  if ($("goalModeCheck")) {
+    $("goalModeCheck").checked = Boolean(job.goal_mode);
+    if ($("goalModeOptions")) $("goalModeOptions").hidden = !Boolean(job.goal_mode);
+  }
+  if ($("goalAutoAnchorCheck") && job.goal_auto_anchor !== undefined) {
+    $("goalAutoAnchorCheck").checked = Boolean(job.goal_auto_anchor);
+  }
+  if ($("goalMaxHoursSelect") && job.goal_max_hours !== undefined) {
+    const mh = String(job.goal_max_hours);
+    if ([...$("goalMaxHoursSelect").options].some((o) => o.value === mh)) {
+      $("goalMaxHoursSelect").value = mh;
+    }
+  }
+  if ($("goalMinCcuInput") && job.goal_min_ccu_guard !== undefined) {
+    $("goalMinCcuInput").value = String(job.goal_min_ccu_guard);
+  }
+  state.specSyncedJobId = job.job_id || "";
+  const presetObj = state.presets[job.preset_key];
+  const pLabel = (presetObj && presetObj.label) || job.preset_label || job.preset_key || "-";
+  updateSpecSyncHint(`已同步当前查看任务「${job.title || job.job_id}」配置：${job.duration_sec}s · ${pLabel}`, false);
   updateActVisibility();
   checkHallucinationWarning();
 }
@@ -318,6 +475,275 @@ function stateLabel(st) {
   return map[st] || [st || "-", "pill"];
 }
 
+function formatMmSsZh(raw) {
+  const s = String(raw || "").trim();
+  const m1 = s.match(/^(\d+):(\d{2})$/);
+  if (m1) {
+    const mm = parseInt(m1[1], 10);
+    const ss = parseInt(m1[2], 10);
+    if (mm > 0) return ss > 0 ? `${mm} 分 ${ss} 秒` : `${mm} 分钟`;
+    return `${ss} 秒`;
+  }
+  const m2 = s.match(/^(\d+)m\s*(\d+)s$/i);
+  if (m2) {
+    const mm = parseInt(m2[1], 10);
+    const ss = parseInt(m2[2], 10);
+    return mm > 0 ? `${mm} 分 ${ss} 秒` : `${ss} 秒`;
+  }
+  return s;
+}
+
+function humanizeStatusBody(rawText, winHint = "") {
+  const txt = String(rawText || "").trim();
+  if (!txt) return "";
+
+  const winM = txt.match(/Sliding Window\s+(\d+)\s*\/\s*(\d+)/i);
+  const winTag = winM ? `第 ${winM[1]}/${winM[2]} 段 · ` : (winHint ? `${winHint} · ` : "");
+
+  // Never let progress regexes swallow fatal error/failure lines (e.g. WGP_FAILED logs containing Triton Compiled)
+  if (/❌|WGP_FAILED|\[ERROR\]|失败：/.test(txt)) {
+    const errM = txt.match(/\[ERROR\]\s*([^\r\n]+)/);
+    const prefixM = txt.match(/^(❌[^：:]+[：:])/);
+    if (errM) {
+      const prefix = prefixM ? `${prefixM[1]} ` : "❌ 云端生成报错：";
+      return `${prefix}${errM[1].trim()}`;
+    }
+    return txt.replace(/\s*\r?\n\s*/g, " | ");
+  }
+
+  // Model download line simplified
+  let m = txt.match(/首次冷启动下载云端模型中：已下载\s*([\d.]+\s*GB).*?([\d.]+\s*MB\/s)/);
+  if (m) {
+    return `⬇️ 正在下载视频模型：已下 ${m[1]}（网速 ${m[2]}）`;
+  }
+  if (/首次冷启动下载云端模型中：已下载\s*0\.0\s*GB/.test(txt)) {
+    return "⬇️ 刚开始下载视频模型（首次开机需几分钟，有网盘缓存后可复用）...";
+  }
+  if (/正在安装云端推理依赖/.test(txt)) {
+    return "🔧 正在准备云端运行环境（约 30 秒）...";
+  }
+  if (/云端生成已后台启动/.test(txt)) {
+    return "🚀 云端显卡已开工，每 25 秒自动更新一次进度...";
+  }
+  if (/\[WanGP\]\[Triton\]\s*Compiled/i.test(txt)) {
+    return "⚙️ 显卡热身完成，马上开始画画...";
+  }
+  if (/Loading Model/i.test(txt)) {
+    if (/FL2VA/i.test(txt)) return "📦 正在把试镜模型搬进显卡，马上开工...";
+    if (/Ref2VA/i.test(txt)) return "📦 正在把连拍锁脸模型搬进显卡，马上开工...";
+    return "📦 正在把视频模型搬进显卡，马上开工...";
+  }
+  if (/VAE Encoding:/i.test(txt)) {
+    const pm = txt.match(/(\d+)%/);
+    return `🖼️ ${winTag}正在准备清晰画布底图（${pm ? `${pm[1]}%` : "马上好"}）...`;
+  }
+  if (/Encoding Text Prompt/i.test(txt)) {
+    return `📝 ${winTag}正在读懂你的剧本要求...`;
+  }
+  if (/Preparing Conditioning/i.test(txt)) {
+    return `🖼️ ${winTag}对照定妆照和上一秒画面，准备续画...`;
+  }
+  if (/Latent Upscaling|Upscaling H3 latent/i.test(txt)) {
+    return `🔍 ${winTag}初稿画好了，正在放大成高清尺寸...`;
+  }
+
+  // Phase 2 tqdm: H3 phase 2 denoising:  67%|...| 2/3 [11:45<05:53, 353.87s/it]
+  m = txt.match(/H3\s+phase\s*2\s+denoising:.*?(\d+)\/(\d+)\s*\[([^<\]]+)<([^,\]]+)/i);
+  if (m) {
+    const stepCur = parseInt(m[1], 10);
+    const remRaw = String(m[4] || "").trim();
+    if (stepCur === 0 || remRaw === "?") {
+      return `✨ ${winTag}开始高清精修（共 ${m[2]} 步，最慢的环节，每步约 6~7 分钟，正在起跑...）`;
+    }
+    return `✨ ${winTag}高清精修 第 ${m[1]}/${m[2]} 步（已修 ${formatMmSsZh(m[3])}，本段精修还剩约 ${formatMmSsZh(remRaw)}）`;
+  }
+  m = txt.match(/\[(\d+)\/(\d+)\].*Denoising Second Phase/i);
+  if (m) {
+    return `✨ ${winTag}高清精修 第 ${m[1]}/${m[2]} 步（最慢的环节，每步约 6~7 分钟，请耐心等）`;
+  }
+  if (/Phase 2\/2 High Resolution/i.test(txt)) {
+    return `✨ ${winTag}进入高清精修阶段（最慢的环节，请耐心等）...`;
+  }
+
+  // Phase 1 tqdm: H3 phase 1 denoising:  67%|...| 4/6 [04:32<02:15, 67.82s/it]
+  m = txt.match(/H3\s+phase\s*1\s+denoising:.*?(\d+)\/(\d+)\s*\[([^<\]]+)<([^,\]]+)/i);
+  if (m) {
+    const stepCur = parseInt(m[1], 10);
+    const remRaw = String(m[4] || "").trim();
+    if (stepCur === 0 || remRaw === "?") {
+      return `🎨 ${winTag}开始画初稿（共 ${m[2]} 步，每步约 1 分钟）...`;
+    }
+    return `🎨 ${winTag}画初稿 第 ${m[1]}/${m[2]} 步（已画 ${formatMmSsZh(m[3])}，初稿还剩约 ${formatMmSsZh(remRaw)}）`;
+  }
+  m = txt.match(/\[(\d+)\/(\d+)\].*Denoising First Phase/i);
+  if (m) {
+    return `🎨 ${winTag}画初稿 第 ${m[1]}/${m[2]} 步（每步约 1 分钟）...`;
+  }
+  if (/Phase 1\/2 Low Resolution/i.test(txt)) {
+    return `🎨 ${winTag}开始画本段初稿...`;
+  }
+
+  // Single-phase denoising tqdm or bracket format
+  m = txt.match(/H3\s+denoising:.*?(\d+)\/(\d+)\s*\[([^<\]]+)<([^,\]]+)/i);
+  if (m) {
+    const stepCur = parseInt(m[1], 10);
+    const remRaw = String(m[4] || "").trim();
+    if (stepCur === 0 || remRaw === "?") {
+      return `🎨 ${winTag}开始画画面（共 ${m[2]} 步）...`;
+    }
+    return `🎨 ${winTag}正在画画面 第 ${m[1]}/${m[2]} 步（已画 ${formatMmSsZh(m[3])}，还剩约 ${formatMmSsZh(remRaw)}）`;
+  }
+  m = txt.match(/\[(\d+)\/(\d+)\]\s*Denoising\s*\|\s*([^/]+)\/\s*(.+)$/i);
+  if (m) {
+    return `🎨 ${winTag}正在画画面 第 ${m[1]}/${m[2]} 步（已画 ${formatMmSsZh(m[3])} / 预计共 ${formatMmSsZh(m[4])}）`;
+  }
+
+  // VAE Decoding & Audio
+  m = txt.match(/\[(\d+)\/(\d+)\].*VAE Decoding/i);
+  if (m) {
+    const cur = parseInt(m[1], 10);
+    const tot = Math.max(1, parseInt(m[2], 10));
+    const pct = Math.min(100, Math.round((cur * 100) / tot));
+    return `🎞️ ${winTag}画面画好了，正在导出成视频（${pct}%，约 2~3 分钟）`;
+  }
+  if (/VAE Decoding/i.test(txt)) {
+    return `🎞️ ${winTag}画面画好了，开始导出成视频...`;
+  }
+  if (/Decoding H3 Stereo Audio/i.test(txt)) {
+    return `🔊 ${winTag}正在配音乐和声音，这一段马上就好！`;
+  }
+
+  // Common Colab network/recycle errors simplified
+  if (/404 Client Error: Not Found.*\/api\/kernels/i.test(txt)) {
+    if (/原地探活/.test(txt)) return "🩺 显卡突然失联，正在确认是不是被 Google 收回去了...";
+    return "⚠️ 这台云端显卡已被 Google 回收下线，正在尝试恢复或换号接力...";
+  }
+  if (/HTTPSConnectionPool.*Read timed out/i.test(txt)) {
+    return txt.replace(/HTTPSConnectionPool\([^)]+\):\s*Read timed out[^）)]*/i, "连 Google 机房超时没响应");
+  }
+  if (/Failed to issue request POST\s+https?:\/\/[^\s:）)]+/i.test(txt)) {
+    const accMatch = txt.match(/[?&]accelerator=([A-Z0-9_]+)/i);
+    const accName = accMatch ? accMatch[1].toUpperCase() : "";
+    let friendlyAssign = "Google 机房显卡暂时没空位或分配超时 (503)";
+    if (["A100", "H100", "L4", "G4"].includes(accName)) {
+      friendlyAssign = `Google 机房 ${accName} 暂时缺货或分配超时 (503)`;
+    } else if (accName) {
+      friendlyAssign = `Google 机房 ${accName} 显卡暂时没空位 (503)`;
+    }
+    return txt.replace(/Failed to issue request POST\s+https?:\/\/[^\s:）)]+(?::\s*Service Unavailable)?/i, friendlyAssign);
+  }
+  return txt;
+}
+
+function humanizeLogLine(rawLine, winHint = "") {
+  const s = String(rawLine || "");
+  const m = s.match(/^(\[\d{2}:\d{2}:\d{2}\])\s*(?:\[([^\]]+)\]\s*)?([\s\S]*)$/);
+  if (!m) return humanizeStatusBody(s, winHint);
+  const ts = m[1];
+  const acct = m[2] ? `[${m[2]}] ` : "";
+  const body = humanizeStatusBody(m[3], winHint);
+  return `${ts} ${acct}${body}`;
+}
+
+function computeActiveStage(job, latestWindowHint = "") {
+  const st = String(job.state || "");
+  const txt = `${job.status_text || ""} ${(job.logs || []).slice(-3).join(" ")}`;
+  if (st === "completed") return 5;
+  if (st === "waiting_gpu" || /探测 Free T4|排队抢占|抢卡|连接.*运行时/.test(txt)) return 0;
+  if (/正在安装云端推理依赖|冷启动下载|Google Drive.*恢复|Loading Model|载入显存|上传并启动/.test(txt)) return 1;
+  if (/备份.*Google Drive|无缝去重拼接|正在下载|已提取 4 张候选帧|已保存|awaiting_anchor/.test(txt) || st === "awaiting_anchor") return 4;
+  if (/VAE Decoding|Stereo Audio|视频帧|立体声|AI 2x 超分|RealESRGAN/.test(txt)) return 3;
+  if (/Denoising|Encoding Text Prompt|Preparing Conditioning|Latent Upscaling|Triton|Sliding Window|正在拍摄第/.test(txt) || latestWindowHint) return 2;
+  return st === "running" ? 1 : 0;
+}
+
+function actStatusZh(status) {
+  const s = String(status || "");
+  if (s === "done" || s === "completed") return "已完成 ✓";
+  if (s === "running") return "拍摄中...";
+  if (s === "failed") return "已中断";
+  return "排队中";
+}
+
+function isSelectionInside(el) {
+  if (!el || !window.getSelection) return false;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString()) return false;
+  try {
+    return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
+  } catch {
+    return false;
+  }
+}
+
+function renderJobLogsIncremental(job) {
+  const logEl = $("jobLogsPre");
+  if (!logEl) return;
+  const rawLogs = Array.isArray(job.logs) ? job.logs : [];
+  const plainMode = Boolean(state.logPlainMode);
+  const lastRaw = rawLogs.length > 0 ? String(rawLogs[rawLogs.length - 1]) : "";
+
+  // Never nuke the user's active text selection!
+  const userSelecting = isSelectionInside(logEl);
+  const sameJobAndMode =
+    state.renderedLogJobId === job.job_id && state.renderedLogMode === plainMode;
+
+  if (sameJobAndMode && rawLogs.length === state.renderedLogCount && lastRaw === state.renderedLastRawLine) {
+    return;
+  }
+
+  const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
+
+  // Compute running Sliding Window hint across logs so tqdm lines carry "第 X/Y 片段"
+  const winHints = [];
+  let curWin = "";
+  for (const line of rawLogs) {
+    const wm = String(line || "").match(/Sliding Window\s+(\d+)\s*\/\s*(\d+)/i);
+    if (wm) {
+      curWin = `第 ${wm[1]}/${wm[2]} 段`;
+    } else if (/云端生成已后台启动|正在安装云端推理依赖|抢占免费 T4 成功/.test(String(line || ""))) {
+      curWin = "";
+    }
+    winHints.push(curWin);
+  }
+
+  const formatLine = (idx) => (plainMode ? humanizeLogLine(rawLogs[idx], winHints[idx]) : String(rawLogs[idx] || ""));
+
+  if (sameJobAndMode && rawLogs.length > state.renderedLogCount) {
+    // Pure append: existing DOM lines untouched -> user text selection is 100% preserved!
+    const frag = document.createDocumentFragment();
+    for (let i = state.renderedLogCount; i < rawLogs.length; i += 1) {
+      const div = document.createElement("div");
+      div.className = "log-line";
+      div.textContent = formatLine(i);
+      frag.appendChild(div);
+    }
+    logEl.appendChild(frag);
+    state.renderedLogCount = rawLogs.length;
+    state.renderedLastRawLine = lastRaw;
+  } else {
+    if (userSelecting && sameJobAndMode) {
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < rawLogs.length; i += 1) {
+      const div = document.createElement("div");
+      div.className = "log-line";
+      div.textContent = formatLine(i);
+      frag.appendChild(div);
+    }
+    logEl.replaceChildren(frag);
+    state.renderedLogJobId = job.job_id;
+    state.renderedLogMode = plainMode;
+    state.renderedLogCount = rawLogs.length;
+    state.renderedLastRawLine = lastRaw;
+  }
+
+  if (!state.logAutoScrollPaused && !userSelecting && nearBottom) {
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+}
+
 function renderActiveJob(job) {
   const card = $("activeJobCard");
   if (!job) {
@@ -340,12 +766,46 @@ function renderActiveJob(job) {
   const pct = Math.max(0, Math.min(100, Number(job.progress_pct || 0)));
   $("jobProgressBar").value = pct;
   $("jobProgressPct").textContent = `${pct}%`;
-  $("jobStatusText").textContent = job.status_text || (job.error ? `失败：${job.error}` : "-");
+
+  // Extract latest Sliding Window context from logs for plain-Chinese status card
+  let latestWin = "";
+  for (const line of job.logs || []) {
+    const wm = String(line || "").match(/Sliding Window\s+(\d+)\s*\/\s*(\d+)/i);
+    if (wm) latestWin = `第 ${wm[1]}/${wm[2]} 段`;
+    else if (/云端生成已后台启动|抢占免费 T4 成功/.test(String(line || ""))) latestWin = "";
+  }
+  const rawStatus = job.status_text || (job.error ? `失败：${job.error}` : "-");
+  const mAcct = rawStatus.match(/^\[([^\]]+)\]\s*(.*)$/);
+  const humanStatus = mAcct
+    ? `当前由 ${mAcct[1]} 执行：${humanizeStatusBody(mAcct[2], latestWin)}`
+    : humanizeStatusBody(rawStatus, latestWin);
+  $("jobStatusText").textContent = humanStatus;
+
+  const stageIdx = computeActiveStage(job, latestWin);
+  document.querySelectorAll("#jobStageStepper .stage-step").forEach((el) => {
+    const idx = parseInt(el.getAttribute("data-stage") || "0", 10);
+    el.classList.toggle("done", idx < stageIdx);
+    el.classList.toggle("active", idx === stageIdx && stageIdx < 5);
+  });
 
   const isRunningOrWaiting =
     job.state === "running" || job.state === "waiting_gpu" || job.state === "awaiting_anchor";
   $("btnCancelJob").hidden = !isRunningOrWaiting;
   $("btnReleaseRuntime").hidden = !(job.active_runtime && job.active_runtime.account);
+
+  const goalBar = $("goalStatusBar");
+  if (goalBar) {
+    const showGoal = Boolean(job.goal_mode) && isRunningOrWaiting;
+    goalBar.hidden = !showGoal;
+    if (showGoal) {
+      const gs = job.goal_stats || {};
+      const recCnt = Number(gs.recoveries || 0);
+      const waitR = Number(gs.gpu_wait_rounds || 0);
+      const ccuTxt = job.mode === "pro" ? ` · CCU止损线 ${job.goal_min_ccu_guard ?? 15}` : " · Free多号断电续传";
+      $("goalStatusText").textContent =
+        `🎯 挂机模式运行中（已守望 ${waitR} 轮 · 自动自愈 ${recCnt} 次${ccuTxt} · 可随时手动打断）`;
+    }
+  }
 
   const gwBar = $("gpuWaitBar");
   const btnInt412 = $("btnInterrupt412Retry");
@@ -527,10 +987,13 @@ function renderActiveJob(job) {
     const item = document.createElement("div");
     item.className = "act-status-card";
     const head = document.createElement("strong");
-    head.textContent = `第 ${act.act_index} 幕 · ${act.status}`;
+    head.textContent = `第 ${act.act_index} 幕 · ${actStatusZh(act.status)}`;
     const body = document.createElement("div");
     body.className = "hint";
-    body.textContent = `${act.account ? `[${act.account}] ` : ""}${act.message || ""}`;
+    const actMsg = act.status === "done" && act.duration_sec
+      ? `已拍完（${Number(act.duration_sec).toFixed(1)}s）`
+      : (act.status === "running" ? "正在云端拍摄中..." : (act.message || "等待排期"));
+    body.textContent = `${act.account ? `[${act.account}] ` : ""}${actMsg}`;
     item.appendChild(head);
     item.appendChild(body);
     actsList.appendChild(item);
@@ -550,8 +1013,7 @@ function renderActiveJob(job) {
     finalPanel.hidden = true;
   }
 
-  $("jobLogsPre").textContent = (job.logs || []).join("\n");
-  $("jobLogsPre").scrollTop = $("jobLogsPre").scrollHeight;
+  renderJobLogsIncremental(job);
 }
 
 function renderJobHistory() {
@@ -610,12 +1072,15 @@ function renderJobHistory() {
     if (j.state === "paused" || j.state === "failed" || j.state === "cancelled") {
       const hasCompletedAct =
         Array.isArray(j.acts) && j.acts.some((a) => a.status === "done" || a.status === "completed");
-      if (hasCompletedAct || j.phase === "production") {
+      if (hasCompletedAct || j.phase === "production" || j.drive_cache || (j.audition && j.audition.mp4_path)) {
         const resBtn = document.createElement("button");
         resBtn.type = "button";
         resBtn.className = "btn small primary";
         resBtn.textContent = "断点续拍";
-        resBtn.addEventListener("click", () => resumeJobById(j.job_id));
+        resBtn.addEventListener("click", () => {
+          const crossMode = j.mode && j.mode !== state.mode;
+          resumeJobById(j.job_id, false, false, { preserveJobConfig: Boolean(crossMode) });
+        });
         right.appendChild(resBtn);
       }
     }
@@ -626,29 +1091,112 @@ function renderJobHistory() {
   }
 }
 
-async function resumeJobById(jobId) {
+function updateGlobalActiveGuardBanner() {
+  const banner = $("activeJobGuardBanner");
+  if (!banner) return;
+  const activeList = (state.jobs || []).filter(
+    (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
+  );
+  if (activeList.length === 0) {
+    banner.hidden = true;
+    banner.textContent = "";
+    return;
+  }
+  const j0 = activeList[0];
+  const stTxt = j0.state === "awaiting_anchor" ? "等待选帧锁定" : (j0.state === "waiting_gpu" ? "排队抢卡中" : "运行中");
+  const extra = activeList.length > 1 ? ` 等 ${activeList.length} 个任务` : "";
+  banner.textContent = `⚠️ 当前已有任务「${j0.title || j0.job_id}」${extra}正在处理（${stTxt}）—— 再次点击生成或续拍将弹出防冲突二次确认，避免新老任务互抢资源。`;
+  banner.hidden = false;
+}
+
+function openGlobalConflictDialog({ mode, summary, conflicts, hasAccountOverlap, canParallelAfterRemoteStop = false, skipAudition = false, resumeJobId = "" }) {
+  const cDlg = $("conflictDialog");
+  if (!cDlg) return;
+  state.conflictMode = mode;
+  state.pendingSkipAudition = Boolean(skipAudition);
+  state.pendingResumeJobId = String(resumeJobId || "");
+  state.conflictParallelNeedsRemoteStop = Boolean(hasAccountOverlap && canParallelAfterRemoteStop);
+  if ($("conflictDialogTitle")) {
+    $("conflictDialogTitle").textContent = hasAccountOverlap
+      ? "⚠️ 账号算力冲突 — 请二次确认"
+      : "⚠️ 全局防冲突提醒：已有任务正在处理中";
+  }
+  if ($("conflictDialogSummary")) {
+    $("conflictDialogSummary").textContent = summary || "检测到当前已有正在处理的任务。";
+  }
+  const listEl = $("conflictDialogList");
+  if (listEl) {
+    listEl.replaceChildren();
+    for (const c of (conflicts || [])) {
+      const line = document.createElement("div");
+      const stTxt = c.state === "awaiting_anchor" ? "等待选帧锁定" : (c.state === "waiting_gpu" ? "排队抢卡中" : "运行中");
+      const tag = c.account_overlap === false ? "账号不重叠 · 共用本机/网盘资源" : "账号重叠 · 会互抢算力/触发412";
+      line.textContent = `• [${c.account}] ${c.title || c.job_id || "在线实例"}（${stTxt} · ${c.hardware || "GPU"} · ${tag}）`;
+      listEl.appendChild(line);
+    }
+  }
+  const parBtn = $("btnConflictParallel");
+  if (parBtn) {
+    const canPar = !hasAccountOverlap || Boolean(canParallelAfterRemoteStop);
+    parBtn.hidden = !canPar;
+    parBtn.textContent = state.conflictParallelNeedsRemoteStop
+      ? "仅释放重叠网页端实例，并与现有任务并行启动"
+      : "不打断旧任务，仍并行启动";
+  }
+  if ($("btnConflictConfirm")) {
+    $("btnConflictConfirm").textContent = mode === "resume" ? "停止旧任务并续拍该任务" : "停止旧任务并启动新任务";
+  }
+  cDlg.showModal();
+}
+
+async function resumeJobById(jobId, forceInterrupt = false, allowParallel = false, opts = {}) {
   showFormError("");
+  const preserveJobConfig = Boolean(opts && opts.preserveJobConfig);
+  state.pendingResumePreserveConfig = preserveJobConfig;
   try {
     const tiers = {};
     for (const acc of state.accounts) {
       tiers[acc.account] = acc.tier || "free";
     }
-    const payload = {
-      accounts: [...state.selectedAccounts],
-      account_tiers: tiers,
-      drive_cache: $("driveCacheCheck") ? Boolean($("driveCacheCheck").checked) : true,
-      drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
-      drive_check_updates: $("driveCheckUpdatesCheck") ? Boolean($("driveCheckUpdatesCheck").checked) : true,
-      wait_policy: ($("waitPolicySelect") && $("waitPolicySelect").value) || "balanced_15m",
-    };
+    const payload = preserveJobConfig
+      ? {
+          force_interrupt: Boolean(forceInterrupt),
+          allow_parallel: Boolean(allowParallel),
+        }
+      : {
+          accounts: [...state.selectedAccounts],
+          account_tiers: tiers,
+          drive_cache: $("driveCacheCheck") ? Boolean($("driveCacheCheck").checked) : true,
+          drive_cache_account: ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto",
+          drive_check_updates: $("driveCheckUpdatesCheck") ? Boolean($("driveCheckUpdatesCheck").checked) : true,
+          wait_policy: ($("waitPolicySelect") && $("waitPolicySelect").value) || "balanced_15m",
+          force_interrupt: Boolean(forceInterrupt),
+          allow_parallel: Boolean(allowParallel),
+          goal_mode: $("goalModeCheck") ? Boolean($("goalModeCheck").checked) : undefined,
+          goal_auto_anchor: $("goalAutoAnchorCheck") ? Boolean($("goalAutoAnchorCheck").checked) : undefined,
+          goal_max_hours: $("goalMaxHoursSelect") ? Number($("goalMaxHoursSelect").value) : undefined,
+          goal_min_ccu_guard: $("goalMinCcuInput") ? Number($("goalMinCcuInput").value || 15) : undefined,
+        };
     const data = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/resume`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     renderActiveJob(data.job);
+    restoreJobPrompts(data.job);
     await loadJobs();
   } catch (err) {
+    if (err.status === 409 && err.data && err.data.code === "ACCOUNT_BUSY" && $("conflictDialog")) {
+      openGlobalConflictDialog({
+        mode: "resume",
+        summary: err.message,
+        conflicts: err.data.conflicts || [],
+        hasAccountOverlap: err.data.has_account_overlap !== false,
+        canParallelAfterRemoteStop: Boolean(err.data.can_parallel_after_remote_stop),
+        resumeJobId: jobId,
+      });
+      return;
+    }
     showFormError(`断点续拍失败: ${err.message}`);
   }
 }
@@ -701,6 +1249,7 @@ async function loadPresets() {
     sel.appendChild(opt);
   }
   sel.value = state.presets[curVal] ? curVal : "balanced";
+  syncPresetOptionLabels();
 
   if (data.wait_policies) {
     const wpSel = $("waitPolicySelect");
@@ -782,19 +1331,29 @@ async function loadJobs() {
     const data = await apiJson("/api/jobs?limit=25");
     state.jobs = Array.isArray(data.jobs) ? data.jobs : [];
     renderJobHistory();
+    updateGlobalActiveGuardBanner();
+    checkAutoResumeBanner();
     if (state.activeJobId) {
       const updated = state.jobs.find((j) => j.job_id === state.activeJobId);
       if (updated) renderActiveJob(updated);
     } else if (state.jobs.length > 0) {
-      const live = state.jobs.find((j) => j.state === "running" || j.state === "awaiting_anchor");
-      if (live) renderActiveJob(live);
+      const live = state.jobs.find(
+        (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
+      );
+      if (live) {
+        renderActiveJob(live);
+        if (!state.hasSyncedInitialJob) {
+          state.hasSyncedInitialJob = true;
+          restoreJobPrompts(live);
+        }
+      }
     }
   } catch {
     // Ignore transient poll errors
   }
 }
 
-async function submitJob(skipAudition, forceInterrupt = false) {
+async function submitJob(skipAudition, forceInterrupt = false, allowParallel = false) {
   showFormError("");
   const accounts = [...state.selectedAccounts];
   if (accounts.length === 0) {
@@ -863,6 +1422,11 @@ async function submitJob(skipAudition, forceInterrupt = false) {
   fd.append("drive_cache_account", ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto");
   fd.append("drive_check_updates", $("driveCheckUpdatesCheck") ? ($("driveCheckUpdatesCheck").checked ? "true" : "false") : "true");
   if (forceInterrupt) fd.append("force_interrupt", "true");
+  if (allowParallel) fd.append("allow_parallel", "true");
+  if ($("goalModeCheck")) fd.append("goal_mode", $("goalModeCheck").checked ? "true" : "false");
+  if ($("goalAutoAnchorCheck")) fd.append("goal_auto_anchor", $("goalAutoAnchorCheck").checked ? "true" : "false");
+  if ($("goalMaxHoursSelect")) fd.append("goal_max_hours", $("goalMaxHoursSelect").value || "6");
+  if ($("goalMinCcuInput")) fd.append("goal_min_ccu_guard", $("goalMinCcuInput").value || "15");
   if (refFile) fd.append("ref_image", refFile);
   const bgmFile = $("bgmAudioInput").files[0] || null;
   if (bgmFile) fd.append("bgm_audio", bgmFile);
@@ -877,18 +1441,14 @@ async function submitJob(skipAudition, forceInterrupt = false) {
     await Promise.all([loadJobs(), loadAccounts(false)]);
   } catch (err) {
     if (err.status === 409 && err.data && err.data.code === "ACCOUNT_BUSY" && $("conflictDialog")) {
-      state.conflictMode = "submit";
-      state.pendingSkipAudition = Boolean(skipAudition);
-      $("conflictDialogSummary").textContent = err.message;
-      const listEl = $("conflictDialogList");
-      listEl.replaceChildren();
-      for (const c of (err.data.conflicts || [])) {
-        const line = document.createElement("div");
-        const stTxt = c.state === "awaiting_anchor" ? "等待选帧锁定" : "运行中";
-        line.textContent = `• [${c.account}] ${c.title || c.job_id || "在线实例"}（${stTxt} · ${c.hardware || "GPU"}）`;
-        listEl.appendChild(line);
-      }
-      $("conflictDialog").showModal();
+      openGlobalConflictDialog({
+        mode: "submit",
+        summary: err.message,
+        conflicts: err.data.conflicts || [],
+        hasAccountOverlap: err.data.has_account_overlap !== false,
+        canParallelAfterRemoteStop: Boolean(err.data.can_parallel_after_remote_stop),
+        skipAudition: Boolean(skipAudition),
+      });
       return;
     }
     showFormError(err.message);
@@ -992,8 +1552,14 @@ async function loadDriveStatus(autoEnable = false) {
     const action = (res && (res.action_required || res.preferred_action)) || null;
     if (res && res.enabled) {
       const freeTxt = res.storage_free_gb ? ` · 剩余 ${res.storage_free_gb} GB` : "";
-      hint.style.color = "var(--free-fg)";
-      hint.textContent = `☁️ 已就绪：${res.account}${freeTxt}（目录 ColabMiniMaxH3_Cache）`;
+      const tier = res.storage_tier || (res.allow_ckpt_cache === false ? "checkpoint_only" : "full_cache");
+      if (tier === "checkpoint_only") {
+        hint.style.color = "var(--pro-fg)";
+        hint.textContent = `☁️ 轻量断点模式：${res.account}${freeTxt}（<60GB 禁传 14GB 模型防爆 Gmail · 仅备份分幕断点）`;
+      } else {
+        hint.style.color = "var(--free-fg)";
+        hint.textContent = `☁️ 完整缓存就绪：${res.account}${freeTxt}（模型缓存 + 分幕断点 · 与算力池解耦可独立选号）`;
+      }
     } else {
       hint.style.color = "var(--pro-fg)";
       hint.textContent = `⚠️ 当前未就绪：${(res && res.reason) || "请按下方引导完成启用"}`;
@@ -1030,6 +1596,11 @@ function openInterrupt412Dialog(accounts412) {
   const cDlg = $("conflictDialog");
   if (!cDlg || !accounts412 || accounts412.length === 0) return;
   state.conflictMode = "interrupt_412";
+  if ($("conflictDialogTitle")) {
+    $("conflictDialogTitle").textContent = "检测到远端 Colab 实例上限 (HTTP 412)";
+  }
+  if ($("btnConflictParallel")) $("btnConflictParallel").hidden = true;
+  if ($("btnConflictConfirm")) $("btnConflictConfirm").textContent = "打断已有实例并立即重试";
   $("conflictDialogSummary").textContent =
     `账号 ${accounts412.join(", ")} 触发 HTTP 412（已达同时活跃 Colab 运行时上限），继续盲等不会释放。是否同意打断这些账号的已有实例并立即重试？`;
   const listEl = $("conflictDialogList");
@@ -1052,10 +1623,20 @@ function wireEvents() {
     });
   });
 
-  $("gpuSelect").addEventListener("change", updateEtaBadge);
-  $("presetSelect").addEventListener("change", updateEtaBadge);
+  $("gpuSelect").addEventListener("change", () => {
+    syncPresetOptionLabels();
+    updateEtaBadge();
+    markSpecFormEditedByUser();
+  });
+  $("presetSelect").addEventListener("change", () => {
+    updateEtaBadge();
+    markSpecFormEditedByUser();
+  });
   if ($("auditionPresetSelect")) {
-    $("auditionPresetSelect").addEventListener("change", updateEtaBadge);
+    $("auditionPresetSelect").addEventListener("change", () => {
+      updateEtaBadge();
+      markSpecFormEditedByUser();
+    });
   }
   if ($("driveCacheCheck") && $("driveCacheOptions")) {
     $("driveCacheCheck").addEventListener("change", () => {
@@ -1098,7 +1679,10 @@ function wireEvents() {
     });
   }
   document.querySelectorAll('input[name="duration_sec"]').forEach((r) => {
-    r.addEventListener("change", updateActVisibility);
+    r.addEventListener("change", () => {
+      updateActVisibility();
+      markSpecFormEditedByUser();
+    });
   });
 
   document.querySelectorAll(".tpl-btn").forEach((btn) => {
@@ -1271,6 +1855,19 @@ function wireEvents() {
     $("btnConflictCancel").addEventListener("click", () => {
       cDlg.close("cancel");
     });
+    if ($("btnConflictParallel")) {
+      $("btnConflictParallel").addEventListener("click", async () => {
+        cDlg.close("parallel");
+        const stopRemoteOnly = Boolean(state.conflictParallelNeedsRemoteStop);
+        if (state.conflictMode === "resume" && state.pendingResumeJobId) {
+          await resumeJobById(state.pendingResumeJobId, stopRemoteOnly, true, {
+            preserveJobConfig: Boolean(state.pendingResumePreserveConfig),
+          });
+          return;
+        }
+        await submitJob(state.pendingSkipAudition, stopRemoteOnly, true);
+      });
+    }
     $("btnConflictConfirm").addEventListener("click", async () => {
       cDlg.close("confirm");
       if (state.conflictMode === "interrupt_412") {
@@ -1287,7 +1884,64 @@ function wireEvents() {
         }
         return;
       }
-      await submitJob(state.pendingSkipAudition, true);
+      if (state.conflictMode === "resume" && state.pendingResumeJobId) {
+        await resumeJobById(state.pendingResumeJobId, true, false, {
+          preserveJobConfig: Boolean(state.pendingResumePreserveConfig),
+        });
+        return;
+      }
+      await submitJob(state.pendingSkipAudition, true, false);
+    });
+  }
+
+  if ($("btnToggleLogMode")) {
+    $("btnToggleLogMode").addEventListener("click", () => {
+      state.logPlainMode = !state.logPlainMode;
+      $("btnToggleLogMode").textContent = state.logPlainMode
+        ? "当前：大白话（切原始日志）"
+        : "当前：原始技术日志（切大白话）";
+      state.renderedLogCount = -1;
+      if (state.activeJob) renderJobLogsIncremental(state.activeJob);
+    });
+  }
+  if ($("btnToggleLogScroll")) {
+    $("btnToggleLogScroll").addEventListener("click", () => {
+      state.logAutoScrollPaused = !state.logAutoScrollPaused;
+      $("btnToggleLogScroll").textContent = state.logAutoScrollPaused ? "恢复自动滚底" : "暂停自动滚底";
+      if ($("logScrollHint")) {
+        $("logScrollHint").textContent = state.logAutoScrollPaused ? "已锁定视图，可安心拖选复制" : "";
+      }
+      const logEl = $("jobLogsPre");
+      if (!state.logAutoScrollPaused && logEl) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    });
+  }
+  if ($("btnCopyLogs")) {
+    $("btnCopyLogs").addEventListener("click", async () => {
+      const logEl = $("jobLogsPre");
+      const btn = $("btnCopyLogs");
+      const text = logEl ? Array.from(logEl.querySelectorAll(".log-line")).map((d) => d.textContent).join("\n") : "";
+      if (!text) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        btn.textContent = "已复制全部日志 ✓";
+        window.setTimeout(() => { btn.textContent = "一键复制全部日志"; }, 1800);
+      } catch {
+        btn.textContent = "请按 Ctrl+C 复制";
+        window.setTimeout(() => { btn.textContent = "一键复制全部日志"; }, 1800);
+      }
     });
   }
 
@@ -1351,13 +2005,99 @@ function wireEvents() {
       status.hidden = false;
     }
   });
+  if ($("goalModeCheck")) {
+    $("goalModeCheck").addEventListener("change", () => {
+      if ($("goalModeOptions")) $("goalModeOptions").hidden = !$("goalModeCheck").checked;
+    });
+  }
+  if ($("btnGoalManualStop")) {
+    $("btnGoalManualStop").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/goal-stop`, { method: "POST" });
+        await Promise.all([loadJobs(), loadAccounts(false)]);
+      } catch (err) {
+        showFormError(`中止挂机失败: ${err.message}`);
+      }
+    });
+  }
+  if ($("btnAutoResumeNow")) {
+    $("btnAutoResumeNow").addEventListener("click", async () => {
+      const jid = state.autoResumeJobId;
+      clearAutoResumeTimer();
+      if ($("autoResumeBanner")) $("autoResumeBanner").hidden = true;
+      if (jid) await resumeJobById(jid, false, false, { preserveJobConfig: true });
+    });
+  }
+  if ($("btnAutoResumeCancel")) {
+    $("btnAutoResumeCancel").addEventListener("click", async () => {
+      const jid = state.autoResumeJobId;
+      clearAutoResumeTimer();
+      state.autoResumeDismissed.add(jid);
+      if ($("autoResumeBanner")) $("autoResumeBanner").hidden = true;
+      if (jid) {
+        try {
+          await apiJson(`/api/jobs/${encodeURIComponent(jid)}/dismiss-auto-resume`, { method: "POST" });
+        } catch {
+          // Non-fatal
+        }
+      }
+    });
+  }
+}
+
+function clearAutoResumeTimer() {
+  if (state.autoResumeTimer) {
+    window.clearInterval(state.autoResumeTimer);
+    state.autoResumeTimer = null;
+  }
+}
+
+function checkAutoResumeBanner() {
+  const banner = $("autoResumeBanner");
+  if (!banner) return;
+  if (!state.autoResumeDismissed) state.autoResumeDismissed = new Set();
+  const hasLive = (state.jobs || []).some(
+    (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
+  );
+  const pending = (state.jobs || []).find(
+    (j) => j.auto_resume_pending && j.state === "paused" && !state.autoResumeDismissed.has(j.job_id)
+  );
+  if (!pending || hasLive) {
+    clearAutoResumeTimer();
+    banner.hidden = true;
+    return;
+  }
+  if (state.autoResumeJobId === pending.job_id && state.autoResumeTimer) return;
+  clearAutoResumeTimer();
+  state.autoResumeJobId = pending.job_id;
+  let secs = 10;
+  const updateTxt = () => {
+    $("autoResumeText").textContent =
+      `🎯 检测到上次未完成的挂机任务「${pending.title || pending.job_id}」(${String(pending.mode || "free").toUpperCase()})，将在 ${secs} 秒后自动断点续拍...`;
+  };
+  updateTxt();
+  banner.hidden = false;
+  state.autoResumeTimer = window.setInterval(async () => {
+    secs -= 1;
+    if (secs <= 0) {
+      const jid = state.autoResumeJobId;
+      clearAutoResumeTimer();
+      banner.hidden = true;
+      state.autoResumeDismissed.add(jid);
+      if (jid) await resumeJobById(jid, false, false, { preserveJobConfig: true });
+    } else {
+      updateTxt();
+    }
+  }, 1000);
 }
 
 async function boot() {
   wireEvents();
   renderModeControls();
   updateUploadControls();
-  await Promise.all([loadHealth(), loadPresets(), loadAccounts(false), loadJobs()]);
+  await Promise.all([loadHealth(), loadPresets(), loadAccounts(false)]);
+  await loadJobs();
   syncDriveAccountOptions();
   loadDriveStatus();
   window.setInterval(loadHealth, 60000);

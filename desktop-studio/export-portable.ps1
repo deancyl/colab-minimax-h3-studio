@@ -38,7 +38,6 @@ try {
     Get-ChildItem -Path $StageDir -Filter "__pycache__" -Recurse -Directory | Remove-Item -Recurse -Force
 
     # 内置零个人数据的 colab-bridge 纯源码骨架（他人电脑无工作区也可安装绑号）
-    if (-not (Test-Path (Join-Path $BridgeRoot "src"))) { $BridgeRoot = Join-Path $ScriptDir "vendor\colab-bridge" }
     if (Test-Path (Join-Path $BridgeRoot "src")) {
         $VendorSrc = Join-Path $StageDir "vendor\colab-bridge\src"
         $VendorCfg = Join-Path $StageDir "vendor\colab-bridge\config"

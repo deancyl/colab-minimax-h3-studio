@@ -312,6 +312,18 @@ class ColabBridgeAdapter:
         )
         return res if isinstance(res, dict) else {"adopted": False}
 
+    def probe_account_eligibility(
+        self,
+        account: str,
+        gpu: str = "T4",
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "probe_account_eligibility",
+            {"account": account, "gpu": gpu},
+            timeout_sec=20.0,
+        )
+        return res if isinstance(res, dict) else {"ok": False, "gpu_eligible": True, "assignments_count": 0}
+
     def prepare_drive_cache(
         self,
         *,
@@ -359,6 +371,30 @@ class ColabBridgeAdapter:
             timeout_sec=240.0,
         )
         return res if isinstance(res, dict) else {"ok": False, "found": False}
+
+    def upload_drive_job_file(
+        self,
+        *,
+        account: str,
+        quota_project_id: str,
+        jobs_folder_id: str,
+        job_id: str,
+        filename: str,
+        local_path: str,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "upload_drive_job_file",
+            {
+                "account": account,
+                "quota_project_id": quota_project_id,
+                "jobs_folder_id": jobs_folder_id,
+                "job_id": job_id,
+                "filename": filename,
+                "local_path": str(Path(local_path).resolve()),
+            },
+            timeout_sec=240.0,
+        )
+        return res if isinstance(res, dict) else {"ok": False, "uploaded": False}
 
     def login_start(self, account_hint: Optional[str] = None, label: Optional[str] = None) -> Dict[str, Any]:
         res = self._call(

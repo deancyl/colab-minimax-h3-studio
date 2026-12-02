@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Colab MiniMax-H3 Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <link rel="stylesheet" href="/static/styles.css?v=4">
 </head>
 <body>
   <header class="topbar">
@@ -29,6 +29,16 @@
   <div id="restartBanner" class="alert-box warn" hidden style="position:sticky;top:0;z-index:95;margin:0 20px;box-shadow:0 4px 12px rgba(0,0,0,0.12);" role="status" aria-live="polite">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
       <span>⚠️ 检测到后台服务运行的是旧版本代码，当前已安装新功能（实时预览 / 清晰试镜 / 480p 8步精修）。请在手头任务结束后点击右上角<strong>「安全退出」</strong>并重新双击桌面图标重启。</span>
+    </div>
+  </div>
+
+  <div id="autoResumeBanner" class="alert-box free" hidden style="position:sticky;top:4px;z-index:94;margin:6px 20px 0;box-shadow:0 4px 12px rgba(0,0,0,0.12);" role="status" aria-live="polite">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <span id="autoResumeText">🎯 检测到上次未完成的挂机任务，将在 10 秒后自动断点续拍...</span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="btnAutoResumeNow" class="btn small primary">立即断点续拍</button>
+        <button type="button" id="btnAutoResumeCancel" class="btn small">取消自动续拍</button>
+      </div>
     </div>
   </div>
 
@@ -108,6 +118,7 @@
         <div class="card-header">
           <h2 id="spec-heading" class="card-title">2. 时长与画质档位</h2>
         </div>
+        <div id="specSyncHint" class="hint" hidden style="margin:0 0 8px;color:var(--accent);font-weight:600;"></div>
 
         <fieldset class="clean-fieldset">
           <legend class="field-label">成片目标时长</legend>
@@ -142,16 +153,45 @@
         <div class="field">
           <label for="presetSelect">第 2 阶段正式连拍画质</label>
           <select id="presetSelect" name="preset_key">
-            <option value="balanced">均衡（推荐 · 480p 清晰 · 6步）</option>
-            <option value="quality_480p">精修（480p 高细节 · 8步 · 免费 T4 推荐）</option>
-            <option value="speed">快速（480p 最快 · 4步）</option>
-            <option value="quality">质量（720p 原生两阶段超分）</option>
+            <option value="speed">极速草稿（480p · 4步 · 最快验证）</option>
+            <option value="balanced" selected>标准清晰（480p · 6步 · 均衡稳拍）</option>
+            <option value="quality_480p">高清快出（推荐 · 480p 8步 + AI 2x超分至960p）</option>
+            <option value="quality">原生 720p 电影级（Free T4 6+2步防超时 / Pro 6+3步）</option>
           </select>
-          <span class="hint">5 秒成片若与第 1 步试镜档位一致，确认选帧后直接复用试镜 MP4 零重拍。</span>
+          <span class="hint">5 秒成片若与第 1 步试镜档位一致，确认选帧后直接复用试镜 MP4 零重拍；免费 T4 拍高清长片首推「高清快出」。</span>
         </div>
 
         <div id="etaBadge" class="alert-box" role="status" aria-live="polite">
           预计耗时：15 秒均衡档位在 T4 上约 22–26 分钟（不含首次安装依赖）。
+        </div>
+
+        <div class="field" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border, #e2e8f0);">
+          <label class="inline-check" for="goalModeCheck" style="margin:0;">
+            <input type="checkbox" id="goalModeCheck" name="goal_mode">
+            <span><strong>🎯 挂机模式（Goal-Loop · 无人值守自动续传与守卡）</strong></span>
+          </label>
+          <span class="hint" style="margin-top:4px;display:block;">Free 自动多号死磕接力直到成片；Pro 遇 503 持续守望抢卡 + 中断自愈断点恢复；全程支持一键手动打断。</span>
+          <div id="goalModeOptions" hidden style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(37,99,235,0.05);border:1px solid rgba(37,99,235,0.18);">
+            <label class="inline-check" for="goalAutoAnchorCheck" style="margin:0;">
+              <input type="checkbox" id="goalAutoAnchorCheck" name="goal_auto_anchor" checked>
+              <span>试镜后自动选最清晰锚点帧直奔全片（无人值守推荐）</span>
+            </label>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+              <div>
+                <label for="goalMaxHoursSelect">最长守望时长</label>
+                <select id="goalMaxHoursSelect" name="goal_max_hours">
+                  <option value="2">2 小时</option>
+                  <option value="6" selected>6 小时（推荐）</option>
+                  <option value="12">12 小时</option>
+                  <option value="0">不限（直到完成或手停）</option>
+                </select>
+              </div>
+              <div>
+                <label for="goalMinCcuInput">Pro 止损余额下限 (CCU)</label>
+                <input type="number" id="goalMinCcuInput" name="goal_min_ccu_guard" value="15" min="0" max="500" step="1">
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="field" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border, #e2e8f0);">
@@ -270,6 +310,7 @@
             </div>
           </details>
 
+          <div id="activeJobGuardBanner" class="alert-box warn" hidden role="status" aria-live="polite" style="margin-top:10px;"></div>
           <div id="formError" class="alert-box pro" hidden role="alert"></div>
 
           <div class="form-actions">
@@ -300,7 +341,21 @@
           <progress id="jobProgressBar" max="100" value="0"></progress>
           <strong id="jobProgressPct">0%</strong>
         </div>
-        <div id="jobStatusText" class="hint" role="status" aria-live="polite">准备中...</div>
+        <div id="jobStageStepper" class="stage-stepper" aria-label="当前出片阶段进度">
+          <span class="stage-step" data-stage="0">① 抢卡连机</span>
+          <span class="stage-step" data-stage="1">② 准备模型</span>
+          <span class="stage-step" data-stage="2">③ 生成画面</span>
+          <span class="stage-step" data-stage="3">④ 合成音画</span>
+          <span class="stage-step" data-stage="4">⑤ 落盘备份</span>
+        </div>
+        <div id="jobStatusText" class="status-human" role="status" aria-live="polite">准备中...</div>
+
+        <div id="goalStatusBar" class="alert-box free" hidden role="status" aria-live="polite" style="margin-top:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <span id="goalStatusText">🎯 挂机模式运行中...</span>
+            <button type="button" id="btnGoalManualStop" class="btn small danger">手动打断挂机</button>
+          </div>
+        </div>
 
         <div id="gpuWaitBar" class="alert-box warn" hidden role="status" aria-live="polite">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -356,8 +411,16 @@
         </div>
 
         <details class="logs-box">
-          <summary>实时执行日志（每 2.5 秒刷新）</summary>
-          <pre id="jobLogsPre" class="logs-pre scroller"></pre>
+          <summary>实时执行日志（支持自由选中复制 · 自动大白话解读）</summary>
+          <div class="logs-toolbar">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <button type="button" id="btnToggleLogMode" class="btn small">当前：大白话（切原始日志）</button>
+              <button type="button" id="btnToggleLogScroll" class="btn small">暂停自动滚底</button>
+              <span id="logScrollHint" class="hint" style="margin:0;"></span>
+            </div>
+            <button type="button" id="btnCopyLogs" class="btn small primary">一键复制全部日志</button>
+          </div>
+          <div id="jobLogsPre" class="logs-pre scroller" role="log" aria-live="off"></div>
         </details>
       </section>
 
@@ -401,18 +464,19 @@
   </dialog>
 
   <dialog id="conflictDialog" aria-labelledby="conflictDialogTitle" closedby="closerequest">
-    <h1 id="conflictDialogTitle" style="margin-top:0;font-size:1.08rem;">检测到所选账号已有正在运行或占用的任务</h1>
+    <h1 id="conflictDialogTitle" style="margin-top:0;font-size:1.08rem;">检测到当前已有正在处理中的任务</h1>
     <p id="conflictDialogSummary" class="hint" style="margin-top:6px;"></p>
     <div id="conflictDialogList" class="alert-box warn" style="margin-top:10px;display:flex;flex-direction:column;gap:4px;"></div>
-    <p class="hint" style="margin-top:10px;">
-      免费与单号环境下同一 Google 账号不能同时运行两个 GPU 实例；若继续，将<strong>自动停止上述前序任务</strong>并接管算力执行新任务。
+    <p id="conflictDialogFootnote" class="hint" style="margin-top:10px;">
+      为防止新老任务互抢 Colab 算力、触发 HTTP 412 或竞争共享网盘/本机资源，请二次确认操作方式：
     </p>
-    <div class="dialog-actions">
-      <button type="button" id="btnConflictCancel" class="btn" autofocus>取消（保留原任务）</button>
-      <button type="button" id="btnConflictConfirm" class="btn danger">打断旧任务并启动新任务</button>
+    <div class="dialog-actions" style="flex-wrap:wrap;">
+      <button type="button" id="btnConflictCancel" class="btn" autofocus>取消（保留正在处理的任务）</button>
+      <button type="button" id="btnConflictParallel" class="btn" hidden>不打断旧任务，仍并行启动</button>
+      <button type="button" id="btnConflictConfirm" class="btn danger">停止旧任务并启动新任务</button>
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>

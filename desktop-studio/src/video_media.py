@@ -168,6 +168,173 @@ def extract_last_frame(mp4_path: Path, out_png: Path, *, ffmpeg_bin: str = "", f
     return dst
 
 
+def score_frame_quality(png_path: Path) -> Dict[str, float]:
+    """Compute lightweight sharpness (Laplacian edge variance) and exposure score without heavy deps."""
+    p = Path(png_path)
+    if not p.is_file():
+        return {"score": 0.0, "sharpness": 0.0, "brightness": 0.0}
+    try:
+        from PIL import Image, ImageFilter, ImageStat
+
+        with Image.open(p) as im:
+            gray = im.convert("L")
+            if max(gray.size) > 480:
+                gray.thumbnail((480, 480))
+            stat_lum = ImageStat.Stat(gray)
+            mean_lum = float(stat_lum.mean[0]) if stat_lum.mean else 128.0
+            edges = gray.filter(ImageFilter.Kernel((3, 3), [0, 1, 0, 1, -4, 1, 0, 1, 0], scale=1, offset=128))
+            stat_edge = ImageStat.Stat(edges)
+            sharpness = float(stat_edge.var[0]) if stat_edge.var else 0.0
+            # Penalize near-black or overexposed blown-out frames
+            if mean_lum < 18.0 or mean_lum > 242.0:
+                exposure_factor = 0.25
+            elif mean_lum < 32.0 or mean_lum > 225.0:
+                exposure_factor = 0.7
+            else:
+                exposure_factor = 1.0
+            score = sharpness * exposure_factor
+            return {
+                "score": round(score, 2),
+                "sharpness": round(sharpness, 2),
+                "brightness": round(mean_lum, 1),
+            }
+    except Exception:
+        sz = float(p.stat().st_size) if p.is_file() else 0.0
+        return {"score": sz, "sharpness": sz, "brightness": 128.0}
+
+
+def select_best_anchor_frame(frame_paths: List[Path]) -> Tuple[int, Path, float]:
+    """Pick the sharpest, best-exposed frame (1-based index) from candidate audition frames."""
+    if not frame_paths:
+        raise ValueError("没有可供评分的候选帧。")
+    best_idx = 1
+    best_path = frame_paths[0]
+    best_score = -1.0
+    for idx, fp in enumerate(frame_paths, start=1):
+        q = score_frame_quality(fp)
+        sc = float(q.get("score") or 0.0)
+        if sc > best_score:
+            best_score = sc
+            best_idx = idx
+            best_path = fp
+    return best_idx, best_path, round(max(0.0, best_score), 2)
+
+
+def extract_best_tail_frame(
+    mp4_path: Path,
+    out_png: Path,
+    *,
+    window_frames: int = 8,
+    ffmpeg_bin: str = "",
+    ffprobe_bin: str = "",
+) -> Tuple[Path, Optional[float]]:
+    """Select the sharpest frame in the last N frames to avoid blurry/blink handoff, returning (png_path, cut_end_sec)."""
+    ff, fp = _require_bins(ffmpeg_bin, ffprobe_bin)
+    src = Path(mp4_path).resolve()
+    dst = Path(out_png).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    info = probe_media(src, ffprobe_bin=fp)
+    dur = float(info.get("duration") or 0.0)
+    fps = float(info.get("fps") or 24.0)
+    if fps <= 1.0 or fps > 120.0:
+        fps = 24.0
+
+    cnt_out = _run_media_cmd(
+        [
+            fp, "-v", "error", "-count_frames",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=nb_read_frames",
+            "-of", "default=nokey=1:noprint_wrappers=1",
+            str(src),
+        ],
+        timeout_sec=30.0,
+    ).strip()
+    total_frames = max(1, int(cnt_out)) if cnt_out.isdigit() else max(1, int(round(dur * fps)))
+    win = max(1, min(int(window_frames), total_frames))
+    if win <= 1:
+        extract_last_frame(src, dst, ffmpeg_bin=ff, ffprobe_bin=fp)
+        return dst, None
+
+    start_idx = max(0, total_frames - win)
+    end_idx = total_frames - 1
+    tmp_dir = dst.parent / f".tail_scan_{uuid.uuid4().hex[:6]}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _run_media_cmd(
+            [
+                ff, "-y", "-i", str(src),
+                "-vf", f"select=between(n\\,{start_idx}\\,{end_idx})",
+                "-fps_mode", "passthrough",
+                str(tmp_dir / "f_%03d.png"),
+            ],
+            timeout_sec=45.0,
+        )
+        extracted = sorted(tmp_dir.glob("f_*.png"))
+        if not extracted:
+            extract_last_frame(src, dst, ffmpeg_bin=ff, ffprobe_bin=fp)
+            return dst, None
+        best_rel_idx = len(extracted) - 1
+        best_weighted = -1.0
+        for rel_i, cand in enumerate(extracted):
+            q = score_frame_quality(cand)
+            # Slight recency preference (0.90..1.00) so ties favor the latest frame
+            recency = 0.90 + 0.10 * (rel_i / max(1, len(extracted) - 1))
+            weighted = float(q.get("score") or 0.0) * recency
+            if weighted > best_weighted:
+                best_weighted = weighted
+                best_rel_idx = rel_i
+        chosen = extracted[best_rel_idx]
+        tmp_out = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:6]}.tmp.png")
+        try:
+            tmp_out.write_bytes(chosen.read_bytes())
+            os.replace(tmp_out, dst)
+        finally:
+            with contextlib.suppress(OSError):
+                if tmp_out.exists():
+                    tmp_out.unlink()
+        chosen_abs_idx = start_idx + best_rel_idx
+        if chosen_abs_idx >= end_idx:
+            return dst, None
+        cut_end_sec = round(max(0.2, (chosen_abs_idx + 1) / fps), 3)
+        return dst, cut_end_sec
+    except Exception:
+        extract_last_frame(src, dst, ffmpeg_bin=ff, ffprobe_bin=fp)
+        return dst, None
+    finally:
+        for f in tmp_dir.glob("*"):
+            with contextlib.suppress(OSError):
+                f.unlink()
+        with contextlib.suppress(OSError):
+            tmp_dir.rmdir()
+
+
+def extract_mid_reference_frame(mp4_path: Path, out_png: Path, *, ffmpeg_bin: str = "", ffprobe_bin: str = "") -> Optional[Path]:
+    """Extract a sharp mid-clip frame (~55%) as secondary Ref2VA continuity reference."""
+    ff, fp = _require_bins(ffmpeg_bin, ffprobe_bin)
+    src = Path(mp4_path).resolve()
+    dst = Path(out_png).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    info = probe_media(src, ffprobe_bin=fp)
+    dur = float(info.get("duration") or 0.0)
+    if dur <= 0.5:
+        return None
+    ts = round(max(0.2, dur * 0.55), 2)
+    tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:6]}.tmp.png")
+    try:
+        _run_media_cmd(
+            [ff, "-y", "-ss", str(ts), "-i", str(src), "-frames:v", "1", str(tmp)],
+            timeout_sec=30.0,
+        )
+        if tmp.is_file() and tmp.stat().st_size > 100:
+            os.replace(tmp, dst)
+            return dst
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+
+
 def extract_preview_frames(
     mp4_path: Path,
     out_dir: Path,
@@ -264,6 +431,8 @@ def merge_acts_seamless(
     *,
     target_seconds: Optional[int] = None,
     full_bgm_wav: Optional[Path] = None,
+    act_cut_ends: Optional[List[Optional[float]]] = None,
+    audio_crossfade_sec: float = 0.06,
     ffmpeg_bin: str = "",
     ffprobe_bin: str = "",
 ) -> Path:
@@ -275,18 +444,25 @@ def merge_acts_seamless(
     tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:6]}.tmp.mp4")
 
     use_external_bgm = bool(full_bgm_wav and Path(full_bgm_wav).is_file())
+    cut_ends = list(act_cut_ends or [])
     inputs: List[str] = []
     filter_parts: List[str] = []
     for idx, clip in enumerate(act_paths):
         inputs.extend(["-i", str(Path(clip).resolve())])
+        cut_end = cut_ends[idx] if idx < len(cut_ends) else None
+        v_trim_opts: List[str] = []
+        a_trim_opts: List[str] = []
         if idx > 0:
-            filter_parts.append(f"[{idx}:v]trim=start=0.042,setpts=PTS-STARTPTS[v{idx}];")
-            if not use_external_bgm:
-                filter_parts.append(f"[{idx}:a]atrim=start=0.042,asetpts=PTS-STARTPTS[a{idx}];")
-        else:
-            filter_parts.append(f"[{idx}:v]setpts=PTS-STARTPTS[v{idx}];")
-            if not use_external_bgm:
-                filter_parts.append(f"[{idx}:a]asetpts=PTS-STARTPTS[a{idx}];")
+            v_trim_opts.append("start=0.042")
+            a_trim_opts.append("start=0.042")
+        if cut_end is not None and float(cut_end) > 0.25 and idx < len(act_paths) - 1:
+            v_trim_opts.append(f"end={float(cut_end):.3f}")
+            a_trim_opts.append(f"end={float(cut_end):.3f}")
+        v_filter = f"trim={':'.join(v_trim_opts)},setpts=PTS-STARTPTS" if v_trim_opts else "setpts=PTS-STARTPTS"
+        filter_parts.append(f"[{idx}:v]{v_filter}[v{idx}];")
+        if not use_external_bgm:
+            a_filter = f"atrim={':'.join(a_trim_opts)},asetpts=PTS-STARTPTS" if a_trim_opts else "asetpts=PTS-STARTPTS"
+            filter_parts.append(f"[{idx}:a]{a_filter}[a{idx}];")
 
     cmd: List[str] = [ff, "-y", *inputs]
     if use_external_bgm:
@@ -296,8 +472,23 @@ def merge_acts_seamless(
         cmd.extend(["-stream_loop", "-1", "-i", str(Path(full_bgm_wav).resolve())])  # type: ignore[arg-type]
         cmd.extend(["-filter_complex", filter_complex, "-map", "[vcat]", "-map", f"{bgm_idx}:a"])
     else:
-        concat_va = "".join(f"[v{i}][a{i}]" for i in range(len(act_paths)))
-        filter_complex = "".join(filter_parts) + f"{concat_va}concat=n={len(act_paths)}:v=1:a=1[vcat][acat]"
+        concat_v = "".join(f"[v{i}]" for i in range(len(act_paths)))
+        xfade_d = max(0.0, min(0.15, float(audio_crossfade_sec)))
+        if len(act_paths) > 1 and xfade_d >= 0.01:
+            audio_chain = []
+            prev_lbl = "[a0]"
+            for i in range(1, len(act_paths)):
+                out_lbl = "[acat]" if i == len(act_paths) - 1 else f"[ax{i}]"
+                audio_chain.append(f"{prev_lbl}[a{i}]acrossfade=d={xfade_d:.3f}:c1=tri:c2=tri{out_lbl};")
+                prev_lbl = out_lbl
+            filter_complex = (
+                "".join(filter_parts)
+                + f"{concat_v}concat=n={len(act_paths)}:v=1:a=0[vcat];"
+                + "".join(audio_chain).rstrip(";")
+            )
+        else:
+            concat_va = "".join(f"[v{i}][a{i}]" for i in range(len(act_paths)))
+            filter_complex = "".join(filter_parts) + f"{concat_va}concat=n={len(act_paths)}:v=1:a=1[vcat][acat]"
         cmd.extend(["-filter_complex", filter_complex, "-map", "[vcat]", "-map", "[acat]"])
 
     if target_seconds and int(target_seconds) > 0:

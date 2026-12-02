@@ -421,6 +421,11 @@ def create_app(
         drive_cache_account: str = Form(default="auto"),
         drive_check_updates: bool = Form(default=True),
         force_interrupt: bool = Form(default=False),
+        allow_parallel: bool = Form(default=False),
+        goal_mode: bool = Form(default=False),
+        goal_auto_anchor: bool = Form(default=True),
+        goal_max_hours: float = Form(default=6.0),
+        goal_min_ccu_guard: float = Form(default=15.0),
         ref_image: Optional[UploadFile] = File(default=None),
         bgm_audio: Optional[UploadFile] = File(default=None),
     ):
@@ -483,6 +488,11 @@ def create_app(
                 drive_cache_account=drive_cache_account,
                 drive_check_updates=bool(drive_check_updates),
                 force_interrupt=bool(force_interrupt),
+                allow_parallel=bool(allow_parallel),
+                goal_mode=bool(goal_mode),
+                goal_auto_anchor=bool(goal_auto_anchor),
+                goal_max_hours=float(goal_max_hours),
+                goal_min_ccu_guard=float(goal_min_ccu_guard),
                 user_ref=ref_tuple,
                 user_bgm=bgm_tuple,
             )
@@ -493,13 +503,19 @@ def create_app(
             )
             return {"ok": True, "job": job}
         except AccountConflictError as exc:
+            confs = exc.conflicts or []
+            has_overlap = any(c.get("account_overlap", True) for c in confs)
+            has_local_overlap = any(c.get("account_overlap", True) and c.get("kind") == "local_job" for c in confs)
+            has_remote_overlap = any(c.get("account_overlap", True) and c.get("kind") == "remote_runtime" for c in confs)
             return JSONResponse(
                 status_code=409,
                 content={
                     "ok": False,
                     "code": "ACCOUNT_BUSY",
                     "detail": str(exc),
-                    "conflicts": exc.conflicts,
+                    "conflicts": confs,
+                    "has_account_overlap": has_overlap,
+                    "can_parallel_after_remote_stop": (not has_local_overlap) and has_remote_overlap,
                 },
             )
         except ValueError as exc:
@@ -520,6 +536,14 @@ def create_app(
     @api.post("/api/jobs/{job_id}/cancel")
     def api_cancel_job(job_id: str):
         return {"ok": job_mgr.cancel_job(job_id)}
+
+    @api.post("/api/jobs/{job_id}/goal-stop")
+    def api_goal_stop_job(job_id: str):
+        return {"ok": job_mgr.cancel_job(job_id)}
+
+    @api.post("/api/jobs/{job_id}/dismiss-auto-resume")
+    def api_dismiss_auto_resume(job_id: str):
+        return {"ok": job_mgr.dismiss_auto_resume(job_id)}
 
     @api.post("/api/jobs/{job_id}/retry-now")
     def api_retry_now_job(job_id: str, payload: Optional[Dict[str, Any]] = None):
@@ -556,6 +580,12 @@ def create_app(
                 drive_cache_account=str(body["drive_cache_account"]) if "drive_cache_account" in body else None,
                 drive_check_updates=bool(body["drive_check_updates"]) if "drive_check_updates" in body else None,
                 wait_policy=str(body["wait_policy"]) if "wait_policy" in body else None,
+                force_interrupt=bool(body.get("force_interrupt", False)),
+                allow_parallel=bool(body.get("allow_parallel", False)),
+                goal_mode=bool(body["goal_mode"]) if "goal_mode" in body else None,
+                goal_auto_anchor=bool(body["goal_auto_anchor"]) if "goal_auto_anchor" in body else None,
+                goal_max_hours=float(body["goal_max_hours"]) if "goal_max_hours" in body else None,
+                goal_min_ccu_guard=float(body["goal_min_ccu_guard"]) if "goal_min_ccu_guard" in body else None,
             )
             _persist_drive_prefs(
                 enabled=bool(body["drive_cache"]) if "drive_cache" in body else None,
@@ -564,9 +594,20 @@ def create_app(
             )
             return {"ok": True, "job": job}
         except AccountConflictError as exc:
+            confs = exc.conflicts or []
+            has_overlap = any(c.get("account_overlap", True) for c in confs)
+            has_local_overlap = any(c.get("account_overlap", True) and c.get("kind") == "local_job" for c in confs)
+            has_remote_overlap = any(c.get("account_overlap", True) and c.get("kind") == "remote_runtime" for c in confs)
             return JSONResponse(
                 status_code=409,
-                content={"ok": False, "code": "ACCOUNT_BUSY", "detail": str(exc), "conflicts": exc.conflicts},
+                content={
+                    "ok": False,
+                    "code": "ACCOUNT_BUSY",
+                    "detail": str(exc),
+                    "conflicts": confs,
+                    "has_account_overlap": has_overlap,
+                    "can_parallel_after_remote_stop": (not has_local_overlap) and has_remote_overlap,
+                },
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

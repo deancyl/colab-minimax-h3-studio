@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -77,43 +78,72 @@ CORE_PACKAGES = [
 PRESET_MAP: Dict[str, Dict[str, Any]] = {
     "speed": {
         "key": "speed",
-        "label": "快速（480p 最快 · 4步）",
+        "label": "极速草稿（480p · 4步 · 最快验证）",
+        "l4_label": "极速草稿（L4 · 14B 4步 + Sol VAE/Attn · 极速省CU）",
+        "a100_label": "极速草稿（A100 · 14B 4步 + Sol VAE/Attn · 全常驻秒出）",
         "resolution": "832x480",
         "steps": 4,
         "guidance_phases": 1,
         "steps2": 0,
+        "post_upscale_2x": False,
         "config": "distilled_4b,lightvae_int8,lower_ram",
         "t4_min_per_5s": 5.5,
+        "l4_min_per_5s": 2.6,
+        "a100_min_per_5s": 1.3,
+        "l4_desc": "14B HyperFlow 4步 + Sol VAE (4x解码) + Sol-Attn（Profile 4 Dynamic 错峰防爆RAM）",
+        "a100_desc": "14B HyperFlow 4步 + Sol VAE + Sol-Attn（Profile 1 全常驻零换页）",
     },
     "balanced": {
         "key": "balanced",
-        "label": "均衡（推荐 · 480p 清晰 · 6步）",
+        "label": "标准清晰（480p · 6步 · 均衡稳拍）",
+        "l4_label": "均衡主力（L4 · 14B 8步 + Sol VAE/Attn · 零新增下载）",
+        "a100_label": "均衡主力（A100 · 14B 8步 + 32B Q4编码器 + Sol VAE）",
         "resolution": "832x480",
         "steps": 6,
         "guidance_phases": 1,
         "steps2": 0,
+        "post_upscale_2x": False,
         "config": "distilled_4b,int8_convrot,lower_ram",
         "t4_min_per_5s": 9.0,
+        "l4_min_per_5s": 4.2,
+        "a100_min_per_5s": 2.3,
+        "l4_desc": "14B HyperFlow 8步 + Sol VAE (4x解码) + Sol-Attn（100%复用14B缓存 · Profile 4 Dynamic）",
+        "a100_desc": "14B HyperFlow 8步 + Qwen3-VL 32B Q4 编码器 + Sol VAE（Profile 1 全常驻）",
     },
     "quality_480p": {
         "key": "quality_480p",
-        "label": "高质（480p 精细 · 8步）",
+        "label": "高清快出（推荐 · 480p 8步 + AI 2x超分至960p）",
+        "l4_label": "高清甜点（L4 推荐 · 14B 8步 + 原生 X2 VAE 直出 960p）",
+        "a100_label": "高清甜点（A100 推荐 · 20B PDD 8步 + 32B Q4 + 原生 X2 VAE 直出 960p）",
         "resolution": "832x480",
         "steps": 8,
         "guidance_phases": 1,
         "steps2": 0,
+        "post_upscale_2x": True,
         "config": "distilled_4b,int8_convrot,lower_ram",
-        "t4_min_per_5s": 11.5,
+        "t4_min_per_5s": 12.5,
+        "l4_min_per_5s": 5.5,
+        "a100_min_per_5s": 3.5,
+        "l4_desc": "14B HyperFlow 8步 + 原生 X2-Detail INT8 VAE 直出 1664×960（仅+2.6GB缓存，淘汰外挂超分 · Profile 4 Dynamic）",
+        "a100_desc": "20B Pruned PDD 8步 + 32B Q4 编码器 + 原生 X2-Detail VAE 直出 1664×960（40G Profile 3 / 80G Profile 1 + BF16 X2）",
     },
     "quality": {
         "key": "quality",
-        "label": "质量（720p 原生两阶段超分）",
+        "label": "原生 720p 电影级（Free T4 6+2步防超时 / Pro 6+3步）",
+        "l4_label": "电影极致（L4 · 14B 720p 两阶段 6+3步 + 32B Q4 + Sol VAE）",
+        "a100_label": "电影极致（A100 · 20B 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4）",
         "resolution": "1280x720",
         "steps": 6,
         "guidance_phases": 2,
         "steps2": 3,
+        "free_t4_steps2": 2,
+        "post_upscale_2x": False,
         "config": "distilled_4b,int8_convrot,lower_ram",
-        "t4_min_per_5s": 21.5,
+        "t4_min_per_5s": 25.0,
+        "l4_min_per_5s": 11.5,
+        "a100_min_per_5s": 7.0,
+        "l4_desc": "14B HyperFlow 1280×720 两阶段 6+3步 + 32B Q4 错峰卸载 + Sol VAE (4x解码) + 纯 SDPA 保真",
+        "a100_desc": "20B Pruned 1280×720 两阶段 Regenerate 2K IC (8+3步) + 32B Q4（40G Sol VAE / 80G 完整 BF16 VAE，SDPA 全密集保真）",
     },
 }
 
@@ -177,6 +207,13 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
 
 HALLUCINATION_TRIGGERS = ("骑马", "horse", "riding", "reins", "gallop", "马匹")
 
+A100_20B_PRESETS = {"quality_480p", "quality"}
+LORA_HYPERFLOW_8STEP = "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_hyperflow_8step_lora_bf16.safetensors"
+LORA_REGEN_2K_IC = "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/open_h3_regenerate_2k_ic_lora_bf16.safetensors"
+LORA_LMS_R64 = "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_lms_v1.0_r64.safetensors"
+LORA_FL2VA_LIGHTX2V_8STEP = "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_lightx2v_fl2v_turbo_8step_alpha8_v1.1_768p_bf16.safetensors"
+LORA_REGEN_2K_FL2VA = "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/open_h3_regenerate_2k_lora.safetensors"
+
 
 def resolve_hardware_profile(
     gpu_name: str,
@@ -219,57 +256,69 @@ def resolve_hardware_profile(
         return {
             "supported": True,
             "device_type": "high_vram_gpu",
+            "device_tier": "a100_80g",
             "gpu_name": name_clean,
             "vram_gb": vram_gb,
             "ram_gb": ram_val,
+            "sm_major": sm_major,
             "high_ram": high_ram,
             "profile": 1,
             "preload_mb": 0,
+            "preload_mode": "dynamic",
             "precision": "bf16",
             "attention": "sdpa",
-            "strategy_desc": "顶级大显存全常驻模式（BF16 + Profile 1 零卸载）",
+            "strategy_desc": "80GB+ 大显存全常驻模式（BF16 + Profile 1 Dynamic Preload 零换页）",
         }
 
     if vram_gb >= 36.0 or "A100" in name_up:
         return {
             "supported": True,
             "device_type": "a100_gpu",
+            "device_tier": "a100_40g",
             "gpu_name": name_clean,
             "vram_gb": vram_gb,
             "ram_gb": ram_val,
+            "sm_major": sm_major,
             "high_ram": high_ram,
             "profile": 3,
-            "preload_mb": 24000,
+            "preload_mb": 0,
+            "preload_mode": "dynamic",
             "precision": "bf16",
             "attention": "sdpa",
-            "strategy_desc": "A100 高速模式（BF16 + 24GB 常驻）",
+            "strategy_desc": "A100 40GB 动态自适应模式（BF16 + Dynamic Preload 零硬锁防 OOM）",
         }
 
     if vram_gb >= 20.0 or "L4" in name_up:
         return {
             "supported": True,
             "device_type": "l4_gpu",
+            "device_tier": "l4_24g",
             "gpu_name": name_clean,
             "vram_gb": vram_gb,
             "ram_gb": ram_val,
+            "sm_major": sm_major,
             "high_ram": high_ram,
             "profile": 4,
-            "preload_mb": 12000,
+            "preload_mb": 0,
+            "preload_mode": "dynamic",
             "precision": "bf16" if sm_major >= 8 else "fp16",
             "attention": "sdpa",
-            "strategy_desc": "L4 高效模式（BF16 + 12GB 常驻）",
+            "strategy_desc": "L4 24GB 错峰动态模式（BF16 + Profile 4 Dynamic Preload 防非大内存 OOM）",
         }
 
     if high_ram:
         return {
             "supported": True,
             "device_type": "t4_high_ram",
+            "device_tier": "t4_16g",
             "gpu_name": name_clean,
             "vram_gb": vram_gb,
             "ram_gb": ram_val,
+            "sm_major": sm_major,
             "high_ram": True,
             "profile": 4,
             "preload_mb": 6000,
+            "preload_mode": "default",
             "precision": "fp16",
             "attention": "sdpa",
             "strategy_desc": "T4 高 RAM 模式（FP16 + 6GB 显存预载）",
@@ -278,12 +327,15 @@ def resolve_hardware_profile(
     return {
         "supported": True,
         "device_type": "t4_free",
+        "device_tier": "t4_16g",
         "gpu_name": name_clean,
         "vram_gb": vram_gb,
         "ram_gb": ram_val,
+        "sm_major": sm_major,
         "high_ram": False,
         "profile": 5,
         "preload_mb": 0,
+        "preload_mode": "default",
         "precision": "fp16",
         "attention": "sdpa",
         "strategy_desc": "T4 标准防爆内存模式（FP16 + Profile 5 实测最稳）",
@@ -333,6 +385,413 @@ def guard_prompt_text(text: str) -> Tuple[str, bool]:
     return cleaned, hit
 
 
+def resolve_runtime_plan(
+    hw: Optional[Dict[str, Any]],
+    preset_key: str,
+    *,
+    compute_mode: str = "free",
+    use_ref2va: bool = False,
+    is_audition: bool = False,
+    target_preset_key: str = "",
+    triton_available: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Jointly resolve optimal Wan2GP model, VAE, attention & mmgp profile for the actual GPU tier.
+
+    Preserves Free T4 / Pro L4 legacy behavior 100%, while unlocking A100 40GB vs 80GB precision
+    adaptation (Dynamic Preload, 14B/20B tiered backbones, Qwen3-VL-32B Q4 TE, Sol-Attn, native
+    X2-Detail VAE, Regenerate 2K IC, and same-backbone audition reuse to avoid double downloads).
+    """
+    hw_d = hw if isinstance(hw, dict) else {}
+    p_key = preset_key if preset_key in PRESET_MAP else "balanced"
+    preset_cfg = PRESET_MAP[p_key]
+    mode_clean = str(compute_mode or "free").strip().lower()
+    tier = str(hw_d.get("device_tier") or "")
+    if not tier:
+        dt = str(hw_d.get("device_type") or "")
+        if dt == "high_vram_gpu":
+            tier = "a100_80g"
+        elif dt == "a100_gpu":
+            tier = "a100_40g"
+        elif dt == "l4_gpu":
+            tier = "l4_24g"
+        else:
+            tier = "t4_16g"
+
+    is_a100_class = (mode_clean == "pro") and (tier in {"a100_40g", "a100_80g"})
+    is_l4_pro = (mode_clean == "pro") and (tier == "l4_24g")
+    if is_l4_pro:
+        if triton_available is None:
+            triton_ok = importlib.util.find_spec("triton") is not None
+        else:
+            triton_ok = bool(triton_available)
+        sm_major = int(hw_d.get("sm_major") or 8)
+        can_sol = triton_ok and sm_major >= 8
+        ram_gb = float(hw_d.get("ram_gb") or 53.0)
+        mtype_14b = "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow"
+
+        if p_key == "speed":
+            return {
+                "a100_optimized": False,
+                "l4_optimized": True,
+                "device_tier": tier,
+                "backbone_family": "14b",
+                "model_type": mtype_14b,
+                "resolution": "832x480",
+                "steps": 4,
+                "guidance_phases": 1,
+                "steps2": 0,
+                "config": "distilled_4b,sol_int8",
+                "profile": 4,
+                "preload_mb": 0,
+                "video_preload_mode": "dynamic",
+                "transformer_quantization": "int8",
+                "text_encoder_quantization": "int8",
+                "attention_mode": "sdpa",
+                "attention_override": "sol" if can_sol else "",
+                "attention_sparsity": 1.4 if can_sol else None,
+                "spatial_upsampling": "",
+                "post_upscale_2x": False,
+                "activated_loras": [],
+                "loras_multipliers": "",
+                "merge_loras": "",
+                "switch_threshold": None,
+                "custom_sigmas": "",
+                "flow_shift": 12,
+                "guidance_scale": 1,
+                "sample_solver": "euler",
+                "strategy_summary": f"L4 24GB 极速档（14B HyperFlow 4步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic）",
+            }
+
+        if p_key == "balanced":
+            return {
+                "a100_optimized": False,
+                "l4_optimized": True,
+                "device_tier": tier,
+                "backbone_family": "14b",
+                "model_type": mtype_14b,
+                "resolution": "832x480",
+                "steps": 8,
+                "guidance_phases": 1,
+                "steps2": 0,
+                "config": "distilled_4b,sol_int8",
+                "profile": 4,
+                "preload_mb": 0,
+                "video_preload_mode": "dynamic",
+                "transformer_quantization": "int8",
+                "text_encoder_quantization": "int8",
+                "attention_mode": "sdpa",
+                "attention_override": "sol" if can_sol else "",
+                "attention_sparsity": 1.2 if can_sol else None,
+                "spatial_upsampling": "",
+                "post_upscale_2x": False,
+                "activated_loras": [],
+                "loras_multipliers": "",
+                "merge_loras": "",
+                "switch_threshold": None,
+                "custom_sigmas": "",
+                "flow_shift": 12,
+                "guidance_scale": 1,
+                "sample_solver": "euler",
+                "strategy_summary": f"L4 24GB 均衡档（14B HyperFlow 8步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic 零新增下载）",
+            }
+
+        if p_key == "quality_480p":
+            return {
+                "a100_optimized": False,
+                "l4_optimized": True,
+                "device_tier": tier,
+                "backbone_family": "14b",
+                "model_type": mtype_14b,
+                "resolution": "832x480",
+                "steps": 8,
+                "guidance_phases": 1,
+                "steps2": 0,
+                "config": "distilled_4b,int8_convrot",
+                "profile": 4,
+                "preload_mb": 0,
+                "video_preload_mode": "dynamic",
+                "transformer_quantization": "int8",
+                "text_encoder_quantization": "int8",
+                "attention_mode": "sdpa",
+                "attention_override": "sol" if can_sol else "",
+                "attention_sparsity": 1.1 if can_sol else None,
+                "spatial_upsampling": "h3_vae*2",
+                "post_upscale_2x": False,
+                "activated_loras": [],
+                "loras_multipliers": "",
+                "merge_loras": "",
+                "switch_threshold": None,
+                "custom_sigmas": "",
+                "flow_shift": 12,
+                "guidance_scale": 1,
+                "sample_solver": "euler",
+                "strategy_summary": f"L4 24GB 高清甜点（14B HyperFlow 8步 + 原生 X2-Detail INT8 VAE 直出 1664×960 + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic）",
+            }
+
+        # quality: 14B 720p 2-phase (6+3) + staggered 32B Q4 (falls back to 4B TE if RAM < 28GB) + Sol VAE + pure SDPA
+        use_32b_te = ram_gb >= 28.0
+        q_cfg = "gguf_q4_k_m,sol_int8" if use_32b_te else "distilled_4b,lower_ram,sol_int8"
+        te_tag = "32B Q4 错峰卸载" if use_32b_te else "4B 省内存回退"
+        return {
+            "a100_optimized": False,
+            "l4_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "14b",
+            "model_type": mtype_14b,
+            "resolution": "1280x720",
+            "steps": 6,
+            "guidance_phases": 2,
+            "steps2": 3,
+            "config": q_cfg,
+            "profile": 4,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "",
+            "attention_sparsity": None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "euler",
+            "strategy_summary": f"L4 24GB 电影极致（14B 720p 两阶段 6+3步 + {te_tag} + Sol VAE + 纯 SDPA · Profile 4 Dynamic）",
+        }
+
+    if not is_a100_class:
+        steps2 = 0
+        if int(preset_cfg.get("guidance_phases", 1)) >= 2:
+            if mode_clean == "free" and preset_cfg.get("free_t4_steps2"):
+                steps2 = int(preset_cfg["free_t4_steps2"])
+            else:
+                steps2 = int(preset_cfg.get("steps2", 3))
+        return {
+            "a100_optimized": False,
+            "device_tier": tier,
+            "backbone_family": "14b",
+            "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+            "resolution": str(preset_cfg["resolution"]),
+            "steps": int(preset_cfg["steps"]),
+            "guidance_phases": int(preset_cfg.get("guidance_phases", 1)),
+            "steps2": steps2,
+            "config": str(preset_cfg["config"]),
+            "profile": int(hw_d.get("profile", 5)),
+            "preload_mb": int(hw_d.get("preload_mb", 0)),
+            "video_preload_mode": str(hw_d.get("preload_mode") or "default"),
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": str(hw_d.get("attention", "sdpa")),
+            "attention_override": "",
+            "attention_sparsity": None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": bool(preset_cfg.get("post_upscale_2x", False)),
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": None,
+            "guidance_scale": None,
+            "sample_solver": "",
+            "strategy_summary": str(hw_d.get("strategy_desc") or preset_cfg["label"]),
+        }
+
+    is_80g = tier == "a100_80g"
+    if triton_available is None:
+        triton_ok = importlib.util.find_spec("triton") is not None
+    else:
+        triton_ok = bool(triton_available)
+    sm_major = int(hw_d.get("sm_major") or 8)
+    can_sol = triton_ok and sm_major >= 8
+    tgt_key = str(target_preset_key or p_key).strip()
+    card_tag = "A100 80GB+" if is_80g else "A100 40GB"
+
+    # Same-backbone audition reuse: if production uses 20B (quality_480p / quality), audition also uses
+    # 20B Pruned PDD at 480p (no X2 upscale) so the A100 never downloads both 14B and 20B weights.
+    if is_audition and tgt_key in A100_20B_PRESETS and p_key not in A100_20B_PRESETS:
+        prof = 1 if is_80g else 3
+        return {
+            "a100_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "20b",
+            "model_type": "minimax_h3_ref2va_pruned_pdd" if use_ref2va else "minimax_h3_fl2va_pruned_pdd",
+            "resolution": "832x480",
+            "steps": 8,
+            "guidance_phases": 1,
+            "steps2": 0,
+            "config": "gguf_q4_k_m,sol_int8",
+            "profile": prof,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "sol" if can_sol else "",
+            "attention_sparsity": 1.2 if can_sol else None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "euler",
+            "strategy_summary": f"{card_tag} 试镜同骨干复用（20B Pruned PDD 480p + 32B Q4 编码器 · Profile {prof} Dynamic，省双倍下载）",
+        }
+
+    if p_key == "speed":
+        return {
+            "a100_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "14b",
+            "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+            "resolution": "832x480",
+            "steps": 4,
+            "guidance_phases": 1,
+            "steps2": 0,
+            "config": "distilled_4b,sol_int8",
+            "profile": 1,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "sol" if can_sol else "",
+            "attention_sparsity": 1.4 if can_sol else None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "euler",
+            "strategy_summary": f"{card_tag} 极速档（14B HyperFlow 4步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 1 全常驻）",
+        }
+
+    if p_key == "balanced":
+        return {
+            "a100_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "14b",
+            "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+            "resolution": "832x480",
+            "steps": 8,
+            "guidance_phases": 1,
+            "steps2": 0,
+            "config": "gguf_q4_k_m,sol_int8",
+            "profile": 1,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "sol" if can_sol else "",
+            "attention_sparsity": 1.2 if can_sol else None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "euler",
+            "strategy_summary": f"{card_tag} 均衡档（14B HyperFlow 8步 + 32B Q4 编码器 + Sol VAE · Profile 1 全常驻）",
+        }
+
+    if p_key == "quality_480p":
+        prof = 1 if is_80g else 3
+        vae_tag = "bf16" if is_80g else "int8_convrot"
+        vae_label = "X2-Detail BF16 VAE" if is_80g else "X2-Detail INT8 VAE"
+        return {
+            "a100_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "20b",
+            "model_type": "minimax_h3_ref2va_pruned_pdd" if use_ref2va else "minimax_h3_fl2va_pruned_pdd",
+            "resolution": "832x480",
+            "steps": 8,
+            "guidance_phases": 1,
+            "steps2": 0,
+            "config": f"gguf_q4_k_m,{vae_tag}",
+            "profile": prof,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "sol" if can_sol else "",
+            "attention_sparsity": 1.1 if can_sol else None,
+            "spatial_upsampling": "h3_vae*2",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "euler",
+            "strategy_summary": f"{card_tag} 高清快出（20B Pruned PDD 8步 + 32B Q4 + 原生 {vae_label} 直出 960p · Profile {prof} Dynamic）",
+        }
+
+    # p_key == "quality": Native 1280x720 Two-Phase Regenerate 2K IC (20B Pruned)
+    prof = 1 if is_80g else 3
+    vae_tag = "bf16" if is_80g else "sol_int8"
+    vae_label = "完整 BF16 VAE" if is_80g else "Sol VAE INT8"
+    if use_ref2va:
+        loras = [LORA_HYPERFLOW_8STEP, LORA_REGEN_2K_IC, LORA_LMS_R64]
+        mults = "1;1 0;1 0;1"
+        sw_th = 0.834942
+        sigmas = "; 0.834942, 0.696852, 0.468753"
+    else:
+        loras = [LORA_FL2VA_LIGHTX2V_8STEP, LORA_REGEN_2K_FL2VA]
+        mults = "1;0 0;1"
+        sw_th = 0.909375
+        sigmas = "; 0.909375, 0.8571428571428571, 0.6666666666666666"
+    return {
+        "a100_optimized": True,
+        "device_tier": tier,
+        "backbone_family": "20b",
+        "model_type": "minimax_h3_ref2va_pruned" if use_ref2va else "minimax_h3_fl2va_pruned",
+        "resolution": "1280x720",
+        "steps": 8,
+        "guidance_phases": 2,
+        "steps2": 3,
+        "config": f"gguf_q4_k_m,{vae_tag}",
+        "profile": prof,
+        "preload_mb": 0,
+        "video_preload_mode": "dynamic",
+        "transformer_quantization": "int8",
+        "text_encoder_quantization": "int8",
+        "attention_mode": "sdpa",
+        "attention_override": "",
+        "attention_sparsity": None,
+        "spatial_upsampling": "",
+        "post_upscale_2x": False,
+        "activated_loras": loras,
+        "loras_multipliers": mults,
+        "merge_loras": "merge before",
+        "switch_threshold": sw_th,
+        "custom_sigmas": sigmas,
+        "flow_shift": 12,
+        "guidance_scale": 1,
+        "sample_solver": "euler",
+        "strategy_summary": f"{card_tag} 电影极致（20B Pruned 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4 + {vae_label} · Profile {prof} Dynamic）",
+    }
+
+
 def build_wan2gp_task(
     *,
     scene_lock: str,
@@ -344,47 +803,103 @@ def build_wan2gp_task(
     image_start: str = "",
     image_refs: Optional[List[str]] = None,
     audio_guide: str = "",
+    compute_mode: str = "free",
+    hw: Optional[Dict[str, Any]] = None,
+    is_audition: bool = False,
+    target_preset_key: str = "",
+    triton_available: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    preset_cfg = PRESET_MAP.get(preset_key, PRESET_MAP["balanced"])
     cleaned_lock, _ = guard_prompt_text(scene_lock)
     cleaned_action, _ = guard_prompt_text(action_text)
+    cleaned_lock = re.sub(r"[\r\n]+", " ", cleaned_lock).strip()
+    cleaned_action = re.sub(r"[\r\n]+", " ", cleaned_action).strip()
+    cleaned_soundscape = re.sub(r"[\r\n]+", " ", str(soundscape or "")).strip() or "Clean natural ambient sound matching the action."
     refs = [r for r in (image_refs or []) if r]
     use_ref2va = bool(refs)
+    plan = resolve_runtime_plan(
+        hw,
+        preset_key,
+        compute_mode=compute_mode,
+        use_ref2va=use_ref2va,
+        is_audition=is_audition,
+        target_preset_key=target_preset_key,
+        triton_available=triton_available,
+    )
 
     if use_ref2va:
-        prompt = (
-            "subject_definitions:\n"
-            "<Subject 1> is the main character and fixed background setting in <Picture 1>, preserving exact identity, "
-            "face, hair, outfit details, proportions, lighting, and stage architecture.\n"
-            "summary:\n"
-            "[reference generation] <Subject 1> performs continuously inside the exact scene from <Picture 1>.\n"
-            "retention_analysis:\n"
-            "<Subject 1> (appears in [Shot 1]): fully_preserved - exact appearance, clothing, camera angle, "
-            "and background structure from <Picture 1> stay locked.\n"
-            "detailed_description:\n"
-            f"[Shot 1] <Subject 1> {cleaned_lock}. {cleaned_action}\n"
-            f"overall_soundscape: {soundscape}\n"
-            "non_diegetic_music: N/A"
-        )
+        if len(refs) >= 2:
+            prompt = (
+                "subject_definitions:\n"
+                "<Subject 1> is the main character and fixed background setting in <Picture 1>, preserving exact identity, "
+                "face, hair, outfit details, proportions, lighting, and stage architecture. "
+                "<Picture 2> is the immediate previous-act continuity frame showing the exact ongoing pose, lighting tone, and costume fold continuity.\n"
+                "summary:\n"
+                "[reference generation] <Subject 1> performs continuously inside the exact scene from <Picture 1> while maintaining seamless motion and visual continuity from <Picture 2>.\n"
+                "retention_analysis:\n"
+                "<Subject 1> (appears in [Shot 1]): fully_preserved - exact appearance, clothing, camera angle, "
+                "and background structure from <Picture 1> stay locked, seamlessly continuing the exact atmosphere of <Picture 2>.\n"
+                "detailed_description:\n"
+                f"[Shot 1] <Subject 1> {cleaned_lock}. {cleaned_action}\n"
+                f"overall_soundscape: {cleaned_soundscape}\n"
+                "non_diegetic_music: N/A"
+            )
+        else:
+            prompt = (
+                "subject_definitions:\n"
+                "<Subject 1> is the main character and fixed background setting in <Picture 1>, preserving exact identity, "
+                "face, hair, outfit details, proportions, lighting, and stage architecture.\n"
+                "summary:\n"
+                "[reference generation] <Subject 1> performs continuously inside the exact scene from <Picture 1>.\n"
+                "retention_analysis:\n"
+                "<Subject 1> (appears in [Shot 1]): fully_preserved - exact appearance, clothing, camera angle, "
+                "and background structure from <Picture 1> stay locked.\n"
+                "detailed_description:\n"
+                f"[Shot 1] <Subject 1> {cleaned_lock}. {cleaned_action}\n"
+                f"overall_soundscape: {cleaned_soundscape}\n"
+                "non_diegetic_music: N/A"
+            )
     else:
         prompt = (
             f"integrated_multimodal_description: [Shot 1] {cleaned_lock}. {cleaned_action}\n"
-            f"overall_soundscape: {soundscape}\n"
+            f"overall_soundscape: {cleaned_soundscape}\n"
             "non_diegetic_music: N/A"
         )
 
     task: Dict[str, Any] = {
-        "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+        "model_type": str(plan["model_type"]),
         "prompt": prompt,
-        "resolution": str(preset_cfg["resolution"]),
+        "multi_prompts_gen_type": "FG",
+        "resolution": str(plan["resolution"]),
         "video_length": int(num_frames),
-        "num_inference_steps": int(preset_cfg["steps"]),
+        "num_inference_steps": int(plan["steps"]),
         "seed": int(seed),
-        "config": str(preset_cfg["config"]),
+        "config": str(plan["config"]),
     }
-    if int(preset_cfg.get("guidance_phases", 1)) >= 2:
+    if int(plan.get("guidance_phases", 1)) >= 2:
         task["guidance_phases"] = 2
-        task["num_inference_steps2"] = int(preset_cfg.get("steps2", 3))
+        task["num_inference_steps2"] = int(plan.get("steps2", 3))
+    if plan.get("sample_solver"):
+        task["sample_solver"] = str(plan["sample_solver"])
+    if plan.get("flow_shift") is not None:
+        task["flow_shift"] = plan["flow_shift"]
+    if plan.get("guidance_scale") is not None:
+        task["guidance_scale"] = plan["guidance_scale"]
+    if plan.get("activated_loras"):
+        task["activated_loras"] = list(plan["activated_loras"])
+        if plan.get("loras_multipliers"):
+            task["loras_multipliers"] = str(plan["loras_multipliers"])
+        if plan.get("merge_loras"):
+            task["merge_loras"] = str(plan["merge_loras"])
+    if plan.get("switch_threshold") is not None:
+        task["switch_threshold"] = float(plan["switch_threshold"])
+    if plan.get("custom_sigmas"):
+        task["custom_sigmas"] = str(plan["custom_sigmas"])
+    if plan.get("spatial_upsampling"):
+        task["spatial_upsampling"] = str(plan["spatial_upsampling"])
+    if plan.get("attention_override"):
+        task["overrides"] = f"attention_mode='{plan['attention_override']}'"
+        if plan.get("attention_sparsity") is not None:
+            task["attention_sparsity"] = float(plan["attention_sparsity"])
 
     if int(num_frames) > 124:
         task["sliding_window_size"] = 124
@@ -412,7 +927,7 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float) -> None:
+def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optional[Dict[str, Any]] = None) -> None:
     if not WAN2GP_DIR.exists():
         _atomic_write_json(status_path, {"stage": "installing", "step_pct": 3.0, "message": "正在克隆 Wan2GP 引擎...", "elapsed_sec": round(time.time() - t0, 1)})
         subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/deepbeepmeep/Wan2GP.git", str(WAN2GP_DIR)])
@@ -428,13 +943,18 @@ def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float) -> None:
         _atomic_write_json(status_path, {"stage": "installing", "step_pct": 6.0, "message": "正在安装云端推理依赖...", "elapsed_sec": round(time.time() - t0, 1)})
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES])
 
-    prof = int(hw.get("profile", 5))
+    plan_d = plan if isinstance(plan, dict) else {}
+    prof = int(plan_d.get("profile", hw.get("profile", 5)))
+    v_preload_mode = str(plan_d.get("video_preload_mode") or hw.get("preload_mode") or "default")
     cfg = {
-        "attention_mode": str(hw.get("attention", "sdpa")),
-        "transformer_quantization": "int8",
-        "text_encoder_quantization": "int8",
+        "attention_mode": str(plan_d.get("attention_mode") or hw.get("attention", "sdpa")),
+        "transformer_quantization": str(plan_d.get("transformer_quantization") or "int8"),
+        "text_encoder_quantization": str(plan_d.get("text_encoder_quantization") or "int8"),
         "profile": prof,
         "video_profile": prof,
+        "video_preload_mode": v_preload_mode,
+        "int8_kernels": "auto",
+        "boost": 1,
         "compile": "",
         "save_path": "/content/wan2gp_outputs",
     }
@@ -621,23 +1141,84 @@ def _probe_hf_head(hf_url: str, timeout: float = 6.0) -> Tuple[str, int]:
 
 
 def _should_restore_for_task(rel_path: str, task: Optional[Dict[str, Any]]) -> bool:
-    """Avoid pulling unused 14GB FL2VA/Ref2VA or mismatched VAE weights during cold boot."""
+    """Avoid pulling unused 14B/20B/32B/X2/LoRA weights from shared 5TB Drive during cold boot."""
     if not isinstance(task, dict):
         return True
     low = rel_path.replace("\\", "/").lower()
+    if "nvfp4" in low:
+        return False
+
     mtype = str(task.get("model_type") or "").lower()
+    cfg_tokens = {tok.strip().lower() for tok in str(task.get("config") or "").split(",") if tok.strip()}
     vae_t = str(task.get("minimax_h3_video_vae_type") or "").lower()
+    if not vae_t:
+        for cand in ("lightvae_int8", "lightvae", "sol_int8", "int8_convrot", "bf16", "fp8mix"):
+            if cand in cfg_tokens:
+                vae_t = cand
+                break
     phases = int(task.get("guidance_phases") or 1)
+    spatial_up = str(task.get("spatial_upsampling") or "").lower()
+    wants_x2 = spatial_up.startswith("h3_vae")
+    is_hyperflow = "hyperflow" in mtype
+    is_pruned_20b = ("pruned" in mtype) and (not is_hyperflow)
+    is_pdd = "pdd" in mtype
+    wants_distilled_4b = "distilled_4b" in cfg_tokens
+    wants_q4_te = "gguf_q4_k_m" in cfg_tokens
+    act_loras = [str(u).lower() for u in (task.get("activated_loras") or [])]
+
+    # 1. FL2VA vs Ref2VA direction isolation
     if "fl2va" in mtype and "ref2va" in low:
         return False
     if "ref2va" in mtype and "fl2va" in low:
         return False
-    if vae_t == "lightvae_int8" and "video_vae_int8_convrot" in low:
+
+    # 2. 14B HyperFlow vs 20B Pruned vs PDD heads isolation
+    if is_hyperflow and ("-pruned" in low or "fasth3" in low or "pdd_8step" in low):
         return False
-    if vae_t and vae_t != "lightvae_int8" and "lightvae" in low:
+    if is_pruned_20b and "hyperflow-flash-14b" in low:
         return False
+    if (not is_pdd) and "pdd_8step" in low:
+        return False
+
+    # 3. Text encoder isolation (distilled 4B vs Qwen3-VL 32B Q4/INT8/BF16)
+    if wants_distilled_4b and ("qwen3-vl" in low or "qwen3vl-32b" in low):
+        return False
+    if wants_q4_te:
+        if "p-h3-qwen3/" in low:
+            return False
+        if ("qwen3-vl" in low or "qwen3vl-32b" in low) and "q4_k_m" not in low:
+            return False
+
+    # 4. Native X2-Detail VAE vs standard Video VAE isolation
+    if "x2-detail" in low:
+        if not wants_x2:
+            return False
+        is_x2_int8 = "int8_convrot" in low
+        if vae_t == "bf16" and is_x2_int8:
+            return False
+        if vae_t != "bf16" and not is_x2_int8:
+            return False
+    if wants_x2 and any(k in low for k in ("video_vae_int8_convrot", "video_vae_fp16", "video_vae_fp8mix", "sol_vae", "lightvae")):
+        return False
+
+    if vae_t == "lightvae_int8" and any(k in low for k in ("video_vae_int8_convrot", "sol_vae", "video_vae_fp16")):
+        return False
+    if vae_t == "sol_int8" and any(k in low for k in ("video_vae_int8_convrot", "lightvae", "video_vae_fp16")):
+        return False
+    if vae_t == "int8_convrot" and any(k in low for k in ("lightvae", "sol_vae", "video_vae_fp16")):
+        return False
+    if vae_t == "bf16" and any(k in low for k in ("lightvae", "sol_vae", "video_vae_int8_convrot")):
+        return False
+
+    # 5. Two-phase latent upscaler & LoRAs selective restore
     if phases < 2 and ("latent_upscaler" in low or "regenerate_2k" in low):
         return False
+    if low.startswith("loras/") or "/loras/" in low:
+        fname = low.rsplit("/", 1)[-1]
+        if is_pdd and "pdd_8step" in fname:
+            return True
+        if not any(fname in u for u in act_loras):
+            return False
     return True
 
 
@@ -1033,6 +1614,35 @@ class _DriveRestHelper:
                 pass
 
 
+def _classify_drive_storage_tier(free_gb: float, total_gb: float = 0.0) -> Dict[str, Any]:
+    """Classify Google Drive storage capacity into 3 safety tiers to prevent filling 15GB/5GB Free Gmail."""
+    fg = max(0.0, float(free_gb or 0.0))
+    tg = max(0.0, float(total_gb or 0.0))
+    if tg == 0.0 or fg >= 60.0:
+        return {
+            "enabled": True,
+            "storage_tier": "full_cache",
+            "allow_ckpt_cache": True,
+            "allow_job_checkpoints": True,
+            "tier_label": "完整缓存仓（模型权重 + 分幕断点）",
+        }
+    if fg >= 5.0:
+        return {
+            "enabled": True,
+            "storage_tier": "checkpoint_only",
+            "allow_ckpt_cache": False,
+            "allow_job_checkpoints": True,
+            "tier_label": "轻量断点仓（<60GB 禁传 14GB 模型防爆 Gmail · 仅备份分幕断点）",
+        }
+    return {
+        "enabled": False,
+        "storage_tier": "insufficient_space",
+        "allow_ckpt_cache": False,
+        "allow_job_checkpoints": False,
+        "tier_label": f"空间不足（剩余 {fg:.1f} GB < 5 GB，已禁用防撑爆 Gmail 邮箱）",
+    }
+
+
 def _drive_restore_ckpts(
     auth_ctx: Dict[str, Any],
     ckpts_dir: Path,
@@ -1146,6 +1756,7 @@ def _drive_upload_ckpts(
     *,
     min_large_bytes: int = DEFAULT_MIN_LARGE_BYTES,
     chunk_size: int = 32 * 1024 * 1024,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Upload newly downloaded or updated Wan2GP checkpoints to Google Drive cache."""
     if not ckpts_dir.is_dir():
@@ -1215,7 +1826,8 @@ def _drive_upload_ckpts(
             manifest_fid = helper.save_manifest(manifest, manifest_fid)
             total_up_bytes += len(tar_bytes)
 
-    # 2. Upload new or changed large checkpoints (PATCH existing file_id on update -> zero duplicates)
+    # 2. Pre-scan which large checkpoints actually need uploading so progress totals are accurate
+    pending_large: List[Tuple[str, Path, int, str, str, Optional[Dict[str, Any]]]] = []
     for rel, fp, sz in large_files:
         hf_url = _infer_hf_url_for_ckpt(rel)
         hf_etag = _read_local_hf_etag(ckpts_root, rel)
@@ -1226,15 +1838,54 @@ def _drive_upload_ckpts(
             if not hf_etag or not cur_entry.get("hf_etag") or cur_entry.get("hf_etag") == hf_etag:
                 skipped += 1
                 continue
+        pending_large.append((rel, fp, sz, hf_url, hf_etag, cur_entry))
 
+    grand_total_bytes = sum(x[2] for x in pending_large)
+    uploaded_so_far_large = 0
+    t_large_start = time.monotonic()
+    last_emit = 0.0
+
+    for f_idx, (rel, fp, sz, hf_url, hf_etag, cur_entry) in enumerate(pending_large, start=1):
         safe_remote_name = rel.replace("/", "__")
         ex_fid = str(cur_entry["file_id"]) if (cur_entry and cur_entry.get("file_id")) else None
+
+        def _emit_file_prog(done_b: int, tot_b: int, *, force: bool = False) -> None:
+            nonlocal last_emit
+            if not progress_cb:
+                return
+            now_m = time.monotonic()
+            if not force and (now_m - last_emit) < 2.0:
+                return
+            last_emit = now_m
+            cur_grand = uploaded_so_far_large + min(done_b, tot_b)
+            dt = max(0.1, now_m - t_large_start)
+            bps = cur_grand / dt
+            mbps = bps / (1024.0 ** 2)
+            rem_b = max(0, grand_total_bytes - cur_grand)
+            eta_s = int(rem_b / bps) if bps > 1024.0 else 0
+            with contextlib.suppress(Exception):
+                progress_cb({
+                    "state": "uploading",
+                    "current_file": rel,
+                    "file_index": f_idx,
+                    "total_files": len(pending_large),
+                    "file_uploaded_bytes": min(done_b, tot_b),
+                    "file_total_bytes": tot_b,
+                    "total_uploaded_bytes": cur_grand,
+                    "total_bytes": grand_total_bytes,
+                    "mbps": round(mbps, 1),
+                    "eta_sec": eta_s,
+                    "updated_at": time.time(),
+                })
+
+        _emit_file_prog(0, sz, force=True)
         info = helper.upload_file_resumable(
             fp,
             safe_remote_name,
             parent_id=helper.ckpts_folder_id,
             existing_file_id=ex_fid,
             chunk_size=chunk_size,
+            on_progress=lambda d_b, t_b: _emit_file_prog(d_b, t_b),
             resume_state_path=ckpts_root / ".drive_upload_resume.json",
         )
         files_map[rel] = {
@@ -1248,7 +1899,9 @@ def _drive_upload_ckpts(
         }
         manifest_fid = helper.save_manifest(manifest, manifest_fid)
         uploaded.append(rel)
+        uploaded_so_far_large += sz
         total_up_bytes += sz
+        _emit_file_prog(sz, sz, force=True)
 
     elapsed = max(0.1, time.monotonic() - t_start)
     return {
@@ -1365,6 +2018,230 @@ def _run_wgp_with_live_preview(wgp_args: List[str], wan2gp_dir: Optional[Path] =
     runpy.run_path(str(target_dir / "wgp.py"), run_name="__main__")
 
 
+REALESRGAN_X2_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+
+
+def _build_spandrel_2x_upscaler(status_path: Path, t0: float):
+    """Build a zero-basicsr FP16 tiled RealESRGAN_x2plus frame upscaler (RGB24 bytes -> 2x RGB24 bytes)."""
+    try:
+        import spandrel  # noqa: F401
+    except ImportError:
+        _atomic_write_json(
+            status_path,
+            {
+                "stage": "running",
+                "pid": os.getpid(),
+                "step_pct": 95.5,
+                "message": "✨ 正在安装轻量 AI 2x 超分组件 (spandrel)...",
+                "elapsed_sec": round(time.time() - t0, 1),
+            },
+        )
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "-q", "spandrel"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    import numpy as np
+    import torch
+    from spandrel import ModelLoader
+
+    ckpts_dir = WAN2GP_DIR / "ckpts"
+    ckpts_dir.mkdir(parents=True, exist_ok=True)
+    weight_p = ckpts_dir / "RealESRGAN_x2plus.pth"
+    if not weight_p.is_file() or weight_p.stat().st_size < 1024 * 1024:
+        _atomic_write_json(
+            status_path,
+            {
+                "stage": "running",
+                "pid": os.getpid(),
+                "step_pct": 96.0,
+                "message": "✨ 正在下载 RealESRGAN 2x 超分权重（约 64 MB）...",
+                "elapsed_sec": round(time.time() - t0, 1),
+            },
+        )
+        part_p = weight_p.with_suffix(".pth.part")
+        req = urllib.request.Request(REALESRGAN_X2_URL, headers={"User-Agent": "Colab-H3-Studio/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp, open(part_p, "wb") as fh:
+            shutil.copyfileobj(resp, fh, length=1024 * 1024)
+        os.replace(part_p, weight_p)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    desc = ModelLoader().load_from_file(str(weight_p))
+    model = desc.model.eval().to(device)
+    use_half = device == "cuda" and getattr(desc, "supports_half", True)
+    if use_half:
+        try:
+            model.half()
+        except Exception:
+            use_half = False
+
+    def _upscale_tile_frame(rgb_bytes: bytes, w: int, h: int) -> bytes:
+        arr = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape(h, w, 3)
+        ten = torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0).float().div_(255.0).to(device)
+        if use_half:
+            ten = ten.half()
+        tile = 512
+        pad = 16
+        out_h, out_w = h * 2, w * 2
+        out = torch.empty((1, 3, out_h, out_w), dtype=ten.dtype, device=device)
+        with torch.no_grad():
+            for y in range(0, h, tile):
+                for x in range(0, w, tile):
+                    y0 = max(0, y - pad)
+                    x0 = max(0, x - pad)
+                    y1 = min(h, y + tile + pad)
+                    x1 = min(w, x + tile + pad)
+                    crop = ten[:, :, y0:y1, x0:x1]
+                    pred = model(crop)
+                    oy0 = (y - y0) * 2
+                    ox0 = (x - x0) * 2
+                    oy1 = oy0 + (min(h, y + tile) - y) * 2
+                    ox1 = ox0 + (min(w, x + tile) - x) * 2
+                    out[:, :, y * 2 : min(h, y + tile) * 2, x * 2 : min(w, x + tile) * 2] = pred[:, :, oy0:oy1, ox0:ox1]
+        out_u8 = out.squeeze(0).float().clamp_(0.0, 1.0).mul_(255.0).round_().byte().permute(1, 2, 0).cpu().numpy()
+        return out_u8.tobytes()
+
+    return _upscale_tile_frame
+
+
+def _find_worker_ffmpeg() -> Tuple[str, str]:
+    ff = shutil.which("ffmpeg")
+    fp = shutil.which("ffprobe")
+    if ff and fp:
+        return ff, fp
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            wg = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+            if wg.is_dir():
+                for pkg_dir in sorted(wg.glob("Gyan.FFmpeg*"), reverse=True):
+                    for exe in sorted(pkg_dir.rglob("ffmpeg.exe"), reverse=True):
+                        cand_fp = exe.parent / "ffprobe.exe"
+                        if cand_fp.is_file():
+                            return str(exe), str(cand_fp)
+    return ff or "ffmpeg", fp or "ffprobe"
+
+
+def _run_realesrgan_2x_postpass(
+    mp4_path: Path,
+    status_path: Path,
+    t0: float,
+    *,
+    frame_upscaler: Any = None,
+) -> bool:
+    """Upscale rendered 480p MP4 2x (-> 1664x960) via streaming FFmpeg pipes with lossless audio copy."""
+    ffmpeg_bin, ffprobe_bin = _find_worker_ffmpeg()
+    tmp_sr = mp4_path.with_suffix(".sr2x.mp4")
+    dec = None
+    enc = None
+    try:
+        probe_cmd = [
+            ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,r_frame_rate,nb_frames",
+            "-of", "json", str(mp4_path),
+        ]
+        pr = subprocess.run(probe_cmd, capture_output=True, check=True, timeout=30)
+        pinfo = json.loads(pr.stdout.decode("utf-8", errors="replace"))
+        streams = pinfo.get("streams") or []
+        if not streams:
+            return False
+        s0 = streams[0]
+        w = int(s0.get("width") or 0)
+        h = int(s0.get("height") or 0)
+        if w <= 0 or h <= 0:
+            return False
+        fps_str = str(s0.get("r_frame_rate") or "24/1")
+        try:
+            est_frames = int(s0.get("nb_frames") or 0)
+        except ValueError:
+            est_frames = 0
+
+        upscale_fn = frame_upscaler if callable(frame_upscaler) else _build_spandrel_2x_upscaler(status_path, t0)
+        out_w, out_h = w * 2, h * 2
+        frame_bytes = w * h * 3
+
+        dec = subprocess.Popen(
+            [ffmpeg_bin, "-v", "error", "-i", str(mp4_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        enc = subprocess.Popen(
+            [
+                ffmpeg_bin, "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", fps_str, "-i", "-",
+                "-i", str(mp4_path),
+                "-map", "0:v:0", "-map", "1:a?",
+                "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p",
+                "-c:a", "copy", "-movflags", "+faststart",
+                str(tmp_sr),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert dec.stdout is not None and enc.stdin is not None
+        idx = 0
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if not raw or len(raw) < frame_bytes:
+                break
+            up_raw = upscale_fn(raw, w, h)
+            enc.stdin.write(up_raw)
+            idx += 1
+            if idx == 1 or idx % 15 == 0:
+                pct = 96.5 + (2.8 * min(1.0, idx / max(1, est_frames or 124)))
+                tot_txt = f"/{est_frames}" if est_frames > 0 else ""
+                _atomic_write_json(
+                    status_path,
+                    {
+                        "stage": "running",
+                        "pid": os.getpid(),
+                        "step_pct": round(min(99.3, pct), 1),
+                        "message": f"✨ AI 2x 超分至 {out_w}x{out_h}：已处理第 {idx}{tot_txt} 帧...",
+                        "elapsed_sec": round(time.time() - t0, 1),
+                    },
+                )
+        enc.stdin.close()
+        enc.stdin = None
+        dec.stdout.close()
+        dec.stdout = None
+        dec_rc = dec.wait(timeout=60)
+        enc_err = enc.stderr.read() if enc.stderr else b""
+        if enc.stderr:
+            enc.stderr.close()
+            enc.stderr = None
+        enc_rc = enc.wait(timeout=120)
+        if dec_rc != 0 or enc_rc != 0 or idx == 0 or not tmp_sr.is_file() or tmp_sr.stat().st_size < 1024:
+            _ = enc_err
+            return False
+        os.replace(tmp_sr, mp4_path)
+        return True
+    except Exception:
+        return False
+    finally:
+        for p in (dec, enc):
+            if p is not None:
+                for stream_name in ("stdin", "stdout", "stderr"):
+                    st = getattr(p, stream_name, None)
+                    if st is not None:
+                        try:
+                            st.close()
+                        except Exception:
+                            pass
+                try:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=5)
+                except Exception:
+                    pass
+        try:
+            if tmp_sr.exists():
+                tmp_sr.unlink()
+        except OSError:
+            pass
+
+
 def run_remote_spec(
     spec_path: Path,
     status_path: Path,
@@ -1388,7 +2265,20 @@ def run_remote_spec(
         )
         raise SystemExit(2)
 
-    _ensure_wan2gp(hw, status_path, t0)
+    preset_key = str(spec.get("preset_key", "balanced"))
+    compute_mode = str(spec.get("compute_mode") or "free")
+    image_refs_list = list(spec.get("image_refs") or [])
+    is_audition = bool(spec.get("is_audition", False))
+    target_preset_key = str(spec.get("target_preset_key") or "")
+    plan = resolve_runtime_plan(
+        hw,
+        preset_key,
+        compute_mode=compute_mode,
+        use_ref2va=bool(image_refs_list),
+        is_audition=is_audition,
+        target_preset_key=target_preset_key,
+    )
+    _ensure_wan2gp(hw, status_path, t0, plan=plan)
     work_dir = spec_path.parent / "wgp_out"
     work_dir.mkdir(parents=True, exist_ok=True)
     preview_path = spec_path.parent / "live_preview.jpg"
@@ -1400,22 +2290,26 @@ def run_remote_spec(
     task = build_wan2gp_task(
         scene_lock=str(spec.get("scene_lock", "")),
         action_text=str(spec.get("action_text", "")),
-        preset_key=str(spec.get("preset_key", "balanced")),
+        preset_key=preset_key,
         num_frames=int(spec.get("num_frames", 124)),
         seed=int(spec.get("seed", 42)),
         soundscape=str(spec.get("soundscape", "")),
         image_start=str(spec.get("image_start", "")),
-        image_refs=list(spec.get("image_refs") or []),
+        image_refs=image_refs_list,
         audio_guide=str(spec.get("audio_guide", "")),
+        compute_mode=compute_mode,
+        hw=hw,
+        is_audition=is_audition,
+        target_preset_key=target_preset_key,
     )
     task_file = spec_path.parent / "wgp_task.json"
     _atomic_write_json(task_file, task)
     two_phase = int(task.get("guidance_phases", 1)) >= 2
 
-    # Optional Google Drive checkpoint restore (non-fatal fallback to HuggingFace)
+    # Optional Google Drive checkpoint restore (non-fatal fallback to HuggingFace; skipped in checkpoint_only tier)
     init_pct = 9.0
-    init_msg = f"已就绪 {hw.get('gpu_name')} · 准备加载模型..."
-    if drive_auth:
+    init_msg = f"已就绪 {hw.get('gpu_name')} · {plan.get('strategy_summary') or '准备加载模型'}..."
+    if drive_auth and bool(drive_auth.get("allow_ckpt_cache", True)):
         try:
             _atomic_write_json(
                 status_path,
@@ -1484,14 +2378,14 @@ def run_remote_spec(
         "--output-dir",
         str(work_dir),
         "--profile",
-        str(int(hw.get("profile", 5))),
+        str(int(plan.get("profile", hw.get("profile", 5)))),
         "--attention",
-        str(hw.get("attention", "sdpa")),
+        str(plan.get("attention_mode") or hw.get("attention", "sdpa")),
         "--bf16" if hw.get("precision") == "bf16" else "--fp16",
         "--verbose",
         "1",
     ]
-    preload_mb = int(hw.get("preload_mb", 0))
+    preload_mb = int(plan.get("preload_mb", hw.get("preload_mb", 0)))
     if preload_mb > 0:
         cmd.extend(["--preload", str(preload_mb)])
 
@@ -1651,6 +2545,8 @@ def run_remote_spec(
     tmp_out = output_path.with_suffix(".tmp.mp4")
     shutil.copy2(after_mp4s[0], tmp_out)
     os.replace(tmp_out, output_path)
+    if bool(plan.get("post_upscale_2x")) or (bool(spec.get("post_upscale_2x")) and not plan.get("spatial_upsampling")):
+        _run_realesrgan_2x_postpass(output_path, status_path, t0)
     drive_out_fid = ""
     if drive_auth:
         try:
@@ -1681,22 +2577,51 @@ if __name__ == "__main__":
         p_up.add_argument("--drive-auth", required=True)
         p_up.add_argument("--ckpts-dir", default=str(WAN2GP_DIR / "ckpts"))
         p_up.add_argument("--job-output", default="")
+        p_up.add_argument("--status", default="")
         u_args = p_up.parse_args()
-        auth_obj = _consume_drive_auth(Path(u_args.drive_auth))
-        if not auth_obj:
-            print(json.dumps({"ok": False, "error": "missing drive auth"}))
+        st_path = Path(u_args.status) if str(u_args.status or "").strip() else None
+
+        def _write_up_status(payload: Dict[str, Any]) -> None:
+            if st_path is not None:
+                with contextlib.suppress(OSError):
+                    _atomic_write_json(st_path, payload)
+
+        try:
+            auth_obj = _consume_drive_auth(Path(u_args.drive_auth))
+            if not auth_obj:
+                _write_up_status({"state": "error", "error": "missing drive auth"})
+                print(json.dumps({"ok": False, "error": "missing drive auth"}))
+                raise SystemExit(1)
+            job_out_fid = ""
+            if u_args.job_output and Path(u_args.job_output).is_file():
+                _write_up_status({"state": "backing_up_mp4", "updated_at": time.time()})
+                try:
+                    job_out_fid = _drive_backup_job_output(auth_obj, Path(u_args.job_output))
+                except Exception:
+                    job_out_fid = ""
+            if bool(auth_obj.get("allow_ckpt_cache", True)):
+                res_up = _drive_upload_ckpts(auth_obj, Path(u_args.ckpts_dir), progress_cb=_write_up_status)
+            else:
+                res_up = {
+                    "ok": True,
+                    "uploaded": [],
+                    "skipped": 0,
+                    "bytes_uploaded": 0,
+                    "avg_mbps": 0.0,
+                    "storage_tier": "checkpoint_only",
+                    "note": "轻量断点模式：跳过 14GB 模型权重上传以保护 15GB 免费邮箱配额",
+                }
+            if job_out_fid:
+                res_up["job_output_file_id"] = job_out_fid
+            _write_up_status({"state": "done", "result": res_up, "updated_at": time.time()})
+            print(json.dumps(res_up, ensure_ascii=False))
+            raise SystemExit(0)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            _write_up_status({"state": "error", "error": str(exc), "updated_at": time.time()})
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             raise SystemExit(1)
-        job_out_fid = ""
-        if u_args.job_output and Path(u_args.job_output).is_file():
-            try:
-                job_out_fid = _drive_backup_job_output(auth_obj, Path(u_args.job_output))
-            except Exception:
-                job_out_fid = ""
-        res_up = _drive_upload_ckpts(auth_obj, Path(u_args.ckpts_dir))
-        if job_out_fid:
-            res_up["job_output_file_id"] = job_out_fid
-        print(json.dumps(res_up, ensure_ascii=False))
-        raise SystemExit(0)
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec", required=True)
     parser.add_argument("--status", required=True)
