@@ -723,5 +723,111 @@ class AuditFixesTests(unittest.TestCase):
                     sys.modules["job_manager"] = saved_jm
             self.assertTrue(ok, info)
 
+    # ---------------------------------------------------------
+    # 8. Multi-round audit: zombie ('Z') check, prewarm crash guard & bounded upload reads
+    # ---------------------------------------------------------
+    def test_remote_exec_launch_and_poll_handle_zombie_and_installing(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_zombie_check"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "free",
+                "gpu": "T4",
+                "high_mem": False,
+                "accounts": ["free_a"],
+                "drive_cache": False,
+                "auto_preview": False,
+                "logs": [],
+            }
+            seen_codes = []
+
+            def fake_exec(**kwargs):
+                code = str(kwargs.get("code") or "")
+                seen_codes.append(code)
+                if "pid_alive" in code:
+                    return {"stdout": json.dumps({"stage": "installing", "pid": 777, "pid_alive": False}) + "\n"}
+                return {"stdout": json.dumps({"pid": 777, "reattached": False}) + "\n"}
+
+            adapter.exec_code = fake_exec
+            adapter.upload_file = lambda **kwargs: {"ok": True}
+            cancel_ev = threading.Event()
+            with mock.patch.object(cancel_ev, "wait", return_value=False):
+                with self.assertRaises(RuntimeError):
+                    mgr._execute_on_session(
+                        job_id=jid,
+                        acct="free_a",
+                        sess="s1",
+                        mode="free",
+                        gpu="T4",
+                        high_mem=False,
+                        step_tag="audition",
+                        spec={},
+                        local_out_mp4=tmp / "out.mp4",
+                        uploads=[],
+                        cancel_ev=cancel_ev,
+                    )
+            launch_codes = [c for c in seen_codes if "reattached" in c]
+            poll_codes = [c for c in seen_codes if "pid_alive" in c]
+            self.assertTrue(launch_codes)
+            self.assertTrue(poll_codes)
+            self.assertIn("'installing'", launch_codes[0])
+            self.assertIn("parts[0] == 'Z'", launch_codes[0])
+            self.assertIn("parts[0] == 'Z'", poll_codes[0])
+
+    def test_prewarm_worker_crash_marks_failed_instead_of_fake_completed(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            adapter.upload_file = lambda **kwargs: {"ok": True}
+            adapter.prepare_drive_cache = lambda **kwargs: {
+                "enabled": True,
+                "account": "free_a",
+                "access_token": "tok",
+                "root_folder_id": "r1",
+                "ckpts_folder_id": "c1",
+                "jobs_folder_id": "j1",
+                "allow_ckpt_cache": True,
+            }
+
+            def fake_exec(**kwargs):
+                code = str(kwargs.get("code") or "")
+                if "LAUNCHED:" in code:
+                    return {"stdout": "LAUNCHED:555\n"}
+                if "prewarm_status.json" in code:
+                    return {"stdout": json.dumps({"alive": False, "status": {"stage": "running"}}) + "\n"}
+                return {"stdout": "cpu_ready\n"}
+
+            adapter.exec_code = fake_exec
+            mgr = _make_manager(tmp, adapter)
+            mgr.drive_upload_poll_sec = 0.02
+            jid = "job_prewarm_crash"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "job_type": "drive_prewarm",
+                "mode": "free",
+                "gpu": "CPU",
+                "accounts": ["free_a"],
+                "preset_key": "quality_480p",
+                "target_gpu": "A100",
+                "state": "running",
+                "logs": [],
+            }
+            mgr._cancel_events[jid] = threading.Event()
+            mgr._run_drive_prewarm_worker(jid)
+            j = mgr.get_job(jid)
+            self.assertEqual(j["state"], "failed")
+            self.assertIn("意外中止", j["error"])
+
+    def test_main_upload_reads_are_bounded(self):
+        main_src = (SRC_DIR / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn("await source_video.read()", main_src)
+        self.assertNotIn("await ref_image.read()", main_src)
+        self.assertNotIn("await bgm_audio.read()", main_src)
+        self.assertNotIn("await rf.read()", main_src)
+        self.assertIn("await source_video.read(max_bytes + 1)", main_src)
+
 if __name__ == "__main__":
     unittest.main()
