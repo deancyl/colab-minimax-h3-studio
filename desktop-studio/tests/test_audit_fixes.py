@@ -530,5 +530,174 @@ class AuditFixesTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2)
             self.assertFalse(status_p.exists())
 
+    # ---------------------------------------------------------
+    # 7. Phase 4: No-GPU stop-loss, warm-lease heartbeat & remote temp cleanup
+    # ---------------------------------------------------------
+    def test_probe_result_has_gpu_and_pro_no_gpu_failover(self):
+        from job_manager import _GPU_READY_PROBE_CODE, _probe_result_has_gpu
+
+        self.assertIn("nvidia-smi", _GPU_READY_PROBE_CODE)
+        self.assertTrue(_probe_result_has_gpu({"stdout": json.dumps({"ready": True, "has_gpu": True, "gpus": ["GPU 0: L4"]})}))
+        self.assertFalse(_probe_result_has_gpu({"stdout": json.dumps({"ready": True, "has_gpu": False, "gpus": []})}))
+        # Unparseable / missing output must return True so paid sessions are never falsely killed
+        self.assertTrue(_probe_result_has_gpu({"stdout": "ready\n"}))
+        self.assertTrue(_probe_result_has_gpu({"stdout": ""}))
+        self.assertTrue(_probe_result_has_gpu(None))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_pro_nogpu_1"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "A100",
+                "high_mem": True,
+                "accounts": ["pro_a", "pro_b"],
+                "account_tiers": {"pro_a": "pro", "pro_b": "pro"},
+                "active_runtime": None,
+                "touched_pro_sessions": [],
+                "logs": [],
+            }
+
+            def exec_gpu_probe(**kwargs):
+                if kwargs["account"] == "pro_a":
+                    return {"stdout": json.dumps({"ready": True, "has_gpu": False, "gpus": []}) + "\n"}
+                return {"stdout": json.dumps({"ready": True, "has_gpu": True, "gpus": ["GPU 0: NVIDIA A100"]}) + "\n"}
+
+            adapter.exec_code = exec_gpu_probe
+            with mock.patch.object(mgr, "_execute_on_session", return_value=("pro_b", "h3-pro-gpu_1")):
+                acct, _ = mgr._run_remote_single_clip(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertEqual(acct, "pro_b")
+            self.assertEqual(len(adapter.stop_calls), 1)
+            self.assertEqual(adapter.stop_calls[0][0], "pro_a")
+            self.assertTrue(adapter.stop_calls[0][2], "No-GPU stop-loss must pass stop_all_for_account=True")
+
+    def test_warm_lease_heartbeat_skips_short_grace_and_clears_dead_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Case A: grace_sec <= hb_gap * 1.25 -> no heartbeat sent
+            adapter_a = _StubAdapter()
+            mgr_a = H3JobManager(
+                adapter=adapter_a,
+                jobs_dir=tmp / "jobs_a",
+                pro_post_idle_stop_sec=0.25,
+                pro_warm_heartbeat_sec=240.0,
+            )
+            jid_a = "job_wl_short"
+            mgr_a._jobs[jid_a] = {
+                "job_id": jid_a,
+                "mode": "pro",
+                "active_runtime": {"account": "pro_a", "session_name": "s-short", "mode": "pro"},
+                "touched_pro_sessions": [{"account": "pro_a", "session_name": "s-short"}],
+                "warm_lease": {"active": True, "account": "pro_a", "session_name": "s-short", "remaining_sec": 1},
+                "logs": [],
+            }
+            mgr_a._start_pro_warm_lease_watcher(jid_a)
+            time.sleep(0.45)
+            self.assertEqual(adapter_a.exec_calls, [], "Short grace period must not send warm heartbeats")
+
+            # Case B: grace_sec > hb_gap * 1.25 and heartbeat fails -> immediately mark dead & clear active_runtime
+            adapter_b = _StubAdapter()
+            hb_called = threading.Event()
+
+            def fail_hb(**kwargs):
+                hb_called.set()
+                raise BridgeAdapterError("runtime recycled", code="session_not_found")
+
+            adapter_b.exec_code = fail_hb
+            mgr_b = H3JobManager(
+                adapter=adapter_b,
+                jobs_dir=tmp / "jobs_b",
+                pro_post_idle_stop_sec=3.0,
+                pro_warm_heartbeat_sec=0.1,
+            )
+            jid_b = "job_wl_hb"
+            mgr_b._jobs[jid_b] = {
+                "job_id": jid_b,
+                "mode": "pro",
+                "active_runtime": {"account": "pro_a", "session_name": "s-hb", "mode": "pro"},
+                "touched_pro_sessions": [{"account": "pro_a", "session_name": "s-hb"}],
+                "warm_lease": {"active": True, "account": "pro_a", "session_name": "s-hb", "remaining_sec": 3},
+                "logs": [],
+            }
+            mgr_b._start_pro_warm_lease_watcher(jid_b)
+            self.assertTrue(hb_called.wait(2.0), "Expected warm-lease heartbeat to fire")
+            time.sleep(0.15)
+            jb = mgr_b.get_job(jid_b)
+            self.assertFalse(jb["warm_lease"]["active"])
+            self.assertEqual(jb["warm_lease"]["remaining_sec"], 0)
+            self.assertIsNone(jb["active_runtime"])
+            self.assertEqual(adapter_b.stop_calls, [], "Dead heartbeat should exit without waiting for expiry stop")
+
+    def test_cleanup_remote_step_invoked_after_download_and_guards_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_cleanup_1"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "free",
+                "gpu": "T4",
+                "high_mem": False,
+                "accounts": ["free_a"],
+                "drive_cache": False,
+                "auto_preview": False,
+                "logs": [],
+            }
+
+            # Direct path safety guard: non-h3_jobs path must be ignored
+            mgr._cleanup_remote_step(jid, "free_a", "s1", "/etc/passwd")
+            self.assertEqual(adapter.exec_calls, [])
+
+            # Full _execute_on_session done path invokes shutil.rmtree on /content/h3_jobs/<job>/<step>
+            out_mp4 = tmp / "out.mp4"
+
+            def fake_exec(**kwargs):
+                adapter.exec_calls.append(kwargs)
+                code = str(kwargs.get("code") or "")
+                if "pid_alive" in code:
+                    return {"stdout": json.dumps({"stage": "done", "step_pct": 100}) + "\n"}
+                if "LAUNCHED_PID" in code:
+                    return {"stdout": "LAUNCHED_PID:999\n"}
+                return {"stdout": "OK\n"}
+
+            def fake_download(**kwargs):
+                Path(kwargs["local_path"]).write_bytes(b"0" * 2048)
+                return {"ok": True}
+
+            adapter.exec_code = fake_exec
+            adapter.upload_file = lambda **kwargs: {"ok": True}
+            adapter.download_file = fake_download
+
+            cancel_ev = threading.Event()
+            with mock.patch.object(cancel_ev, "wait", return_value=False):
+                acct, sess = mgr._execute_on_session(
+                    job_id=jid,
+                    acct="free_a",
+                    sess="s1",
+                    mode="free",
+                    gpu="T4",
+                    high_mem=False,
+                    step_tag="act_1",
+                    spec={},
+                    local_out_mp4=out_mp4,
+                    uploads=[],
+                    cancel_ev=cancel_ev,
+                )
+            self.assertEqual((acct, sess), ("free_a", "s1"))
+            cleanup_cmds = [c.get("code", "") for c in adapter.exec_calls if "shutil.rmtree" in str(c.get("code", ""))]
+            self.assertEqual(len(cleanup_cmds), 1)
+            self.assertIn(f"/content/h3_jobs/{jid}/act_1", cleanup_cmds[0])
+
 if __name__ == "__main__":
     unittest.main()
