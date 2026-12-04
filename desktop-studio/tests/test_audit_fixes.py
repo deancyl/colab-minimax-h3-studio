@@ -636,6 +636,7 @@ class AuditFixesTests(unittest.TestCase):
             self.assertFalse(jb["warm_lease"]["active"])
             self.assertEqual(jb["warm_lease"]["remaining_sec"], 0)
             self.assertIsNone(jb["active_runtime"])
+            self.assertEqual(jb["touched_pro_sessions"], [])
             self.assertEqual(adapter_b.stop_calls, [], "Dead heartbeat should exit without waiting for expiry stop")
 
     def test_cleanup_remote_step_invoked_after_download_and_guards_path(self):
@@ -698,6 +699,29 @@ class AuditFixesTests(unittest.TestCase):
             cleanup_cmds = [c.get("code", "") for c in adapter.exec_calls if "shutil.rmtree" in str(c.get("code", ""))]
             self.assertEqual(len(cleanup_cmds), 1)
             self.assertIn(f"/content/h3_jobs/{jid}/act_1", cleanup_cmds[0])
+
+    def test_jm_drive_validate_clip_integrity_safe_when_job_manager_not_in_sys_modules(self):
+        import jm_drive
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "dummy.mp4"
+            frame = Path(td) / "frame.png"
+            clip.write_bytes(b"0" * 32768)
+            saved_jm = sys.modules.pop("job_manager", None)
+
+            def fake_extract(_src, dst):
+                Path(dst).write_bytes(b"P" * 256)
+                return Path(dst)
+
+            try:
+                with mock.patch.object(
+                    jm_drive, "probe_media", return_value={"ok": True, "duration": 5.0, "width": 1280, "height": 720}
+                ), mock.patch.object(jm_drive, "extract_last_frame", side_effect=fake_extract):
+                    ok, info = jm_drive.DriveCacheMixin._validate_clip_integrity(clip, frame)
+            finally:
+                if saved_jm is not None:
+                    sys.modules["job_manager"] = saved_jm
+            self.assertTrue(ok, info)
 
 if __name__ == "__main__":
     unittest.main()
