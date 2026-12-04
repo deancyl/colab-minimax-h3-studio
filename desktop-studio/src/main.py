@@ -442,7 +442,7 @@ def create_app(
         count: int = Form(default=3),
     ):
         max_bytes = int(cfg.get("max_upload_mb", 200)) * 1024 * 1024
-        raw = await source_video.read()
+        raw = await source_video.read(max_bytes + 1)
         if not raw:
             raise HTTPException(status_code=400, detail="上传的源视频为空")
         if len(raw) > max_bytes:
@@ -568,7 +568,7 @@ def create_app(
         ref_tuple = None
         total_bytes = 0
         if ref_image is not None and ref_image.filename:
-            data = await ref_image.read()
+            data = await ref_image.read(max_bytes + 1)
             total_bytes += len(data)
             if total_bytes > max_bytes:
                 raise HTTPException(status_code=413, detail="上传文件超出大小限制")
@@ -577,7 +577,7 @@ def create_app(
 
         bgm_tuple = None
         if bgm_audio is not None and bgm_audio.filename:
-            data = await bgm_audio.read()
+            data = await bgm_audio.read(max_bytes + 1)
             total_bytes += len(data)
             if total_bytes > max_bytes:
                 raise HTTPException(status_code=413, detail="上传文件超出大小限制")
@@ -587,7 +587,7 @@ def create_app(
         remix_tuples: List[Optional[tuple]] = []
         for rf in (remix_frame_1, remix_frame_2, remix_frame_3):
             if rf is not None and rf.filename:
-                data = await rf.read()
+                data = await rf.read(max_bytes + 1)
                 total_bytes += len(data)
                 if total_bytes > max_bytes:
                     raise HTTPException(status_code=413, detail="上传文件超出大小限制")
