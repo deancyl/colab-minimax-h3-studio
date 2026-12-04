@@ -204,7 +204,11 @@ class DriveCacheMixin:
         min_duration: float = 2.0,
     ) -> Tuple[bool, Dict[str, Any]]:
         """Verify MP4 is readable by ffprobe AND its tail frame genuinely decodes (catches truncated/corrupted files)."""
-        info = (sys.modules.get('job_manager') or sys.modules.get(__package__ + '.job_manager' if __package__ else '')).__dict__.get('probe_media', probe_media)(mp4_path)
+        _jm_mod = sys.modules.get("job_manager") or (
+            sys.modules.get(f"{__package__}.job_manager") if __package__ else None
+        )
+        _probe_fn = getattr(_jm_mod, "probe_media", probe_media) if _jm_mod is not None else probe_media
+        info = _probe_fn(mp4_path)
         if not (info.get("ok") and float(info.get("duration") or 0.0) > min_duration):
             return False, info
         try:
