@@ -323,6 +323,7 @@ class AuxJobsMixin:
             )
             deadline = time.monotonic() + 2400.0
             pw_result: Dict[str, Any] = {}
+            pw_done = False
             consecutive_poll_errs = 0
             while time.monotonic() < deadline:
                 if cancel_ev.is_set() or self._shutting_down:
@@ -363,13 +364,17 @@ class AuxJobsMixin:
                             self._save_job_locked(j_u)
                 if stage == "done":
                     pw_result = st.get("result") if isinstance(st.get("result"), dict) else {}
+                    pw_done = True
                     break
                 if stage == "failed":
                     raise RuntimeError(str(st.get("error") or "CPU 预热下载失败"))
                 if not p_obj.get("alive", True) and pid > 0:
-                    break
+                    raise RuntimeError("CPU 预热进程意外中止（可能 OOM 或被回收）")
                 if cancel_ev.wait(min(self.drive_upload_poll_sec, 5.0)):
                     raise InterruptedError("预热任务已取消")
+
+            if not pw_done:
+                raise RuntimeError("CPU 预热任务超时（未收到完成状态）")
 
             sync_ok = self._sync_drive_cache_upload(
                 job_id=job_id,
