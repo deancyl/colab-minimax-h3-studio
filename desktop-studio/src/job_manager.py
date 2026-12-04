@@ -277,6 +277,7 @@ class H3JobManager(
             "audition": job_root / "audition",
             "output": job_root / "output",
             "live": job_root / "live",
+            "storyboard": job_root / "storyboard",
         }
         if kind.startswith("act_prev_"):
             sub = sanitize_filename(kind)
@@ -517,6 +518,8 @@ class H3JobManager(
         remix_staging_id: str = "",
         remix_frames: Optional[Sequence[Optional[Tuple[str, bytes]]]] = None,
         pacing_mode: str = "narrative",
+        audition_mode: str = "video_5s",
+        use_storyboard: bool = False,
     ) -> Dict[str, Any]:
         validated = validate_mode_and_accounts(
             mode=mode,
@@ -744,6 +747,10 @@ class H3JobManager(
             "preset_key": preset_key,
             "preset_label": _resolved_preset_label,
             "audition_preset": aud_preset_clean,
+            "audition_mode": "t2i" if str(audition_mode or "").strip().lower() == "t2i" else "video_5s",
+            "use_storyboard": bool(use_storyboard),
+            "storyboard": {"keyframes": [], "confirmed": False},
+            "live_preview_frames": [],
             "auto_preview": bool(auto_preview),
             "drive_cache": bool(drive_cache),
             "drive_cache_account": (drive_cache_account or "auto").strip() or "auto",
@@ -963,7 +970,13 @@ class H3JobManager(
             raise ValueError(f"旧工作线程尚未完全退出（等待 {timeout_sec:.0f}s 超时），请稍后重试。")
 
 
-    def continue_production(self, job_id: str, anchor_choice: str = "cand_2") -> Dict[str, Any]:
+    def continue_production(
+        self,
+        job_id: str,
+        anchor_choice: str = "cand_2",
+        *,
+        generate_storyboard: bool = False,
+    ) -> Dict[str, Any]:
         self._await_previous_worker_exit(job_id)
         with self._lock:
             job = self._jobs.get(job_id)
@@ -980,21 +993,124 @@ class H3JobManager(
             elif choice in {"cand_1", "cand_2", "cand_3", "cand_4"}:
                 cand = job_dir / "audition" / f"{choice}.png"
                 if not cand.is_file():
-                    raise ValueError(f"未找到试镜候选图 {choice}，请先完成 5 秒试镜。")
+                    raise ValueError(f"未找到定妆候选图 {choice}，请先完成第 1 步定妆。")
                 shutil.copy2(cand, anchor_dst)
             elif not anchor_dst.is_file():
-                raise ValueError("请先选定试镜候选帧或上传主角定妆图。")
+                raise ValueError("请先选定角色定妆图或上传主角定妆图。")
 
             job["anchor_ref_path"] = str(anchor_dst)
             job["anchor_choice"] = choice
-            job["phase"] = "production"
+            next_phase = "storyboard" if generate_storyboard else "production"
+            job["phase"] = next_phase
+            job["use_storyboard"] = bool(generate_storyboard)
             job["state"] = "running"
             job["error"] = ""
-            job["status_text"] = "已锁定定妆帧，准备连拍完整视频..."
+            job["status_text"] = (
+                "已锁定角色定妆照，正在生成各幕串联首尾分镜关键帧..."
+                if generate_storyboard
+                else "已锁定定妆帧，准备连拍完整视频..."
+            )
             self._cancel_events[job_id] = threading.Event()
             self._retry_events[job_id] = threading.Event()
             self._save_job_locked(job)
 
+        self._stop_anchor_watcher(job_id)
+        self._launch_phase_thread(job_id, next_phase)
+        return self.get_job(job_id) or {}
+
+    def regenerate_storyboard_keyframe(
+        self,
+        job_id: str,
+        kf_index: int,
+        *,
+        prompt: str = "",
+        seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        self._await_previous_worker_exit(job_id)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"任务不存在: {job_id}")
+            if job.get("state") == "running":
+                raise ValueError("任务正在运行中，请稍候。")
+            kfs = list(job.get("storyboard", {}).get("keyframes") or [])
+            target = next((item for item in kfs if int(item.get("index", -1)) == int(kf_index)), None)
+            if target is None:
+                raise ValueError(f"未找到分镜关键帧 #{kf_index + 1}")
+            new_prompt = str(prompt or target.get("prompt") or "").strip()
+            new_seed = int(seed) if seed is not None else (int(target.get("seed") or job["seed"]) + 19)
+            job["_pending_kf_regen"] = {"index": int(kf_index), "prompt": new_prompt, "seed": new_seed}
+            job["state"] = "running"
+            job["phase"] = "storyboard_regen"
+            job["error"] = ""
+            job["status_text"] = f"🔄 正在重抽分镜关键帧 #{int(kf_index) + 1}..."
+            self._cancel_events[job_id] = threading.Event()
+            self._retry_events[job_id] = threading.Event()
+            self._save_job_locked(job)
+        self._stop_anchor_watcher(job_id)
+        self._launch_phase_thread(job_id, "storyboard_regen")
+        return self.get_job(job_id) or {}
+
+    def upload_storyboard_keyframe(
+        self,
+        job_id: str,
+        kf_index: int,
+        filename: str,
+        raw_bytes: bytes,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"任务不存在: {job_id}")
+            if job.get("state") == "running":
+                raise ValueError("任务正在运行中，请稍候。")
+            kfs = list(job.get("storyboard", {}).get("keyframes") or [])
+            target = next((item for item in kfs if int(item.get("index", -1)) == int(kf_index)), None)
+            if target is None:
+                raise ValueError(f"未找到分镜关键帧 #{kf_index + 1}")
+            sb_dir = self.jobs_dir / job_id / "storyboard"
+            sb_dir.mkdir(parents=True, exist_ok=True)
+            tmp_raw = sb_dir / f".upload_{uuid.uuid4().hex[:6]}_{sanitize_filename(filename or 'kf.png')}"
+            kf_png = sb_dir / f"kf_{int(kf_index):02d}.png"
+            try:
+                tmp_raw.write_bytes(raw_bytes)
+                self._normalize_image_to_png(tmp_raw, kf_png)
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp_raw.exists():
+                        tmp_raw.unlink()
+            ts_int = int(time.time())
+            target["path"] = str(kf_png)
+            target["url"] = f"/api/jobs/{job_id}/files/storyboard/{kf_png.name}?t={ts_int}"
+            target["status"] = "done"
+            job["storyboard"] = {"keyframes": kfs, "confirmed": False}
+            self._save_job_locked(job)
+        return self.get_job(job_id) or {}
+
+    def confirm_storyboard_and_produce(self, job_id: str) -> Dict[str, Any]:
+        self._await_previous_worker_exit(job_id)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"任务不存在: {job_id}")
+            if job.get("state") == "running":
+                raise ValueError("任务正在运行中，请稍候。")
+            num_acts = int(job["num_acts"])
+            sb = job.get("storyboard") if isinstance(job.get("storyboard"), dict) else {}
+            kfs = list(sb.get("keyframes") or [])
+            if len(kfs) < num_acts + 1:
+                raise ValueError(f"分镜关键帧数量不足（需 {num_acts + 1} 张，当前 {len(kfs)} 张）。")
+            for item in kfs[: num_acts + 1]:
+                if not Path(str(item.get("path") or "")).is_file():
+                    raise ValueError(f"缺少分镜关键帧文件：{item.get('label') or item.get('index')}")
+            job["storyboard"] = {"keyframes": kfs, "confirmed": True}
+            job["phase"] = "production"
+            job["state"] = "running"
+            job["error"] = ""
+            job["status_text"] = "已确认分镜关键帧，准备启动 FL2VA 首尾帧连拍..."
+            self._cancel_events[job_id] = threading.Event()
+            self._retry_events[job_id] = threading.Event()
+            self._save_job_locked(job)
         self._stop_anchor_watcher(job_id)
         self._launch_phase_thread(job_id, "production")
         return self.get_job(job_id) or {}
@@ -1246,7 +1362,13 @@ class H3JobManager(
 
 
     def _launch_phase_thread(self, job_id: str, phase: str) -> None:
-        target = self._run_audition_worker if phase == "audition" else self._run_production_worker
+        target_map = {
+            "audition": self._run_audition_worker,
+            "storyboard": self._run_storyboard_worker,
+            "storyboard_regen": self._run_storyboard_regen_worker,
+            "production": self._run_production_worker,
+        }
+        target = target_map.get(phase, self._run_production_worker)
         th = threading.Thread(target=target, args=(job_id,), name=f"h3-{phase}-{job_id}", daemon=True)
         with self._lock:
             self._worker_threads[job_id] = th
@@ -1272,9 +1394,50 @@ class H3JobManager(
             j = self._jobs.get(job_id)
             if j:
                 j["live_preview_url"] = url
+                j["live_preview_frames"] = [url]
                 j["live_preview_at"] = at
                 self._save_job_locked(j)
         return url, at
+
+
+    def _save_live_preview_frames(self, job_id: str, frames_bytes: List[bytes], mtime_val: float) -> Tuple[List[str], str]:
+        live_dir = self.jobs_dir / job_id / "live"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        ts_int = int(mtime_val or time.time())
+        urls: List[str] = []
+        for idx, raw_b in enumerate(frames_bytes[:4]):
+            fname = f"live_preview_{idx}.jpg"
+            dst = live_dir / fname
+            tmp = live_dir / f".{fname}.{uuid.uuid4().hex[:6]}.tmp"
+            try:
+                tmp.write_bytes(raw_b)
+                _atomic_replace_with_retry(tmp, dst)
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp.exists():
+                        tmp.unlink()
+            urls.append(f"/api/jobs/{job_id}/files/live/{fname}?t={ts_int}")
+        if frames_bytes:
+            rep_b = frames_bytes[len(frames_bytes) // 2] if len(frames_bytes) >= 2 else frames_bytes[0]
+            dst_main = live_dir / "live_preview.jpg"
+            tmp_main = live_dir / f".live_preview.{uuid.uuid4().hex[:6]}.tmp"
+            try:
+                tmp_main.write_bytes(rep_b)
+                _atomic_replace_with_retry(tmp_main, dst_main)
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp_main.exists():
+                        tmp_main.unlink()
+        primary_url = urls[len(urls) // 2] if len(urls) >= 2 else (urls[0] if urls else "")
+        at = time.strftime("%H:%M:%S")
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if j:
+                j["live_preview_url"] = primary_url
+                j["live_preview_frames"] = urls
+                j["live_preview_at"] = at
+                self._save_job_locked(j)
+        return urls, at
 
 
     def set_auto_preview(self, job_id: str, enabled: bool) -> bool:
@@ -1311,7 +1474,20 @@ class H3JobManager(
         code = (
             "import base64, json, pathlib\n"
             f"p = pathlib.Path({remote_prev!r})\n"
-            "if p.is_file() and 0 < p.stat().st_size <= 120000:\n"
+            "frames = []\n"
+            "mt = 0.0\n"
+            "tot = 0\n"
+            "for _fi in range(4):\n"
+            "    _fp = p.parent / f'live_preview_{_fi}.jpg'\n"
+            "    if _fp.is_file():\n"
+            "        _fst = _fp.stat()\n"
+            "        if 0 < _fst.st_size <= 90000 and tot + _fst.st_size <= 320000:\n"
+            "            frames.append(_fp)\n"
+            "            tot += _fst.st_size\n"
+            "            if _fst.st_mtime > mt: mt = _fst.st_mtime\n"
+            "if frames:\n"
+            "    print(json.dumps({'frames_b64': [base64.b64encode(_fp.read_bytes()).decode('ascii') for _fp in frames], 'mtime': mt}))\n"
+            "elif p.is_file() and 0 < p.stat().st_size <= 120000:\n"
             "    print(json.dumps({'b64': base64.b64encode(p.read_bytes()).decode('ascii'), 'mtime': p.stat().st_mtime}))\n"
             "else:\n"
             "    print(json.dumps({'b64': ''}))\n"
@@ -1326,12 +1502,18 @@ class H3JobManager(
             )
             stdout = str(res.get("stdout") or "").strip()
             payload = json.loads(stdout.splitlines()[-1]) if stdout else {}
+            frames_b64 = payload.get("frames_b64")
+            if isinstance(frames_b64, list) and frames_b64:
+                raw_frames = [base64.b64decode(str(x)) for x in frames_b64 if x]
+                if raw_frames:
+                    urls, at = self._save_live_preview_frames(job_id, raw_frames, float(payload.get("mtime") or time.time()))
+                    return {"ok": True, "url": urls[0], "frames": urls, "updated_at": at}
             b64 = str(payload.get("b64") or "")
             if not b64:
                 return {"ok": False, "message": "暂无可预览画面（模型尚在下载/加载或未出首帧）"}
             raw = base64.b64decode(b64)
             url, at = self._save_live_preview_bytes(job_id, raw, float(payload.get("mtime") or time.time()))
-            return {"ok": True, "url": url, "updated_at": at}
+            return {"ok": True, "url": url, "frames": [url], "updated_at": at}
         except Exception as exc:
             return {"ok": False, "message": f"抓取预览失败：{exc}"}
 

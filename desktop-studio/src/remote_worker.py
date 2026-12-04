@@ -1061,8 +1061,8 @@ def _format_ref2va_window_prompt(
         if prev_mid_pic:
             subj_line = (
                 f"{lead_desc}"
-                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
-                f"facial features, hairstyle, outfit design, and lighting environment. "
+                f"<Subject 1> is the main character in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, and outfit design while adapting naturally to the new shot framing and setting. "
                 f"{prev_mid_pic} is the immediate previous-act continuity frame providing visual tone and costume continuity."
             )
             summary_line = (
@@ -1072,8 +1072,8 @@ def _format_ref2va_window_prompt(
         else:
             subj_line = (
                 f"{lead_desc}"
-                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
-                f"facial features, hairstyle, outfit design, and lighting environment."
+                f"<Subject 1> is the main character in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, and outfit design while adapting naturally to the new shot framing and setting."
             )
             summary_line = (
                 f"[reference generation] Continuing seamlessly from <Picture 1>, <Subject 1> performs dynamically "
@@ -1087,8 +1087,8 @@ def _format_ref2va_window_prompt(
     else:
         if prev_mid_pic:
             subj_line = (
-                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
-                f"facial features, hairstyle, outfit design, and lighting environment. "
+                f"<Subject 1> is the main character in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, and outfit design while adapting naturally to the new shot framing and setting. "
                 f"{prev_mid_pic} is the immediate previous-act continuity frame providing visual tone and costume continuity."
             )
             summary_line = (
@@ -1097,8 +1097,8 @@ def _format_ref2va_window_prompt(
             )
         else:
             subj_line = (
-                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
-                f"facial features, hairstyle, outfit design, and lighting environment."
+                f"<Subject 1> is the main character in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, and outfit design while adapting naturally to the new shot framing and setting."
             )
             summary_line = (
                 f"[reference generation] <Subject 1> performs dynamically inside the scene from {anchor_pic}."
@@ -1146,6 +1146,8 @@ def build_wan2gp_task(
     is_audition: bool = False,
     target_preset_key: str = "",
     triton_available: Optional[bool] = None,
+    image_mode: int = 0,
+    batch_size: int = 1,
 ) -> Dict[str, Any]:
     cleaned_lock, _ = guard_prompt_text(scene_lock)
     cleaned_lock = re.sub(r"[\r\n]+", " ", cleaned_lock).strip()
@@ -1154,8 +1156,10 @@ def build_wan2gp_task(
     has_image_start = bool(str(image_start or "").strip())
     has_image_end = bool(str(image_end or "").strip())
     use_ref2va = bool(refs) and not has_image_end
-    nf = int(num_frames)
-    is_pw = nf > 124
+    img_mode = int(image_mode or 0)
+    is_still = img_mode > 0
+    nf = 1 if is_still else int(num_frames)
+    is_pw = (not is_still) and nf > 124
     num_windows = _calc_pw_window_count(nf) if is_pw else 1
 
     plan = resolve_runtime_plan(
@@ -1195,6 +1199,24 @@ def build_wan2gp_task(
                 blk = "\n".join(re.sub(r"[\r\n]+", " ", ln).strip() for ln in blk_lines if ln.strip())
             window_blocks.append(blk)
         prompt = "\n\n".join(window_blocks)
+    elif is_still:
+        cleaned_action, _ = guard_prompt_text(action_text)
+        cleaned_action = re.sub(r"[\r\n]+", " ", cleaned_action).strip()
+        if use_ref2va:
+            ref_pic = "<Picture 1>"
+            still_body = f"{cleaned_lock}. {cleaned_action}".strip(". ").strip()
+            prompt = (
+                "subject_definitions:\n"
+                f"<Subject 1> is the main character in {ref_pic}, preserving exact facial features, hairstyle, outfit design, and visual style.\n"
+                "summary:\n"
+                f"[reference generation] Single still keyframe of <Subject 1>: {still_body}.\n"
+                "retention_analysis:\n"
+                f"<Subject 1> (appears in [Shot 1]): identity_preserved - exact face, hair, and outfit from {ref_pic} stay consistent while composition, camera angle, pose, and scene match the requested keyframe.\n"
+                "detailed_description:\n"
+                f"[Shot 1] Single crisp cinematic still frame. <Subject 1> {still_body}."
+            )
+        else:
+            prompt = f"{cleaned_lock}. {cleaned_action}".strip(". ").strip()
     else:
         cleaned_action, _ = guard_prompt_text(action_text)
         cleaned_action = re.sub(r"[\r\n]+", " ", cleaned_action).strip()
@@ -1267,7 +1289,14 @@ def build_wan2gp_task(
         task["image_refs"] = refs
         if image_start and not has_image_end:
             task["image_prompt_type"] = "S"
-    if audio_guide:
+    if is_still:
+        task["image_mode"] = 1
+        task["multi_prompts_gen_type"] = "FG"
+        task["video_length"] = 1
+        bs = max(1, min(4, int(batch_size or 1)))
+        if bs > 1:
+            task["batch_size"] = bs
+    elif audio_guide:
         task["audio_guide"] = audio_guide
         task["audio_prompt_type"] = "AS"
     return task
@@ -2291,8 +2320,38 @@ def _drive_backup_job_output(auth_ctx: Dict[str, Any], output_path: Path) -> str
     return str(info.get("id") or "")
 
 
+def _split_preview_frames(img: Any, expected_count: int = 0) -> List[Any]:
+    """Split Wan2GP's 1xN horizontal preview strip (typically 4 frames) into individual PIL Images."""
+    if img is None or not hasattr(img, "size") or not hasattr(img, "crop"):
+        return []
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return []
+    n = 1
+    if 2 <= int(expected_count or 0) <= 4 and w >= int(expected_count) * 32:
+        panel_ar = (w / float(expected_count)) / float(h)
+        if 0.35 <= panel_ar <= 3.2:
+            n = int(expected_count)
+    if n == 1 and (w / float(h)) >= 2.6:
+        for cand in (4, 3, 2):
+            panel_ar = (w / float(cand)) / float(h)
+            if 0.5 <= panel_ar <= 2.4 and w >= cand * 32:
+                n = cand
+                break
+    if n <= 1:
+        return [img]
+    step_w = w / float(n)
+    out = []
+    for idx in range(n):
+        x0 = int(round(idx * step_w))
+        x1 = int(round((idx + 1) * step_w)) if idx < n - 1 else w
+        if x1 > x0:
+            out.append(img.crop((x0, 0, x1, h)))
+    return out or [img]
+
+
 def _save_preview_jpeg(img: Any, preview_path: Path) -> None:
-    """Downscale PIL Image to max width 480px and atomically write <16KB JPEG."""
+    """Downscale PIL Image to max width 480px and atomically write crisp JPEG."""
     if img is None or not hasattr(img, "save"):
         return
     try:
@@ -2307,8 +2366,35 @@ def _save_preview_jpeg(img: Any, preview_path: Path) -> None:
         rgb = rgb.resize((480, nh), resampling) if resampling is not None else rgb.resize((480, nh))
     preview_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = preview_path.with_suffix(".tmp.jpg")
-    rgb.save(tmp, format="JPEG", quality=68, optimize=True)
+    rgb.save(tmp, format="JPEG", quality=72, optimize=True)
     os.replace(tmp, preview_path)
+
+
+def _save_preview_frames(img: Any, preview_path: Path, expected_count: int = 0) -> int:
+    """Split preview strip into individual frames (live_preview_0..N-1.jpg) and write representative live_preview.jpg."""
+    frames = _split_preview_frames(img, expected_count=expected_count)
+    if not frames:
+        return 0
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    for idx, fr in enumerate(frames[:4]):
+        _save_preview_jpeg(fr, preview_path.parent / f"live_preview_{idx}.jpg")
+    for stale_idx in range(len(frames[:4]), 4):
+        stale_p = preview_path.parent / f"live_preview_{stale_idx}.jpg"
+        try:
+            if stale_p.exists():
+                stale_p.unlink()
+        except OSError:
+            pass
+    rep_frame = frames[len(frames) // 2] if len(frames) >= 2 else frames[0]
+    _save_preview_jpeg(rep_frame, preview_path)
+    try:
+        _atomic_write_json(
+            preview_path.parent / "live_preview_meta.json",
+            {"count": len(frames[:4]), "mtime": time.time()},
+        )
+    except Exception:
+        pass
+    return len(frames[:4])
 
 
 def _run_wgp_with_live_preview(wgp_args: List[str], wan2gp_dir: Optional[Path] = None) -> None:
@@ -2337,7 +2423,15 @@ def _run_wgp_with_live_preview(wgp_args: List[str], wan2gp_dir: Optional[Path] =
         if img is None and model_type != "minimax_h3":
             img = gen_fn("minimax_h3", payload)
         if img is not None:
-            _save_preview_jpeg(img, preview_path)
+            exp_cnt = 0
+            try:
+                lat = payload.get("latents") if isinstance(payload, dict) else payload
+                shape = getattr(lat, "shape", None)
+                if shape is not None and len(shape) >= 2:
+                    exp_cnt = min(int(shape[1]), 4)
+            except Exception:
+                exp_cnt = 0
+            _save_preview_frames(img, preview_path, expected_count=exp_cnt)
             last_saved[0] = time.time()
 
     try:
@@ -2675,11 +2769,16 @@ def _run_remote_spec_impl(
     work_dir = spec_path.parent / "wgp_out"
     work_dir.mkdir(parents=True, exist_ok=True)
     preview_path = spec_path.parent / "live_preview.jpg"
-    try:
-        if preview_path.exists():
-            preview_path.unlink()
-    except OSError:
-        pass
+    for _pf in [preview_path, spec_path.parent / "live_preview_meta.json"] + [
+        spec_path.parent / f"live_preview_{_i}.jpg" for _i in range(4)
+    ]:
+        try:
+            if _pf.exists():
+                _pf.unlink()
+        except OSError:
+            pass
+    image_mode_val = int(spec.get("image_mode") or 0)
+    batch_size_val = int(spec.get("batch_size") or 1)
     task = build_wan2gp_task(
         scene_lock=str(spec.get("scene_lock", "")),
         action_text=str(spec.get("action_text", "")),
@@ -2695,6 +2794,8 @@ def _run_remote_spec_impl(
         hw=hw,
         is_audition=is_audition,
         target_preset_key=target_preset_key,
+        image_mode=image_mode_val,
+        batch_size=batch_size_val,
     )
     task_file = spec_path.parent / "wgp_task.json"
     _atomic_write_json(task_file, task)
@@ -2749,6 +2850,8 @@ def _run_remote_spec_impl(
             init_msg = f"⚠️ Drive 缓存恢复跳过（回退 HuggingFace）：{str(exc)[:100]}"
 
     before_mp4s = {p.resolve() for p in work_dir.rglob("*.mp4")}
+    _img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    before_imgs = {p.resolve() for p in work_dir.rglob("*") if p.is_file() and p.suffix.lower() in _img_exts}
     _atomic_write_json(
         status_path,
         {
@@ -2910,6 +3013,60 @@ def _run_remote_spec_impl(
             },
         )
         raise SystemExit(rc)
+
+    if image_mode_val > 0:
+        after_imgs = sorted(
+            [
+                p for p in work_dir.rglob("*")
+                if p.is_file() and p.suffix.lower() in _img_exts and p.resolve() not in before_imgs and not p.name.startswith("tmp")
+            ],
+            key=lambda p: (p.stat().st_mtime, p.name),
+        )
+        if not after_imgs:
+            after_imgs = sorted(
+                [p for p in work_dir.rglob("*") if p.is_file() and p.suffix.lower() in _img_exts and not p.name.startswith("tmp")],
+                key=lambda p: (p.stat().st_mtime, p.name),
+            )
+        if not after_imgs:
+            _atomic_write_json(
+                status_path,
+                {
+                    "stage": "failed",
+                    "code": "NO_OUTPUT",
+                    "error": "静图推理结束但未输出图片文件。",
+                    "hardware": hw,
+                    "elapsed_sec": round(time.time() - t0, 1),
+                },
+            )
+            raise SystemExit(3)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        saved_imgs: List[str] = []
+        for idx_i, src_img in enumerate(after_imgs[:4]):
+            dst_img = output_path.parent / f"still_{idx_i:02d}.png"
+            tmp_img = dst_img.with_suffix(".tmp.png")
+            try:
+                from PIL import Image
+                with Image.open(src_img) as im_obj:
+                    im_obj.convert("RGB").save(tmp_img, format="PNG")
+            except Exception:
+                shutil.copy2(src_img, tmp_img)
+            os.replace(tmp_img, dst_img)
+            saved_imgs.append(str(dst_img))
+        tmp_primary = output_path.with_suffix(".tmp.png")
+        shutil.copy2(saved_imgs[0], tmp_primary)
+        os.replace(tmp_primary, output_path)
+        _atomic_write_json(
+            status_path,
+            {
+                "stage": "done",
+                "hardware": hw,
+                "output_path": str(output_path),
+                "output_images": saved_imgs,
+                "size_bytes": output_path.stat().st_size,
+                "elapsed_sec": round(time.time() - t0, 1),
+            },
+        )
+        return
 
     after_mp4s = sorted(
         [p for p in work_dir.rglob("*.mp4") if p.resolve() not in before_mp4s and not p.name.startswith("tmp")],

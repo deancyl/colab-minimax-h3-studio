@@ -313,11 +313,26 @@ class RemoteExecMixin:
                 "            except Exception:\n"
                 "                pass\n"
                 "data['pid_alive'] = alive\n"
-                f"if {want_preview!r} and prev_p.is_file():\n"
-                "    st_p = prev_p.stat()\n"
-                f"    if st_p.st_mtime > {last_preview_mtime!r} and 0 < st_p.st_size <= 120000:\n"
-                "        data['preview_b64'] = base64.b64encode(prev_p.read_bytes()).decode('ascii')\n"
-                "        data['preview_mtime'] = st_p.st_mtime\n"
+                f"if {want_preview!r}:\n"
+                "    p_frames = []\n"
+                "    p_mt = 0.0\n"
+                "    p_tot = 0\n"
+                "    for _fi in range(4):\n"
+                "        _fp = prev_p.parent / f'live_preview_{_fi}.jpg'\n"
+                "        if _fp.is_file():\n"
+                "            _fst = _fp.stat()\n"
+                "            if 0 < _fst.st_size <= 90000 and p_tot + _fst.st_size <= 320000:\n"
+                "                p_frames.append(_fp)\n"
+                "                p_tot += _fst.st_size\n"
+                "                if _fst.st_mtime > p_mt: p_mt = _fst.st_mtime\n"
+                f"    if p_frames and p_mt > {last_preview_mtime!r}:\n"
+                "        data['preview_frames_b64'] = [base64.b64encode(_fp.read_bytes()).decode('ascii') for _fp in p_frames]\n"
+                "        data['preview_mtime'] = p_mt\n"
+                "    elif prev_p.is_file():\n"
+                "        st_p = prev_p.stat()\n"
+                f"        if st_p.st_mtime > {last_preview_mtime!r} and 0 < st_p.st_size <= 120000:\n"
+                "            data['preview_b64'] = base64.b64encode(prev_p.read_bytes()).decode('ascii')\n"
+                "            data['preview_mtime'] = st_p.st_mtime\n"
                 "print(json.dumps(data, ensure_ascii=False))\n"
             )
             try:
@@ -347,8 +362,16 @@ class RemoteExecMixin:
             stage = str(st.get("stage") or "running")
             msg = str(st.get("message") or "")
             step_pct = st.get("step_pct")
+            prev_frames_b64 = st.get("preview_frames_b64")
             prev_b64 = str(st.get("preview_b64") or "")
-            if prev_b64:
+            if isinstance(prev_frames_b64, list) and prev_frames_b64:
+                with contextlib.suppress(Exception):
+                    prev_mt = float(st.get("preview_mtime") or time.time())
+                    raw_frames = [base64.b64decode(str(x)) for x in prev_frames_b64 if x]
+                    if raw_frames:
+                        self._save_live_preview_frames(job_id, raw_frames, prev_mt)
+                        last_preview_mtime = prev_mt
+            elif prev_b64:
                 with contextlib.suppress(Exception):
                     prev_mt = float(st.get("preview_mtime") or time.time())
                     self._save_live_preview_bytes(job_id, base64.b64decode(prev_b64), prev_mt)
@@ -369,6 +392,27 @@ class RemoteExecMixin:
                     self._log(job_id, f"[{acct}] {msg}")
 
             if stage == "done":
+                out_imgs = list(st.get("output_images") or [])
+                if int(spec.get("image_mode") or 0) > 0 and out_imgs:
+                    local_out_mp4.parent.mkdir(parents=True, exist_ok=True)
+                    for idx_img, r_img in enumerate(out_imgs[:4]):
+                        r_img_clean = str(r_img).strip().lstrip("/")
+                        dst_local = local_out_mp4.parent / f"still_{idx_img:02d}.png"
+                        self._call_with_transient_retry(
+                            job_id, acct, f"下载静图 {idx_img + 1}/{len(out_imgs[:4])}",
+                            lambda rp=r_img_clean, lp=str(dst_local): self.adapter.download_file(
+                                account=acct,
+                                session_name=sess,
+                                remote_path=rp,
+                                local_path=lp,
+                            ),
+                            cancel_ev,
+                        )
+                    first_still = local_out_mp4.parent / "still_00.png"
+                    if first_still.is_file() and first_still.resolve() != local_out_mp4.resolve():
+                        shutil.copyfile(first_still, local_out_mp4)
+                    self._cleanup_remote_step(job_id, acct, sess, remote_base)
+                    return acct, sess
                 try:
                     self._call_with_transient_retry(
                         job_id, acct, "下载成片",
@@ -810,6 +854,7 @@ class RemoteExecMixin:
                             if isinstance(rt_cur, dict) and rt_cur.get("account") == acct_w:
                                 j_dead["active_runtime"] = None
                             j_dead["live_preview_url"] = ""
+                            j_dead["live_preview_frames"] = []
                             j_dead["live_preview_at"] = ""
                             j_dead["remote_preview_path"] = ""
                             gs_d = j_dead.setdefault("goal_stats", {})

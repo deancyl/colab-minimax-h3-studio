@@ -519,6 +519,8 @@ def create_app(
         high_mem: bool = Form(default=False),
         duration_sec: int = Form(default=15),
         pacing_mode: str = Form(default="narrative"),
+        audition_mode: str = Form(default="video_5s"),
+        use_storyboard: bool = Form(default=False),
         preset_key: str = Form(default="balanced"),
         scene_lock: str = Form(...),
         acts_json: str = Form(...),
@@ -604,6 +606,8 @@ def create_app(
                 high_mem=bool(high_mem),
                 duration_sec=int(duration_sec),
                 pacing_mode=pacing_mode,
+                audition_mode=audition_mode,
+                use_storyboard=bool(use_storyboard),
                 preset_key=preset_key,
                 scene_lock=scene_lock,
                 acts=acts,
@@ -659,8 +663,51 @@ def create_app(
     def api_continue_job(job_id: str, payload: Optional[Dict[str, Any]] = None):
         body = payload if isinstance(payload, dict) else {}
         choice = str(body.get("anchor_choice") or "cand_2")
+        gen_sb = bool(body.get("generate_storyboard", False))
         try:
-            job = job_mgr.continue_production(job_id, anchor_choice=choice)
+            job = job_mgr.continue_production(job_id, anchor_choice=choice, generate_storyboard=gen_sb)
+            return {"ok": True, "job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/jobs/{job_id}/storyboard/{kf_index}/regenerate")
+    def api_regen_storyboard_kf(job_id: str, kf_index: int, payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            job = job_mgr.regenerate_storyboard_keyframe(
+                job_id,
+                kf_index,
+                prompt=str(body.get("prompt") or ""),
+                seed=int(body["seed"]) if body.get("seed") is not None else None,
+            )
+            return {"ok": True, "job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/jobs/{job_id}/storyboard/{kf_index}/upload")
+    async def api_upload_storyboard_kf(job_id: str, kf_index: int, image: UploadFile = File(...)):
+        max_bytes = 20 * 1024 * 1024
+        raw = await image.read(max_bytes + 1)
+        if not raw:
+            raise HTTPException(status_code=400, detail="上传图片为空")
+        if len(raw) > max_bytes:
+            raise HTTPException(status_code=413, detail="分镜图片不能超过 20 MB")
+        try:
+            job = job_mgr.upload_storyboard_keyframe(job_id, kf_index, image.filename or "kf.png", raw)
+            return {"ok": True, "job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/jobs/{job_id}/storyboard/confirm")
+    def api_confirm_storyboard(job_id: str):
+        try:
+            job = job_mgr.confirm_storyboard_and_produce(job_id)
             return {"ok": True, "job": job}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -759,7 +806,7 @@ def create_app(
         if target is None:
             raise HTTPException(status_code=404, detail="文件不存在")
         media_type, _ = mimetypes.guess_type(str(target))
-        headers = {"Cache-Control": "no-store, max-age=0"} if kind == "live" else None
+        headers = {"Cache-Control": "no-store, max-age=0"} if kind in ("live", "storyboard") else None
         if download:
             return FileResponse(str(target), media_type=media_type or "application/octet-stream", filename=target.name, headers=headers)
         return FileResponse(str(target), media_type=media_type or "application/octet-stream", headers=headers)

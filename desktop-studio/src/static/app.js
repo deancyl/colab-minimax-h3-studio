@@ -736,7 +736,7 @@ function updateSpecSyncHint(text, isDirty = false) {
 function markSpecFormEditedByUser() {
   state.specFormEdited = true;
   if (state.activeJob && state.specSyncedJobId === state.activeJob.job_id) {
-    const live = state.activeJob.state === "running" || state.activeJob.state === "waiting_gpu" || state.activeJob.state === "awaiting_anchor";
+    const live = state.activeJob.state === "running" || state.activeJob.state === "waiting_gpu" || (state.activeJob.state === "awaiting_anchor" || state.activeJob.state === "awaiting_storyboard");
     if (live) {
       updateSpecSyncHint("新任务草稿（不改运行中）", true);
     } else {
@@ -1177,7 +1177,8 @@ function stateLabel(st) {
   const map = {
     running: ["运行中", "pill ok"],
     waiting_gpu: ["排队抢 T4 中", "pill warn"],
-    awaiting_anchor: ["等待选帧锁定", "pill warn"],
+    awaiting_anchor: ["等待选定妆照", "pill warn"],
+    awaiting_storyboard: ["等待确认分镜", "pill warn"],
     completed: ["已完成", "pill ok"],
     failed: ["失败", "pill err"],
     cancelled: ["已停止", "pill"],
@@ -1520,7 +1521,7 @@ function renderActiveJob(job) {
   });
 
   const isRunningOrWaiting =
-    job.state === "running" || job.state === "waiting_gpu" || job.state === "awaiting_anchor";
+    job.state === "running" || job.state === "waiting_gpu" || (job.state === "awaiting_anchor" || job.state === "awaiting_storyboard");
   $("btnCancelJob").hidden = !isRunningOrWaiting;
   $("btnReleaseRuntime").hidden = !(job.active_runtime && job.active_runtime.account);
 
@@ -1582,7 +1583,7 @@ function renderActiveJob(job) {
   }
 
   const kaBar = $("keepaliveBar");
-  if (job.state === "awaiting_anchor") {
+  if ((job.state === "awaiting_anchor" || job.state === "awaiting_storyboard")) {
     if (job.mode === "free") {
       const ka = job.keepalive || {};
       if (ka.active) {
@@ -1612,7 +1613,7 @@ function renderActiveJob(job) {
     kaBar.hidden = true;
   }
 
-  // Live Preview Box (active only during running after GPU runtime is acquired; never for CPU director/prewarm jobs)
+  // Live Preview Box (4-frame independent carousel + manual switch; active only during GPU running)
   const lpBox = $("livePreviewBox");
   if (lpBox) {
     const isCpuAuxJob = job.job_type === "director_suggest" || job.job_type === "drive_prewarm";
@@ -1621,20 +1622,12 @@ function renderActiveJob(job) {
       lpBox.hidden = false;
       const autoChk = $("autoPreviewCheck");
       if (autoChk) autoChk.checked = job.auto_preview !== false;
-      const lpImg = $("livePreviewImg");
-      const lpHint = $("livePreviewHint");
-      if (job.live_preview_url) {
-        if (lpImg.getAttribute("data-src") !== job.live_preview_url) {
-          lpImg.src = job.live_preview_url;
-          lpImg.setAttribute("data-src", job.live_preview_url);
-        }
-        lpImg.hidden = false;
-        lpHint.textContent = `最近预览更新：${job.live_preview_at || "刚刚"}（去噪中间帧，仅供构图/人物实时确认）`;
-      } else {
-        lpImg.hidden = true;
-        lpHint.textContent = "等待进入去噪阶段后自动显示实时预览帧（也可点右侧按钮手动抓取）...";
-      }
+      const lpFrames = Array.isArray(job.live_preview_frames) && job.live_preview_frames.length > 0
+        ? job.live_preview_frames
+        : (job.live_preview_url ? [job.live_preview_url] : []);
+      renderLivePreviewCarousel(lpFrames, job.live_preview_at || "刚刚");
     } else {
+      stopLivePreviewAutoplay();
       lpBox.hidden = true;
     }
   }
@@ -1645,14 +1638,23 @@ function renderActiveJob(job) {
   const frames = Array.isArray(aud.frames) ? aud.frames : [];
   if (job.state === "awaiting_anchor" && frames.length > 0) {
     audPanel.hidden = false;
-    if (aud.video_url && $("auditionVideo").getAttribute("data-src") !== aud.video_url) {
-      $("auditionVideo").src = aud.video_url;
-      $("auditionVideo").setAttribute("data-src", aud.video_url);
-    }
+    const audVid = $("auditionVideo");
     const dlAud = $("btnDownloadAudition");
-    if (dlAud && aud.video_url) {
-      dlAud.href = `${aud.video_url}?download=1`;
-      dlAud.hidden = false;
+    if (aud.video_url) {
+      if (audVid) {
+        audVid.hidden = false;
+        if (audVid.getAttribute("data-src") !== aud.video_url) {
+          audVid.src = aud.video_url;
+          audVid.setAttribute("data-src", aud.video_url);
+        }
+      }
+      if (dlAud) {
+        dlAud.href = `${aud.video_url}?download=1`;
+        dlAud.hidden = false;
+      }
+    } else {
+      if (audVid) audVid.hidden = true;
+      if (dlAud) dlAud.hidden = true;
     }
     const reuseHint = $("auditionReuseHint");
     if (reuseHint) {
@@ -1724,6 +1726,19 @@ function renderActiveJob(job) {
     }
   } else {
     audPanel.hidden = true;
+  }
+
+  // Storyboard Panel (Stage 2: Per-Act Chained Start/End Keyframes)
+  const sbPanel = $("storyboardPanel");
+  const sbData = job.storyboard || {};
+  const sbKfs = Array.isArray(sbData.keyframes) ? sbData.keyframes : [];
+  if (sbPanel) {
+    if (job.state === "awaiting_storyboard" && sbKfs.length > 0) {
+      sbPanel.hidden = false;
+      renderStoryboardGrid(job.job_id, sbKfs);
+    } else {
+      sbPanel.hidden = true;
+    }
   }
 
   // Acts strips
@@ -1846,7 +1861,7 @@ function updateGlobalActiveGuardBanner() {
   const banner = $("activeJobGuardBanner");
   if (!banner) return;
   const activeList = (state.jobs || []).filter(
-    (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
+    (j) => j.state === "running" || j.state === "waiting_gpu" || (j.state === "awaiting_anchor" || j.state === "awaiting_storyboard")
   );
   if (activeList.length === 0) {
     banner.hidden = true;
@@ -2131,7 +2146,7 @@ async function loadJobs() {
       const live = state.jobs.find(
         (j) =>
           j.job_type !== "director_suggest" &&
-          (j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor")
+          (j.state === "running" || j.state === "waiting_gpu" || (j.state === "awaiting_anchor" || j.state === "awaiting_storyboard"))
       );
       if (live) {
         renderActiveJob(live);
@@ -2206,6 +2221,8 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   fd.append("skip_audition", skipAudition ? "true" : "false");
   fd.append("wait_policy", $("waitPolicySelect").value || "balanced_15m");
   fd.append("audition_preset", ($("auditionPresetSelect") && $("auditionPresetSelect").value) || "balanced");
+  fd.append("audition_mode", ($("auditionModeSelect") && $("auditionModeSelect").value) || "t2i");
+  fd.append("use_storyboard", $("useStoryboardCheck") ? ($("useStoryboardCheck").checked ? "true" : "false") : "true");
   fd.append("auto_preview", $("autoPreviewCheck") ? ($("autoPreviewCheck").checked ? "true" : "false") : "true");
   fd.append("drive_cache", $("driveCacheCheck") ? ($("driveCacheCheck").checked ? "true" : "false") : "true");
   fd.append("drive_cache_account", ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto");
@@ -2694,7 +2711,7 @@ function wireEvents() {
       const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/continue`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ anchor_choice: choice }),
+        body: JSON.stringify({ anchor_choice: choice, generate_storyboard: false }),
       });
       renderActiveJob(res.job);
     } catch (err) {
@@ -2754,12 +2771,9 @@ function wireEvents() {
       if (hint) hint.textContent = "正在从云端拉取最新去噪预览帧...";
       try {
         const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/preview-now`, { method: "POST" });
-        if (res.ok && res.url) {
-          const img = $("livePreviewImg");
-          img.src = res.url;
-          img.setAttribute("data-src", res.url);
-          img.hidden = false;
-          if (hint) hint.textContent = `手动抓取成功（${res.updated_at || "刚刚"}）`;
+        if (res.ok && (res.url || (Array.isArray(res.frames) && res.frames.length))) {
+          const fetchedFrames = Array.isArray(res.frames) && res.frames.length ? res.frames : [res.url];
+          renderLivePreviewCarousel(fetchedFrames, res.updated_at || "刚刚");
         } else if (hint) {
           hint.textContent = res.message || "暂无可预览画面";
         }
@@ -3292,7 +3306,7 @@ function checkAutoResumeBanner() {
   if (!banner) return;
   if (!state.autoResumeDismissed) state.autoResumeDismissed = new Set();
   const hasLive = (state.jobs || []).some(
-    (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
+    (j) => j.state === "running" || j.state === "waiting_gpu" || (j.state === "awaiting_anchor" || j.state === "awaiting_storyboard")
   );
   const pending = (state.jobs || []).find(
     (j) =>
@@ -3371,7 +3385,7 @@ async function boot() {
       }
     }
     const isLive =
-      newState === "running" || newState === "waiting_gpu" || newState === "awaiting_anchor" || directorLive;
+      newState === "running" || newState === "waiting_gpu" || (newState === "awaiting_anchor" || newState === "awaiting_storyboard") || directorLive;
     if (isLive || newState !== prevState || newWarm !== prevWarm) {
       await loadJobs();
     }
@@ -3379,3 +3393,242 @@ async function boot() {
 }
 
 boot();
+
+// =========================================================
+// 4-Frame Live Preview Carousel & Storyboard Keyframes UI
+// =========================================================
+const _livePrevState = {
+  frames: [],
+  idx: 0,
+  autoplay: true,
+  timer: null,
+  sig: "",
+};
+
+function stopLivePreviewAutoplay() {
+  if (_livePrevState.timer) {
+    window.clearInterval(_livePrevState.timer);
+    _livePrevState.timer = null;
+  }
+}
+
+function _applyLivePreviewFrame(idx) {
+  const lpImg = $("livePreviewImg");
+  const tabsEl = $("livePreviewTabs");
+  if (!lpImg || !_livePrevState.frames.length) return;
+  const safeIdx = ((idx % _livePrevState.frames.length) + _livePrevState.frames.length) % _livePrevState.frames.length;
+  _livePrevState.idx = safeIdx;
+  const url = _livePrevState.frames[safeIdx];
+  if (lpImg.getAttribute("data-src") !== url) {
+    lpImg.src = url;
+    lpImg.setAttribute("data-src", url);
+  }
+  lpImg.hidden = false;
+  if (tabsEl) {
+    tabsEl.querySelectorAll(".preview-frame-btn").forEach((btn, i) => {
+      btn.classList.toggle("active", i === safeIdx);
+    });
+  }
+}
+
+function _syncLivePreviewTimer() {
+  stopLivePreviewAutoplay();
+  const autoBtn = $("btnPreviewAutoplay");
+  if (autoBtn) {
+    autoBtn.textContent = _livePrevState.autoplay ? "⏸ 自动轮播中" : "▶ 自动轮播";
+  }
+  if (_livePrevState.autoplay && _livePrevState.frames.length > 1) {
+    _livePrevState.timer = window.setInterval(() => {
+      if (_livePrevState.frames.length > 1) {
+        _applyLivePreviewFrame(_livePrevState.idx + 1);
+      }
+    }, 1200);
+  }
+}
+
+function renderLivePreviewCarousel(frames, updatedAt) {
+  const lpImg = $("livePreviewImg");
+  const lpHint = $("livePreviewHint");
+  const ctrls = $("livePreviewControls");
+  const tabsEl = $("livePreviewTabs");
+  if (!Array.isArray(frames) || frames.length === 0) {
+    stopLivePreviewAutoplay();
+    if (lpImg) lpImg.hidden = true;
+    if (ctrls) ctrls.hidden = true;
+    if (lpHint) lpHint.textContent = "等待进入去噪阶段后自动显示实时预览帧（也可点右侧按钮手动抓取）...";
+    return;
+  }
+  const sig = frames.join("|");
+  const changed = sig !== _livePrevState.sig;
+  _livePrevState.frames = frames;
+  if (changed) {
+    _livePrevState.sig = sig;
+    if (_livePrevState.idx >= frames.length) _livePrevState.idx = 0;
+    if (tabsEl) {
+      tabsEl.replaceChildren();
+      frames.forEach((_, i) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn xs preview-frame-btn" + (i === _livePrevState.idx ? " active" : "");
+        b.textContent = `第 ${i + 1} 帧`;
+        b.addEventListener("click", () => {
+          _livePrevState.autoplay = false;
+          _applyLivePreviewFrame(i);
+          _syncLivePreviewTimer();
+        });
+        tabsEl.appendChild(b);
+      });
+    }
+    _applyLivePreviewFrame(_livePrevState.idx);
+    _syncLivePreviewTimer();
+  }
+  if (ctrls) ctrls.hidden = frames.length <= 1;
+  if (lpHint) {
+    lpHint.textContent = frames.length > 1
+      ? `最近预览更新：${updatedAt || "刚刚"}（已拆分为 ${frames.length} 张独立高清帧，支持轮播与点选切换）`
+      : `最近预览更新：${updatedAt || "刚刚"}（去噪中间帧，仅供构图/人物实时确认）`;
+  }
+}
+
+function renderStoryboardGrid(jobId, keyframes) {
+  const grid = $("storyboardGrid");
+  if (!grid) return;
+  const sig = keyframes.map((k) => `${k.index}:${k.url}:${k.seed || ""}`).join("|");
+  if (grid.getAttribute("data-sig") === sig) return;
+  grid.setAttribute("data-sig", sig);
+  grid.replaceChildren();
+  for (const kf of keyframes) {
+    const card = document.createElement("div");
+    card.className = "storyboard-kf-card";
+
+    const title = document.createElement("div");
+    title.className = "storyboard-kf-title";
+    title.textContent = `#${kf.index + 1} ${kf.label || ""}`;
+
+    const img = document.createElement("img");
+    img.src = kf.url;
+    img.alt = title.textContent;
+
+    const ta = document.createElement("textarea");
+    ta.className = "storyboard-kf-prompt";
+    ta.value = kf.prompt || "";
+
+    const actions = document.createElement("div");
+    actions.className = "storyboard-kf-actions";
+
+    const btnRegen = document.createElement("button");
+    btnRegen.type = "button";
+    btnRegen.className = "btn xs";
+    btnRegen.textContent = "🔄 重抽此帧";
+    btnRegen.addEventListener("click", async () => {
+      btnRegen.disabled = true;
+      try {
+        const res = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/storyboard/${kf.index}/regenerate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: ta.value.trim() }),
+        });
+        renderActiveJob(res.job);
+      } catch (err) {
+        showFormError(`重抽分镜帧失败: ${err.message}`);
+      } finally {
+        btnRegen.disabled = false;
+      }
+    });
+
+    const fileInp = document.createElement("input");
+    fileInp.type = "file";
+    fileInp.accept = "image/*";
+    fileInp.hidden = true;
+    fileInp.addEventListener("change", async () => {
+      const f = fileInp.files && fileInp.files[0];
+      if (!f) return;
+      const fd = new FormData();
+      fd.append("image", f);
+      try {
+        const res = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/storyboard/${kf.index}/upload`, {
+          method: "POST",
+          body: fd,
+        });
+        renderActiveJob(res.job);
+      } catch (err) {
+        showFormError(`替换分镜图片失败: ${err.message}`);
+      }
+    });
+
+    const btnUpload = document.createElement("button");
+    btnUpload.type = "button";
+    btnUpload.className = "btn xs";
+    btnUpload.textContent = "📤 替换图片";
+    btnUpload.addEventListener("click", () => fileInp.click());
+
+    actions.appendChild(btnRegen);
+    actions.appendChild(btnUpload);
+    actions.appendChild(fileInp);
+
+    card.appendChild(title);
+    card.appendChild(img);
+    card.appendChild(ta);
+    card.appendChild(actions);
+    grid.appendChild(card);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const autoBtn = $("btnPreviewAutoplay");
+  if (autoBtn) {
+    autoBtn.addEventListener("click", () => {
+      _livePrevState.autoplay = !_livePrevState.autoplay;
+      _syncLivePreviewTimer();
+    });
+  }
+  const audModeSel = $("auditionModeSelect");
+  const btnStart = $("btnStartAudition");
+  if (audModeSel && btnStart) {
+    const syncStartLabel = () => {
+      btnStart.textContent = audModeSel.value === "t2i"
+        ? "第 1 步：文生图生成 4 张角色定妆照（极速）"
+        : "第 1 步：5 秒快速试镜（先看主角与画风）";
+    };
+    audModeSel.addEventListener("change", syncStartLabel);
+    syncStartLabel();
+  }
+  const btnContSb = $("btnContinueStoryboard");
+  if (btnContSb) {
+    btnContSb.addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      const picked = document.querySelector('input[name="anchor_choice"]:checked');
+      const choice = picked ? picked.value : "cand_1";
+      btnContSb.disabled = true;
+      try {
+        const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/continue`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ anchor_choice: choice, generate_storyboard: true }),
+        });
+        renderActiveJob(res.job);
+      } catch (err) {
+        showFormError(`生成分镜关键帧失败: ${err.message}`);
+      } finally {
+        btnContSb.disabled = false;
+      }
+    });
+  }
+  const btnConfSb = $("btnConfirmStoryboard");
+  if (btnConfSb) {
+    btnConfSb.addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      btnConfSb.disabled = true;
+      try {
+        const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/storyboard/confirm`, {
+          method: "POST",
+        });
+        renderActiveJob(res.job);
+      } catch (err) {
+        showFormError(`启动 FL2VA 连拍失败: ${err.message}`);
+      } finally {
+        btnConfSb.disabled = false;
+      }
+    });
+  }
+});

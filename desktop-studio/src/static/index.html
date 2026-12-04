@@ -369,12 +369,26 @@
               </div>
             </details>
 
+            <div class="workflow-mode-bar" style="margin:10px 0 8px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:8px 10px;border-radius:8px;background:rgba(37,99,235,0.06);border:1px solid rgba(37,99,235,0.16);">
+              <label for="auditionModeSelect" style="margin:0;font-size:0.84rem;font-weight:600;display:flex;align-items:center;gap:6px;">
+                <span>第 1 步定妆方式：</span>
+                <select id="auditionModeSelect" name="audition_mode" style="width:auto;padding:4px 8px;font-size:0.82rem;">
+                  <option value="t2i" selected>文生图角色定妆（极速 4 选 1 · 无运动模糊 · 推荐）</option>
+                  <option value="video_5s">5 秒视频试镜（旧版兼容）</option>
+                </select>
+              </label>
+              <label class="inline-check" for="useStoryboardCheck" style="margin:0;font-size:0.83rem;">
+                <input type="checkbox" id="useStoryboardCheck" name="use_storyboard" checked>
+                <span>启用第 2 步串联首尾分镜关键帧（FL2VA 首尾锁 · 不强塞试镜图）</span>
+              </label>
+            </div>
+
             <div class="form-actions">
               <button type="submit" id="btnStartAudition" class="btn primary">
-                第 1 步：5 秒快速试镜（先看主角与画风）
+                第 1 步：文生图生成 4 张角色定妆照（极速）
               </button>
               <button type="button" id="btnSkipAudition" class="btn" disabled>
-                跳过试镜：直接按定妆图连拍全片
+                跳过定妆：直接按上传图连拍全片
               </button>
             </div>
           </div>
@@ -534,7 +548,11 @@
             <button type="button" id="btnPreviewNow" class="btn small">立即抓一帧预览</button>
           </div>
           <div id="livePreviewHint" class="hint" style="margin-top:6px;">等待进入去噪阶段后显示实时预览帧...</div>
-          <img id="livePreviewImg" alt="去噪实时预览帧" hidden style="max-width:100%;max-height:260px;border-radius:8px;margin-top:8px;">
+          <div id="livePreviewControls" class="live-preview-controls" hidden style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            <div id="livePreviewTabs" style="display:flex;gap:4px;flex-wrap:wrap;"></div>
+            <button type="button" id="btnPreviewAutoplay" class="btn xs" style="margin-left:auto;">⏸ 自动轮播中</button>
+          </div>
+          <img id="livePreviewImg" alt="去噪实时预览帧" hidden style="max-width:100%;max-height:300px;border-radius:8px;margin-top:8px;display:block;">
         </div>
 
         <div id="auditionPanel" hidden style="margin-top:14px;">
@@ -547,12 +565,26 @@
           </fieldset>
 
           <div class="form-actions" style="margin-top:10px;">
-            <button type="button" id="btnContinueProduction" class="btn primary">
-              锁定选中帧 → 第 2 步：自动全片 4D 连拍与合成
+            <button type="button" id="btnContinueStoryboard" class="btn primary">
+              锁定角色定妆照 → 第 2 步：生成各幕串联首尾分镜图（推荐）
+            </button>
+            <button type="button" id="btnContinueProduction" class="btn">
+              跳过分镜 → 直接按定妆照连拍全片
             </button>
             <a id="btnDownloadAudition" class="btn" href="#" download>下载 5 秒试镜 MP4</a>
           </div>
           <div id="auditionReuseHint" class="hint" style="margin-top:6px;"></div>
+        </div>
+
+        <div id="storyboardPanel" hidden style="margin-top:14px;">
+          <h3 style="margin:0 0 6px;font-size:0.96rem;">第 2 步分镜关键帧已就绪 — 逐帧确认、重抽或替换</h3>
+          <p class="hint" style="margin:0 0 10px;">相邻两幕共用衔接关键帧（第 N 幕结束帧 = 第 N+1 幕起始帧），第 3 步将使用 <strong>FL2VA 首尾帧插值</strong>连拍，不再强行塞入试镜图。</p>
+          <div id="storyboardGrid" class="storyboard-grid"></div>
+          <div class="form-actions" style="margin-top:12px;">
+            <button type="button" id="btnConfirmStoryboard" class="btn primary">
+              第 3 步：确认分镜，启动 FL2VA 首尾帧连拍
+            </button>
+          </div>
         </div>
 
         <div id="actsProgressList" class="acts-progress"></div>

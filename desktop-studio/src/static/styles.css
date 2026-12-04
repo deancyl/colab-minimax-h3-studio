@@ -1463,3 +1463,45 @@ dialog::backdrop {
   margin-top: 16px;
 }
 
+/* 4-frame Live Preview Carousel & Storyboard Keyframes */
+.preview-frame-btn.active {
+  background: #2563eb;
+  color: #fff;
+  border-color: #2563eb;
+}
+.storyboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+.storyboard-kf-card {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
+  padding: 10px;
+  background: rgba(255, 255, 255, 0.88);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.storyboard-kf-card img {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #0f172a;
+}
+.storyboard-kf-title {
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+.storyboard-kf-prompt {
+  width: 100%;
+  min-height: 54px;
+  font-size: 0.78rem;
+  resize: vertical;
+}
+.storyboard-kf-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
