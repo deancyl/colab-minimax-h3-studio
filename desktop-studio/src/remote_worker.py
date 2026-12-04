@@ -1282,7 +1282,7 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
 
 def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optional[Dict[str, Any]] = None) -> None:
     if not WAN2GP_DIR.exists():
-        _atomic_write_json(status_path, {"stage": "installing", "step_pct": 3.0, "message": "正在克隆 Wan2GP 引擎...", "elapsed_sec": round(time.time() - t0, 1)})
+        _atomic_write_json(status_path, {"stage": "installing", "pid": os.getpid(), "step_pct": 3.0, "message": "正在克隆 Wan2GP 引擎...", "elapsed_sec": round(time.time() - t0, 1)})
         subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/deepbeepmeep/Wan2GP.git", str(WAN2GP_DIR)])
 
     need_pip = False
@@ -1293,7 +1293,7 @@ def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optio
             need_pip = True
             break
     if need_pip:
-        _atomic_write_json(status_path, {"stage": "installing", "step_pct": 6.0, "message": "正在安装云端推理依赖...", "elapsed_sec": round(time.time() - t0, 1)})
+        _atomic_write_json(status_path, {"stage": "installing", "pid": os.getpid(), "step_pct": 6.0, "message": "正在安装云端推理依赖...", "elapsed_sec": round(time.time() - t0, 1)})
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES])
 
     plan_d = plan if isinstance(plan, dict) else {}
@@ -2595,6 +2595,20 @@ def _run_realesrgan_2x_postpass(
             pass
 
 
+def _write_crash_status(status_path: Path, t0: float, exc: BaseException) -> None:
+    with contextlib.suppress(Exception):
+        _atomic_write_json(
+            status_path,
+            {
+                "stage": "failed",
+                "pid": os.getpid(),
+                "code": "WORKER_CRASH",
+                "error": f"{type(exc).__name__}: {exc}",
+                "elapsed_sec": round(time.time() - t0, 1),
+            },
+        )
+
+
 def run_remote_spec(
     spec_path: Path,
     status_path: Path,
@@ -2602,6 +2616,31 @@ def run_remote_spec(
     drive_auth_path: Optional[Path] = None,
 ) -> None:
     t0 = time.time()
+    try:
+        _run_remote_spec_impl(
+            spec_path,
+            status_path,
+            output_path,
+            drive_auth_path=drive_auth_path,
+            t0=t0,
+        )
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        _write_crash_status(status_path, t0, exc)
+        raise
+
+
+def _run_remote_spec_impl(
+    spec_path: Path,
+    status_path: Path,
+    output_path: Path,
+    drive_auth_path: Optional[Path] = None,
+    *,
+    t0: Optional[float] = None,
+) -> None:
+    if t0 is None:
+        t0 = time.time()
     drive_auth = _consume_drive_auth(drive_auth_path)
     spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
     hw = detect_runtime_hardware()

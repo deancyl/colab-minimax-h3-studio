@@ -61,6 +61,7 @@ _WIN_RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
+AUX_JOB_TYPES = frozenset({"drive_prewarm", "director_suggest"})
 
 
 class AccountConflictError(ValueError):
@@ -395,12 +396,17 @@ class H3JobManager:
                 and data.get("state") == "awaiting_anchor"
             )
             if is_interrupted_live or is_interrupted_goal_anchor:
-                data["state"] = "paused"
-                if data.get("goal_mode"):
-                    data["auto_resume_pending"] = True
-                    data["status_text"] = "检测到上次挂机任务因重启/断电中断，已就绪自动断点续拍"
+                if str(data.get("job_type") or "") in AUX_JOB_TYPES:
+                    data["state"] = "failed"
+                    data["auto_resume_pending"] = False
+                    data["status_text"] = "检测到上次辅助任务因重启中断，请重新发起"
                 else:
-                    data["status_text"] = "检测到上次任务中断，点击恢复可从断点续拍"
+                    data["state"] = "paused"
+                    if data.get("goal_mode"):
+                        data["auto_resume_pending"] = True
+                        data["status_text"] = "检测到上次挂机任务因重启/断电中断，已就绪自动断点续拍"
+                    else:
+                        data["status_text"] = "检测到上次任务中断，点击恢复可从断点续拍"
                 atomic_write_json(jf, data)
             wl = data.get("warm_lease")
             if isinstance(wl, dict) and wl.get("active"):
@@ -1115,7 +1121,22 @@ class H3JobManager:
             self._watcher_threads[job_id] = th
         th.start()
 
+    def _await_previous_worker_exit(self, job_id: str, timeout_sec: float = 10.0) -> None:
+        with self._lock:
+            prev_th = self._worker_threads.get(job_id)
+            prev_ev = self._cancel_events.get(job_id)
+        if prev_th is None or not prev_th.is_alive():
+            return
+        if prev_th is threading.current_thread():
+            return
+        if prev_ev is not None:
+            prev_ev.set()
+        prev_th.join(timeout=max(0.1, float(timeout_sec)))
+        if prev_th.is_alive():
+            raise ValueError(f"旧工作线程尚未完全退出（等待 {timeout_sec:.0f}s 超时），请稍后重试。")
+
     def continue_production(self, job_id: str, anchor_choice: str = "cand_2") -> Dict[str, Any]:
+        self._await_previous_worker_exit(job_id)
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
@@ -1414,6 +1435,8 @@ class H3JobManager:
             job = self._jobs.get(job_id)
             if job is None:
                 raise ValueError(f"任务不存在: {job_id}")
+            if str(job.get("job_type") or "") in AUX_JOB_TYPES:
+                raise ValueError("预热或 AI 导演等辅助任务不支持断点续拍，请重新发起。")
             if job.get("state") == "running":
                 return self.get_job(job_id) or job
             mode_s = str(job["mode"])
@@ -1421,6 +1444,8 @@ class H3JobManager:
             if isinstance(account_tiers, dict):
                 merged_tiers.update({str(k): str(v) for k, v in account_tiers.items()})
             target_accts = list(accounts) if accounts is not None else list(job.get("accounts") or [])
+
+        self._await_previous_worker_exit(job_id)
 
         # Refresh missing tiers from local adapter cache so multi-account Pro/Free resume always validates cleanly
         if any(a not in merged_tiers for a in target_accts):
@@ -1702,6 +1727,40 @@ class H3JobManager:
                 pair = {"account": account, "session_name": session_name}
                 if pair not in touched:
                     touched.append(pair)
+            self._save_job_locked(job)
+
+    def _release_failed_pro_session(self, job_id: str, account: str, session_name: str) -> None:
+        acct = str(account or "").strip()
+        sess = str(session_name or "").strip()
+        if not acct or not sess:
+            return
+        try:
+            self.adapter.stop_runtime(account=acct, session_name=sess, stop_all_for_account=False)
+            self._log(job_id, f"🛡️ Pro 账号 {acct} 故障切换前已释放异常运行时（{sess}），防暗烧 CCU")
+        except Exception as exc:
+            self._log(job_id, f"⚠️ 故障切换前释放 Pro 运行时失败 ({acct}/{sess}): {exc}")
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return
+            touched = job.get("touched_pro_sessions")
+            if isinstance(touched, list):
+                job["touched_pro_sessions"] = [
+                    p
+                    for p in touched
+                    if not (
+                        isinstance(p, dict)
+                        and str(p.get("account") or "") == acct
+                        and str(p.get("session_name") or "") == sess
+                    )
+                ]
+            rt = job.get("active_runtime")
+            if (
+                isinstance(rt, dict)
+                and str(rt.get("account") or "") == acct
+                and str(rt.get("session_name") or "") == sess
+            ):
+                job["active_runtime"] = None
             self._save_job_locked(job)
 
     def _stop_all_pro_sessions_for_job(self, job_id: str) -> None:
@@ -2517,7 +2576,7 @@ class H3JobManager:
                 "data = json.loads(stat_p.read_text()) if stat_p.exists() else {'stage': 'starting'}\n"
                 "pid = data.get('pid')\n"
                 "alive = True\n"
-                "if pid and data.get('stage') == 'running':\n"
+                "if pid and data.get('stage') not in ('done', 'failed'):\n"
                 "    try: os.kill(int(pid), 0)\n"
                 "    except OSError: alive = False\n"
                 "data['pid_alive'] = alive\n"
@@ -2625,7 +2684,7 @@ class H3JobManager:
                     raise RuntimeError(f"NO_GPU::{err_msg}")
                 raise RuntimeError(f"{code_err}: {err_msg}")
 
-            if stage == "running" and st.get("pid_alive") is False:
+            if stage not in {"done", "failed"} and st.get("pid_alive") is False:
                 raise RuntimeError("远端生成进程意外中止（可能 OOM 或被回收）")
 
         raise InterruptedError("任务已取消")
@@ -3146,6 +3205,7 @@ class H3JobManager:
                 and str(warm_rt_cur.get("session_name") or "")
             )
             sess = str(reuse_warm_sess) if reuse_warm_sess else f"h3-{mode}-{job_id[-6:]}"
+            sess_may_be_live = False
             try:
                 if reuse_warm_sess:
                     try:
@@ -3160,6 +3220,7 @@ class H3JobManager:
                         )
                         self._log(job_id, f"🔥 [{acct}] 命中 Pro 热机复用（{sess}），零冷启动直连！")
                         self._record_touched_session(job_id, acct, sess, mode)
+                        sess_may_be_live = True
                     except Exception:
                         reuse_warm_sess = ""
                         sess = f"h3-{mode}-{job_id[-6:]}"
@@ -3203,6 +3264,7 @@ class H3JobManager:
                         if adopted_sess:
                             sess = adopted_sess
                             self._record_touched_session(job_id, acct, sess, mode)
+                            sess_may_be_live = True
                             self.adapter.exec_code(
                                 account=acct,
                                 session_name=sess,
@@ -3227,6 +3289,7 @@ class H3JobManager:
                         raise
 
                 self._record_touched_session(job_id, acct, sess, mode)
+                sess_may_be_live = True
                 for _pro_try in range(2):
                     try:
                         return self._execute_on_session(
@@ -3266,6 +3329,8 @@ class H3JobManager:
             except BridgeAdapterError as exc:
                 last_err = exc
                 if _is_failover_error(str(exc), exc.code):
+                    if sess_may_be_live:
+                        self._release_failed_pro_session(job_id, acct, sess)
                     if len(candidates) > 1:
                         self._log(job_id, f"⚠️ 账号 {acct} 遭遇可恢复异常 ({exc.code})，自动切换下一个同级账号重试...")
                     else:
@@ -3278,6 +3343,8 @@ class H3JobManager:
                 if msg_s.startswith("NO_GPU::"):
                     raise RuntimeError(msg_s.split("NO_GPU::", 1)[1]) from exc
                 if _is_failover_error(msg_s):
+                    if sess_may_be_live:
+                        self._release_failed_pro_session(job_id, acct, sess)
                     self._log(job_id, f"⚠️ 账号 {acct} 中断（{msg_s}），自动切换下一个账号接力...")
                     continue
                 raise

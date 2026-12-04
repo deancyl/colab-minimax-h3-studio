@@ -1777,7 +1777,8 @@ function renderJobHistory() {
     return;
   }
 
-  const paused = state.jobs.find((j) => j.state === "paused");
+  const isAuxJob = (j) => Boolean(j && (j.job_type === "drive_prewarm" || j.job_type === "director_suggest"));
+  const paused = state.jobs.find((j) => j.state === "paused" && !isAuxJob(j));
   if (paused) {
     $("resumeBanner").hidden = false;
     $("resumeBannerText").textContent = `${paused.title} (${paused.duration_sec}s · ${paused.progress_pct}%)`;
@@ -1819,7 +1820,7 @@ function renderJobHistory() {
     });
     right.appendChild(viewBtn);
 
-    if (j.state === "paused" || j.state === "failed" || j.state === "cancelled") {
+    if (!isAuxJob(j) && (j.state === "paused" || j.state === "failed" || j.state === "cancelled")) {
       const hasCompletedAct =
         Array.isArray(j.acts) && j.acts.some((a) => a.status === "done" || a.status === "completed");
       if (hasCompletedAct || j.phase === "production" || j.drive_cache || (j.audition && j.audition.mp4_path)) {
@@ -3294,7 +3295,12 @@ function checkAutoResumeBanner() {
     (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
   );
   const pending = (state.jobs || []).find(
-    (j) => j.auto_resume_pending && j.state === "paused" && !state.autoResumeDismissed.has(j.job_id)
+    (j) =>
+      j.auto_resume_pending &&
+      j.state === "paused" &&
+      j.job_type !== "drive_prewarm" &&
+      j.job_type !== "director_suggest" &&
+      !state.autoResumeDismissed.has(j.job_id)
   );
   if (!pending || hasLive) {
     clearAutoResumeTimer();
