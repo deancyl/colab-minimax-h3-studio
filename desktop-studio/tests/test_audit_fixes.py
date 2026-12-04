@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from bridge_adapter import BridgeAdapterError
+from job_manager import AUX_JOB_TYPES, H3JobManager
+import video_media
+
+
+class _StubAdapter:
+    def __init__(self) -> None:
+        self.stop_calls = []
+        self.exec_calls = []
+        self.adopt_calls = []
+
+    def list_accounts(self, refresh_usage: bool = False):
+        return {
+            "accounts": [
+                {"account": "pro_a", "tier": "pro"},
+                {"account": "pro_b", "tier": "pro"},
+                {"account": "free_a", "tier": "free"},
+            ]
+        }
+
+    def stop_runtime(self, *, account: str, session_name: str, stop_all_for_account: bool = False):
+        self.stop_calls.append((account, session_name, stop_all_for_account))
+        return {"ok": True}
+
+    def exec_code(self, **kwargs):
+        self.exec_calls.append(kwargs)
+        return {"stdout": "ready\n"}
+
+    def adopt_runtime(self, *, account: str, session_name: str, gpu: str):
+        self.adopt_calls.append((account, session_name, gpu))
+        return {"adopted": False}
+
+
+def _make_manager(tmp_dir: Path, adapter: _StubAdapter) -> H3JobManager:
+    mgr = H3JobManager(
+        adapter=adapter,
+        jobs_dir=tmp_dir / "jobs",
+    )
+    mgr.pro_assign_retry_delays_sec = ()
+    return mgr
+
+
+class AuditFixesTests(unittest.TestCase):
+    # ---------------------------------------------------------
+    # 1. Pro failover CCU leak (_release_failed_pro_session + sess_may_be_live)
+    # ---------------------------------------------------------
+    def test_pro_failover_skips_stop_when_assign_never_started_and_stops_when_live(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_pro_failover_1"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "accounts": ["pro_a", "pro_b"],
+                "account_tiers": {"pro_a": "pro", "pro_b": "pro"},
+                "active_runtime": None,
+                "touched_pro_sessions": [],
+                "logs": [],
+            }
+
+            # Case A: pro_a fails during assign (never started -> sess_may_be_live=False)
+            def exec_assign_fail(**kwargs):
+                adapter.exec_calls.append(kwargs)
+                if kwargs["account"] == "pro_a":
+                    raise BridgeAdapterError("503 Service Unavailable", code="colab_api_error")
+                return {"stdout": "ready\n"}
+
+            adapter.exec_code = exec_assign_fail
+            with mock.patch.object(mgr, "_execute_on_session", return_value=("pro_b", "h3-pro-over_1")):
+                acct, _ = mgr._run_remote_single_clip(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertEqual(acct, "pro_b")
+            self.assertEqual(adapter.stop_calls, [], "Never-started Pro session must NOT trigger stop_runtime")
+
+            # Case B: pro_a starts (sess_may_be_live=True) then _execute_on_session fails with failover error
+            adapter.stop_calls.clear()
+            mgr._jobs[jid]["active_runtime"] = None
+            mgr._jobs[jid]["touched_pro_sessions"] = []
+            adapter.exec_code = lambda **kwargs: {"stdout": "ready\n"}
+            call_count = {"n": 0}
+
+            def exec_on_session_fail_a(**kwargs):
+                call_count["n"] += 1
+                if kwargs["acct"] == "pro_a":
+                    raise BridgeAdapterError("Connection reset by peer", code="rpc_timeout")
+                return kwargs["acct"], kwargs["sess"]
+
+            # Make pro_a fail both _pro_try=0 (plus warm probe) so it fails over to pro_b
+            def exec_code_probe_fail(**kwargs):
+                if kwargs["account"] == "pro_a" and "pro_warm_alive" in kwargs.get("code", ""):
+                    raise BridgeAdapterError("runtime disconnected", code="rpc_timeout")
+                return {"stdout": "ready\n"}
+
+            adapter.exec_code = exec_code_probe_fail
+            with mock.patch.object(mgr, "_execute_on_session", side_effect=exec_on_session_fail_a):
+                acct, _ = mgr._run_remote_single_clip(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertEqual(acct, "pro_b")
+            self.assertEqual(len(adapter.stop_calls), 1)
+            self.assertEqual(adapter.stop_calls[0][0], "pro_a")
+            touched = mgr._jobs[jid]["touched_pro_sessions"]
+            self.assertFalse(any(p.get("account") == "pro_a" for p in touched))
+
+    def test_pro_failover_stops_adopted_and_warm_reused_sessions(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_pro_adopt_1"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "accounts": ["pro_a", "pro_b"],
+                "account_tiers": {"pro_a": "pro", "pro_b": "pro"},
+                "active_runtime": None,
+                "touched_pro_sessions": [],
+                "logs": [],
+            }
+
+            # Ambiguous assign -> adopt succeeds -> subsequent exec_code fails with failover error
+            def exec_adopt_then_fail(**kwargs):
+                if kwargs["account"] == "pro_a":
+                    if kwargs.get("auto_create"):
+                        raise BridgeAdapterError("503 gateway timeout", code="rpc_timeout")
+                    raise BridgeAdapterError("connection lost after adopt", code="rpc_timeout")
+                return {"stdout": "ready\n"}
+
+            adapter.exec_code = exec_adopt_then_fail
+            adapter.adopt_runtime = lambda **kwargs: (
+                {"adopted": True, "session_name": "adopted-sess-a"}
+                if kwargs["account"] == "pro_a"
+                else {"adopted": False}
+            )
+            with mock.patch.object(mgr, "_execute_on_session", return_value=("pro_b", "h3-pro-dopt_1")):
+                acct, _ = mgr._run_remote_single_clip(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertEqual(acct, "pro_b")
+            self.assertIn(("pro_a", "adopted-sess-a", False), adapter.stop_calls)
+
+            # Warm-reuse probe succeeds -> _execute_on_session fails -> stop_runtime called
+            adapter.stop_calls.clear()
+            mgr._jobs[jid]["active_runtime"] = {
+                "account": "pro_a",
+                "session_name": "warm-sess-a",
+                "mode": "pro",
+            }
+            mgr._jobs[jid]["touched_pro_sessions"] = [{"account": "pro_a", "session_name": "warm-sess-a"}]
+
+            def exec_warm_ok_probe_fail(**kwargs):
+                if kwargs["account"] == "pro_a" and "pro_warm_alive" in kwargs.get("code", ""):
+                    raise BridgeAdapterError("dead", code="rpc_timeout")
+                return {"stdout": "warm_ready\n"}
+
+            adapter.exec_code = exec_warm_ok_probe_fail
+
+            def fail_warm_a(**kwargs):
+                if kwargs["acct"] == "pro_a":
+                    raise BridgeAdapterError("timeout during run", code="rpc_timeout")
+                return kwargs["acct"], kwargs["sess"]
+
+            with mock.patch.object(mgr, "_execute_on_session", side_effect=fail_warm_a):
+                acct, _ = mgr._run_remote_single_clip(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertEqual(acct, "pro_b")
+            self.assertIn(("pro_a", "warm-sess-a", False), adapter.stop_calls)
+            self.assertFalse(any(p.get("session_name") == "warm-sess-a" for p in mgr._jobs[jid]["touched_pro_sessions"]))
+
+    # ---------------------------------------------------------
+    # 2. Aux jobs (drive_prewarm / director_suggest) restart & resume guard
+    # ---------------------------------------------------------
+    def test_aux_jobs_marked_failed_on_reload_and_blocked_in_resume_and_ui(self):
+        self.assertEqual(AUX_JOB_TYPES, frozenset({"drive_prewarm", "director_suggest"}))
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            jobs_dir = tmp / "jobs"
+            for jtype in ("drive_prewarm", "director_suggest"):
+                jdir = jobs_dir / f"job_{jtype}"
+                jdir.mkdir(parents=True, exist_ok=True)
+                (jdir / "job.json").write_text(
+                    json.dumps(
+                        {
+                            "job_id": f"job_{jtype}",
+                            "job_type": jtype,
+                            "mode": "free",
+                            "gpu": "CPU",
+                            "state": "running",
+                            "goal_mode": True,
+                            "auto_resume_pending": True,
+                            "accounts": ["free_a"],
+                            "acts": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            for jtype in ("drive_prewarm", "director_suggest"):
+                j = mgr.get_job(f"job_{jtype}")
+                self.assertIsNotNone(j)
+                self.assertEqual(j["state"], "failed")
+                self.assertFalse(j["auto_resume_pending"])
+                with self.assertRaises(ValueError):
+                    mgr.resume_job(f"job_{jtype}")
+
+            app_js = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
+            self.assertIn("isAuxJob", app_js)
+            self.assertIn("!isAuxJob(j)", app_js)
+
+    # ---------------------------------------------------------
+    # 3. Real FPS parsing & probe_media + extract_best_tail_frame
+    # ---------------------------------------------------------
+    def test_parse_frame_rate_and_probe_media_fps_all_paths(self):
+        self.assertEqual(video_media._parse_frame_rate("30/1"), 30.0)
+        self.assertAlmostEqual(video_media._parse_frame_rate("30000/1001"), 29.97, places=2)
+        self.assertEqual(video_media._parse_frame_rate("24/1"), 24.0)
+        self.assertEqual(video_media._parse_frame_rate("25.0"), 25.0)
+        self.assertEqual(video_media._parse_frame_rate("0/0"), 0.0)
+        self.assertEqual(video_media._parse_frame_rate("30/0"), 0.0)
+        self.assertEqual(video_media._parse_frame_rate("N/A"), 0.0)
+        self.assertEqual(video_media._parse_frame_rate(""), 0.0)
+        self.assertEqual(video_media._parse_frame_rate(None), 0.0)
+        self.assertEqual(video_media._parse_frame_rate("-24/1"), 0.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Too small / missing file path
+            res_missing = video_media.probe_media(tmp / "nope.mp4")
+            self.assertIn("fps", res_missing)
+            self.assertEqual(res_missing["fps"], 0.0)
+
+            dummy = tmp / "clip.mp4"
+            dummy.write_bytes(b"0" * 1024)
+
+            # Exception path
+            with mock.patch.object(video_media, "_require_bins", side_effect=RuntimeError("no ffprobe")):
+                res_err = video_media.probe_media(dummy)
+            self.assertIn("fps", res_err)
+            self.assertEqual(res_err["fps"], 0.0)
+
+            # Success path: r_frame_rate preferred
+            ffprobe_json = json.dumps(
+                {
+                    "format": {"duration": "5.0"},
+                    "streams": [
+                        {
+                            "codec_type": "video",
+                            "width": 1280,
+                            "height": 720,
+                            "r_frame_rate": "30/1",
+                            "avg_frame_rate": "24/1",
+                            "nb_read_frames": "150",
+                        }
+                    ],
+                }
+            )
+            with mock.patch.object(video_media, "_require_bins", return_value=("ffmpeg", "ffprobe")), mock.patch.object(
+                video_media, "_run_media_cmd", return_value=ffprobe_json
+            ) as mock_cmd:
+                res_ok = video_media.probe_media(dummy)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["fps"], 30.0)
+            cmd_args = mock_cmd.call_args[0][0]
+            self.assertTrue(any("r_frame_rate,avg_frame_rate" in str(a) for a in cmd_args))
+
+            # Fallback to avg_frame_rate when r_frame_rate is 0/0
+            ffprobe_fallback = json.dumps(
+                {
+                    "format": {"duration": "5.0"},
+                    "streams": [
+                        {
+                            "codec_type": "video",
+                            "width": 1280,
+                            "height": 720,
+                            "r_frame_rate": "0/0",
+                            "avg_frame_rate": "30000/1001",
+                            "nb_read_frames": "150",
+                        }
+                    ],
+                }
+            )
+            with mock.patch.object(video_media, "_require_bins", return_value=("ffmpeg", "ffprobe")), mock.patch.object(
+                video_media, "_run_media_cmd", return_value=ffprobe_fallback
+            ):
+                res_fb = video_media.probe_media(dummy)
+            self.assertAlmostEqual(res_fb["fps"], 29.97, places=2)
+
+    def test_extract_best_tail_frame_uses_probed_30fps_for_cut_end_sec(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "clip30.mp4"
+            src.write_bytes(b"0" * 1024)
+            dst = tmp / "tail.png"
+
+            def fake_run_media_cmd(cmd, timeout_sec=30.0):
+                # 1st call: nb_read_frames = 150
+                if "nb_read_frames" in " ".join(str(x) for x in cmd):
+                    return "150\n"
+                # 2nd call: ffmpeg extract frames to tmp_dir/f_%03d.png
+                out_pat = Path(cmd[-1])
+                for i in range(1, 5):
+                    (out_pat.parent / f"f_{i:03d}.png").write_bytes(b"PNG" + bytes([i]))
+                return ""
+
+            # Score frame index 0 (abs frame 146) highest so cut_end_sec = (146 + 1) / 30.0 = 4.9
+            scores = [{"score": 100.0}, {"score": 10.0}, {"score": 10.0}, {"score": 10.0}]
+            score_iter = iter(scores)
+
+            with mock.patch.object(video_media, "_require_bins", return_value=("ffmpeg", "ffprobe")), mock.patch.object(
+                video_media,
+                "probe_media",
+                return_value={"ok": True, "duration": 5.0, "width": 1280, "height": 720, "has_audio": False, "frames": 150, "fps": 30.0},
+            ), mock.patch.object(video_media, "_run_media_cmd", side_effect=fake_run_media_cmd), mock.patch.object(
+                video_media, "score_frame_quality", side_effect=lambda _: next(score_iter)
+            ):
+                out_p, cut_end_sec = video_media.extract_best_tail_frame(src, dst, window_frames=4)
+            self.assertEqual(out_p, dst.resolve())
+            self.assertEqual(cut_end_sec, round(147 / 30.0, 3))  # 4.9, NOT 147/24 = 6.125
+
+    # ---------------------------------------------------------
+    # 4. Worker thread race condition (_await_previous_worker_exit)
+    # ---------------------------------------------------------
+    def test_await_previous_worker_exit_cancels_joins_and_raises_on_hang(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_race_1"
+
+            # Clean exit when cancel event is set
+            ev = threading.Event()
+            exited = threading.Event()
+
+            def polite_worker():
+                ev.wait(5.0)
+                exited.set()
+
+            th = threading.Thread(target=polite_worker, daemon=True)
+            th.start()
+            mgr._worker_threads[jid] = th
+            mgr._cancel_events[jid] = ev
+
+            mgr._await_previous_worker_exit(jid, timeout_sec=2.0)
+            self.assertTrue(ev.is_set())
+            self.assertTrue(exited.is_set())
+            self.assertFalse(th.is_alive())
+
+            # Stubborn worker that ignores cancel -> raises ValueError
+            release_hang = threading.Event()
+
+            def stubborn_worker():
+                release_hang.wait(5.0)
+
+            th2 = threading.Thread(target=stubborn_worker, daemon=True)
+            th2.start()
+            mgr._worker_threads[jid] = th2
+            mgr._cancel_events[jid] = threading.Event()
+            try:
+                with self.assertRaises(ValueError):
+                    mgr._await_previous_worker_exit(jid, timeout_sec=0.15)
+            finally:
+                release_hang.set()
+                th2.join(timeout=2.0)
+
+    # ---------------------------------------------------------
+    # 5. Remote process crash during 'starting' stage
+    # ---------------------------------------------------------
+    def test_remote_poll_detects_dead_pid_during_starting_stage(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            mgr = _make_manager(tmp, adapter)
+            jid = "job_poll_starting"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "free",
+                "gpu": "T4",
+                "high_mem": False,
+                "accounts": ["free_a"],
+                "drive_cache": False,
+                "auto_preview": False,
+                "logs": [],
+            }
+
+            poll_codes_seen = []
+
+            def fake_exec_code(**kwargs):
+                code = str(kwargs.get("code") or "")
+                if "pid_alive" in code:
+                    poll_codes_seen.append(code)
+                    return {"stdout": json.dumps({"stage": "starting", "pid": 4321, "pid_alive": False}) + "\n"}
+                if "LAUNCHED_PID" in code:
+                    return {"stdout": "LAUNCHED_PID:4321\n"}
+                return {"stdout": "OK\n"}
+
+            adapter.exec_code = fake_exec_code
+            adapter.upload_file = lambda **kwargs: {"ok": True}
+
+            cancel_ev = threading.Event()
+            with mock.patch.object(cancel_ev, "wait", return_value=False):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mgr._execute_on_session(
+                        job_id=jid,
+                        acct="free_a",
+                        sess="s1",
+                        mode="free",
+                        gpu="T4",
+                        high_mem=False,
+                        step_tag="audition",
+                        spec={},
+                        local_out_mp4=tmp / "out.mp4",
+                        uploads=[],
+                        cancel_ev=cancel_ev,
+                    )
+            self.assertIn("意外中止", str(ctx.exception))
+            self.assertTrue(poll_codes_seen)
+            self.assertIn("data.get('stage') not in ('done', 'failed')", poll_codes_seen[0])
+
+
+    # ---------------------------------------------------------
+    # 6. Remote worker robustness (_ensure_wan2gp pid + crash status wrapper)
+    # ---------------------------------------------------------
+    def test_ensure_wan2gp_writes_pid_in_both_installing_states(self):
+        import os
+        import remote_worker
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            status_path = tmp / "status.json"
+            fake_wan2gp = tmp / "Wan2GP"
+            recorded = []
+
+            orig_write = remote_worker._atomic_write_json
+
+            def spy_write(path, payload):
+                if Path(path) == status_path:
+                    recorded.append(dict(payload))
+                return orig_write(path, payload)
+
+            def fake_check_call(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "git":
+                    fake_wan2gp.mkdir(parents=True, exist_ok=True)
+                return 0
+
+            with mock.patch.object(remote_worker, "WAN2GP_DIR", fake_wan2gp), mock.patch.object(
+                remote_worker, "_atomic_write_json", side_effect=spy_write
+            ), mock.patch.object(
+                remote_worker.subprocess, "check_call", side_effect=fake_check_call
+            ), mock.patch(
+                "builtins.__import__", side_effect=ImportError("missing dep")
+            ):
+                remote_worker._ensure_wan2gp({"profile": 5, "attention": "sdpa"}, status_path, time.time())
+
+            installing = [p for p in recorded if p.get("stage") == "installing"]
+            self.assertEqual(len(installing), 2)
+            for item in installing:
+                self.assertEqual(item.get("pid"), os.getpid())
+
+    def test_run_remote_spec_writes_crash_status_and_reraises_system_exit(self):
+        import os
+        import remote_worker
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            spec_p = tmp / "spec.json"
+            status_p = tmp / "status.json"
+            out_p = tmp / "out.mp4"
+
+            # Non-SystemExit crash writes terminal failed status.json before re-raising
+            with mock.patch.object(remote_worker, "_run_remote_spec_impl", side_effect=RuntimeError("boom before start")):
+                with self.assertRaises(RuntimeError):
+                    remote_worker.run_remote_spec(spec_p, status_p, out_p)
+
+            self.assertTrue(status_p.is_file())
+            st = json.loads(status_p.read_text(encoding="utf-8"))
+            self.assertEqual(st["stage"], "failed")
+            self.assertEqual(st["code"], "WORKER_CRASH")
+            self.assertEqual(st["pid"], os.getpid())
+            self.assertIn("boom before start", st["error"])
+
+            # SystemExit passes through untouched without overwriting status.json
+            status_p.unlink()
+            with mock.patch.object(remote_worker, "_run_remote_spec_impl", side_effect=SystemExit(2)):
+                with self.assertRaises(SystemExit) as ctx:
+                    remote_worker.run_remote_spec(spec_p, status_p, out_p)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertFalse(status_p.exists())
+
+if __name__ == "__main__":
+    unittest.main()
