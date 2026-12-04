@@ -207,7 +207,13 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
     def test_bridge_adapter_dual_mode_resolution(self) -> None:
         shared = ColabBridgeAdapter(base_dir=TOOL_ROOT).resolve_runtime_paths()
         self.assertTrue(shared["ok"])
-        self.assertIn(shared["mode"], {"workspace_shared", "portable_standalone"})
+        if (TOOL_ROOT.parent / "colab-bridge" / "src").is_dir() and (
+            (TOOL_ROOT.parent / "colab-bridge" / ".venv" / "Scripts" / "python.exe").is_file()
+            or (TOOL_ROOT.parent / "colab-bridge" / ".venv" / "bin" / "python").is_file()
+        ):
+            self.assertEqual(shared["mode"], "workspace_shared")
+        else:
+            self.assertEqual(shared["mode"], "portable_standalone")
 
         with tempfile.TemporaryDirectory() as td:
             portable_root = Path(td) / "nest" / "h3-portable"
@@ -368,6 +374,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                 jobs_dir=Path(td) / "jobs",
                 heartbeat_interval_sec=0.05,
                 pro_audition_idle_stop_sec=0.22,
+                pro_post_idle_stop_sec=0.15,
             )
             try:
                 job = mgr.create_and_start_job(
@@ -389,6 +396,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
 
                 mgr.continue_production(jid, anchor_choice="cand_1")
                 self._wait_until(lambda: mgr.get_job(jid)["state"] == "completed")
+                self._wait_until(lambda: len(adapter.stop_calls) >= 2)
                 self.assertGreaterEqual(len(adapter.stop_calls), 2)
             finally:
                 mgr.shutdown()
@@ -1955,7 +1963,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Session 1: user selects explicit Drive account "drive_alt", toggles check_updates=False, then safely exits
+            # Session 1: user selects explicit Drive account "free_alt", toggles check_updates=False, then safely exits
             adapter1 = _StickyDriveAdapter(self.sample_mp4_bytes)
             app1 = create_app(adapter_override=adapter1, config_file=cfg_file)
             try:
@@ -1964,12 +1972,12 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                         "/api/drive/preferences",
                         json={
                             "drive_cache_enabled": True,
-                            "drive_cache_account": "drive_alt",
+                            "drive_cache_account": "free_alt",
                             "drive_check_updates": False,
                         },
                     )
                     self.assertEqual(r_pref.status_code, 200)
-                    self.assertEqual(r_pref.json()["drive_preferences"]["drive_cache_account"], "drive_alt")
+                    self.assertEqual(r_pref.json()["drive_preferences"]["drive_cache_account"], "free_alt")
                     self.assertFalse(r_pref.json()["drive_preferences"]["drive_check_updates"])
             finally:
                 app1.state.job_mgr.shutdown()
@@ -1981,8 +1989,8 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                 with TestClient(app2) as c2:
                     pr = c2.get("/api/presets").json()
                     dp = pr.get("drive_preferences") or {}
-                    self.assertEqual(dp.get("drive_cache_account"), "drive_alt")
-                    self.assertEqual(dp.get("drive_cache_preferred"), "drive_alt")
+                    self.assertEqual(dp.get("drive_cache_account"), "free_alt")
+                    self.assertEqual(dp.get("drive_cache_preferred"), "free_alt")
                     self.assertFalse(dp.get("drive_check_updates"))
 
                     # Switch back to drive_main and run a job so job.json locks drive_cache_resolved_account
@@ -2021,19 +2029,19 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                     pr3 = c3.get("/api/presets").json()
                     self.assertEqual(pr3["drive_preferences"]["drive_cache_account"], "drive_main")
 
-                    # Verify L2 fallback to previously resolved account ("drive_main") even when UI asks "drive_alt"
+                    # Verify L2 fallback to previously resolved account ("drive_main") even when UI asks "free_alt"
                     out_mp4 = jobs_dir / jid / "acts" / "act_01.mp4"
                     ok_dl = app3.state.job_mgr._try_resume_clip_from_drive(
                         job_id=jid,
                         step_tag="act_01",
                         local_out_mp4=out_mp4,
-                        cache_account="drive_alt",
+                        cache_account="free_alt",
                         fallback_accounts=["drive_main"],
                     )
                     self.assertTrue(ok_dl)
                     self.assertEqual(
                         [a for a, _ in adapter3.download_calls],
-                        ["drive_alt", "drive_main"],
+                        ["free_alt", "drive_main"],
                     )
 
                     # Verify resume_job with "auto" keeps the job's previously resolved "drive_main" instead of drifting
@@ -3514,6 +3522,110 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
 
         app_js = (Path(__file__).resolve().parent.parent / "src" / "static" / "app.js").read_text(encoding="utf-8-sig")
         self.assertIn("preserveJobConfig", app_js)
+
+    def test_overnight_audit_404_rotation_403_cooldown_and_micro_progression(self) -> None:
+        """Verify all overnight blackbox audit fixes:
+        1) 403 is classified as forbidden_transient (cooldown), not permanent auth_dead;
+        2) 404 zombie session triggers stop_runtime + session epoch rotation (h3-free-xxx-e1) instead of 182x loops;
+        3) 12x5s micro-acts get 3-stage progressive action prompts + distinct seeds & macro_act metadata;
+        4) Ref2VA prompt unlocks posture/camera motion instead of freezing camera angle;
+        5) Frontend includes prompt anti-repetition lint & macro-act grouping."""
+        from job_manager import _build_micro_act_action, _classify_acquire_error
+        from remote_worker import build_wan2gp_task
+
+        # 1. Error classification: 403 -> forbidden_transient, invalid_grant -> auth
+        self.assertEqual(_classify_acquire_error("403 Client Error: Forbidden for url: /tun/m/assign"), "forbidden_transient")
+        self.assertEqual(_classify_acquire_error("invalid_grant: Token has been expired or revoked"), "auth")
+
+        # 2. Micro-act 3-stage progression (4 macro acts -> 12x5s micro acts)
+        prompts = ["动作A", "动作B", "动作C", "动作D"]
+        a1, m1, s1, tot1 = _build_micro_act_action(prompts, 1, 12)
+        a2, m2, s2, tot2 = _build_micro_act_action(prompts, 2, 12)
+        a3, m3, s3, tot3 = _build_micro_act_action(prompts, 3, 12)
+        a4, m4, s4, tot4 = _build_micro_act_action(prompts, 4, 12)
+        self.assertEqual((m1, s1, tot1), (1, 1, 3))
+        self.assertEqual((m2, s2, tot2), (1, 2, 3))
+        self.assertEqual((m3, s3, tot3), (1, 3, 3))
+        self.assertEqual((m4, s4, tot4), (2, 1, 3))
+        self.assertNotEqual(a1, a2)
+        self.assertNotEqual(a2, a3)
+        self.assertIn("Stage 1/3", a1)
+        self.assertIn("Stage 2/3", a2)
+        self.assertIn("Stage 3/3", a3)
+        self.assertIn("动作B", a4)
+
+        # 3. Ref2VA prompt relaxes posture/camera lock while keeping identity locked
+        t_ref = build_wan2gp_task(
+            scene_lock="赛博机甲少女",
+            action_text="优雅转身迈步",
+            preset_key="balanced",
+            num_frames=124,
+            seed=10,
+            image_refs=["/content/anchor.png"],
+        )
+        self.assertNotIn("camera angle, and background structure from <Picture 1> stay locked", t_ref["prompt"])
+        self.assertIn("evolve naturally", t_ref["prompt"])
+
+        # 4. 404 zombie session triggers stop_runtime + session name rotation (-e1) and succeeds immediately
+        class _Zombie404Adapter(FakeAdapter):
+            def __init__(self, mp4_bytes: bytes) -> None:
+                super().__init__(sample_mp4_bytes=mp4_bytes)
+                self.seen_sessions: List[str] = []
+                self.stopped_sessions: List[Tuple[str, str]] = []
+
+            def probe_account_eligibility(self, account: str, gpu: str = "T4") -> Dict[str, Any]:
+                return {"ok": True, "account": account, "gpu": gpu, "gpu_eligible": True, "assignments_count": 0}
+
+            def stop_runtime(self, *, account: str, session_name: Optional[str] = None, stop_all_for_account: bool = False) -> Dict[str, Any]:
+                self.stopped_sessions.append((account, str(session_name or "")))
+                return {"ok": True}
+
+            def exec_code(self, *, account: str, session_name: str, code: str, gpu=None, high_mem=False, auto_create=True, timeout_sec=180.0):
+                if auto_create and "h3_bin" in code:
+                    self.seen_sessions.append(session_name)
+                    if "-e" not in session_name:
+                        raise BridgeAdapterError(
+                            f"404 Client Error: Not Found for url: https://8080-gpu-t4.prod.r.colab.dev/api/kernels/{session_name}",
+                            code="COLAB_API_ERROR",
+                        )
+                return super().exec_code(
+                    account=account, session_name=session_name, code=code,
+                    gpu=gpu, high_mem=high_mem, auto_create=auto_create, timeout_sec=timeout_sec,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            adapter_z = _Zombie404Adapter(self.sample_mp4_bytes)
+            mgr_z = H3JobManager(
+                adapter=adapter_z,
+                jobs_dir=Path(td) / "jobs_z",
+                heartbeat_interval_sec=0.05,
+                t4_retry_schedule_sec=(0.02, 0.02),
+                t4_stagger_sec=0.0,
+            )
+            try:
+                job_z = mgr_z.create_and_start_job(
+                    mode="free",
+                    accounts=["free1@gmail.com"],
+                    account_tiers={"free1@gmail.com": "free"},
+                    gpu="T4",
+                    high_mem=False,
+                    duration_sec=5,
+                    preset_key="balanced",
+                    scene_lock="赛博机甲少女",
+                    acts=["优雅起舞"],
+                )
+                self._wait_until(lambda: mgr_z.get_job(job_z["job_id"])["state"] == "awaiting_anchor", timeout=10.0)
+                self.assertTrue(any("-e1" in s for s in adapter_z.seen_sessions), f"Expected rotated session -e1, got {adapter_z.seen_sessions}")
+                self.assertTrue(adapter_z.stopped_sessions, "Expected stop_runtime to clear zombie 404 session")
+            finally:
+                mgr_z.shutdown()
+
+        # 5. Frontend checks: prompt lint + macro-act grouping + restart banner exit button
+        app_js = (Path(__file__).resolve().parent.parent / "src" / "static" / "app.js").read_text(encoding="utf-8-sig")
+        index_html = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8-sig")
+        self.assertIn("macro_act_index", app_js)
+        self.assertIn("promptLintWarn", app_js)
+        self.assertIn("btnBannerShutdown", index_html)
 
 
 if __name__ == "__main__":

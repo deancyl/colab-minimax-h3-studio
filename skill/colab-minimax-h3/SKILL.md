@@ -12,7 +12,7 @@ description: >-
 
 # `colab-minimax-h3` — Google Colab MiniMax-H3 双模与四维连贯生视频工作流
 
-本技能封装了基于 Google Colab 的 **MiniMax-H3** 双模视频生成流水线，配套本地工具位于 [desktop-studio](../../desktop-studio/README.md)：
+本技能封装了基于 Google Colab 的 **MiniMax-H3** 双模视频生成流水线，配套本地工具位于 [minimax-h3-colab](../../notebooks/src/main.py)：
 
 1. **方案 A（Pro L4 / A100 高速出片 + CCU 护栏）**
    - 适用于已绑定的 `pro` 账号：默认分配 **`L4`（24GB 显存）**；**分配 `A100`/`H100` 前必须征得用户明确确认**。
@@ -27,7 +27,7 @@ description: >-
 
 ## 一、四维连贯长片架构（反“5秒抽卡”与“末帧滚雪球漂移”）
 
-在 [remote_worker.py](../../desktop-studio/src/remote_worker.py) 中实现了经 T4 实测跑通的双引擎四维锚定流水线：
+在 [h3_free_t4.py](../../notebooks/src/colab_workers/h3_free_t4.py) 中实现了经 T4 实测跑通的双引擎四维锚定流水线：
 
 1. **双引擎接力（`FL2VA` 首幕定妆 -> `Ref2VA` 后续全幕锁死）**
    - **第 1 幕（`minimax_h3_fl2va_hyperflow`）**：纯文生（或首帧图生）生成基准镜头，抽帧质检通过后固定基准参考图 `anchor_ref.png`（或直接使用用户提供的定妆/场景图）。
@@ -47,7 +47,7 @@ description: >-
 
 ## 二、Colab 全设备自动适配与三档性能预设
 
-[remote_worker.py](../../desktop-studio/src/remote_worker.py) 与可视化工作室 [MiniMax_H3_Visual_Studio.ipynb](../../notebooks/MiniMax_H3_Visual_Studio.ipynb) 均内置 `detect_runtime_hardware()` 自动探测：
+[h3_free_t4.py](../../notebooks/src/colab_workers/h3_free_t4.py) 与可视化工作室 [MiniMax_H3_Visual_Studio.ipynb](../../notebooks/notebooks/MiniMax_H3_Visual_Studio.ipynb) 均内置 `detect_runtime_hardware()` 自动探测：
 
 | Colab 运行时设备 | 自动下发引擎策略 | 说明 |
 | :--- | :--- | :--- |
@@ -82,14 +82,14 @@ description: >-
    - 参考图与音轨：`content/inputs/<name>.png`、`content/inputs/<bgm>.wav`
    - 输出视频：`content/outputs/h3_free_t4_output.mp4`
 4. **本地产物保存与链接规范**  
-   成片保存于 `desktop-studio/data/jobs/<job_id>/output/` 下对应项目目录，交付时必须提供可点击 `file://` 链接并先抽帧目视核验。
+   成片保存于 `data\` 下对应项目目录，交付时必须提供可点击 `file://` 链接并先抽帧目视核验。
 
 ---
 
 ## 四、标准作业流程 (SOP)
 
 1. 调用 `colab_list_accounts(refresh_usage=True)` 选择目标账号；向用户确认目标预设档位（默认 `balanced`，可选 `speed` / `quality_480p` / `quality`）。
-2. 上传 [remote_worker.py](../../desktop-studio/src/remote_worker.py) 到 `content/h3_bin/`；若已有定妆参考图或整段 BGM，一并上传到 `content/inputs/`。
+2. 上传 [h3_free_t4.py](../../notebooks/src/colab_workers/h3_free_t4.py) 到 `content/h3_bin/`；若已有定妆参考图或整段 BGM，一并上传到 `content/inputs/`。
 3. **首幕定基调**：先跑 1 窗口（`H3_FRAMES="124"`，`H3_PRESET="balanced"`），下载抽 4 帧目视核验无幻觉、画风过关后，提取基准图 `anchor_ref.png` 与末帧 `act1_last.png`。
 4. **后续长片四维锁死接力**：设置 `H3_PRESET` + `H3_SCENE_LOCK` + `H3_IMAGE_START`（上一幕末帧）+ `H3_IMAGE_REFS`（原始 `anchor_ref.png`）+ `H3_AUDIO_GUIDE`（完整 BGM）+ `H3_FRAMES="240~360"`，后台运行并每 **4 分钟** 心跳轮询。
 5. 拉回各幕成片，按 `0.042s` 首帧去重规则做 `ffmpeg` 拼接与 6 帧全片抽检；若使用了 **Pro 账号**，下载完成后**立即调用 `colab_stop_runtime(...)`**。

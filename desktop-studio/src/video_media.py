@@ -373,6 +373,57 @@ def extract_preview_frames(
     return results
 
 
+def extract_bridge_keyframes(
+    video_path: Path,
+    out_dir: Path,
+    count: int = 3,
+    *,
+    ffmpeg_bin: str = "",
+    ffprobe_bin: str = "",
+) -> Dict[str, Any]:
+    """Extract N (default 3) representative bridge keyframes (10%, 50%, 90%) + duration for Remix mode."""
+    ff, fp = _require_bins(ffmpeg_bin, ffprobe_bin)
+    src = Path(video_path).resolve()
+    target_dir = Path(out_dir).resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for old in target_dir.glob("bridge_kf_*.png"):
+        with contextlib.suppress(OSError):
+            old.unlink()
+
+    info = probe_media(src, ffprobe_bin=fp)
+    dur = max(0.5, float(info.get("duration") or 0.5))
+    n = max(2, int(count or 3))
+    if n == 3:
+        ratios = [0.10, 0.50, 0.90]
+    else:
+        ratios = [0.10 + (0.80 * i) / (n - 1) for i in range(n)]
+
+    frames: List[Dict[str, Any]] = []
+    for idx, r in enumerate(ratios, 1):
+        ts = round(min(max(0.05, dur - 0.08), max(0.05, dur * r)), 2)
+        png = target_dir / f"bridge_kf_{idx}.png"
+        tmp = png.with_name(f".bridge_kf_{idx}.{uuid.uuid4().hex[:6]}.tmp.png")
+        try:
+            _run_media_cmd(
+                [ff, "-y", "-ss", str(ts), "-i", str(src), "-frames:v", "1", str(tmp)],
+                timeout_sec=30.0,
+            )
+            os.replace(tmp, png)
+        finally:
+            with contextlib.suppress(OSError):
+                if tmp.exists():
+                    tmp.unlink()
+        frames.append({"index": idx, "filename": png.name, "path": str(png), "timestamp": ts})
+
+    return {
+        "duration_sec": round(dur, 3),
+        "width": int(info.get("width") or 0),
+        "height": int(info.get("height") or 0),
+        "count": len(frames),
+        "frames": frames,
+    }
+
+
 def convert_audio_to_wav32k(src_audio: Path, dst_wav: Path, *, ffmpeg_bin: str = "") -> Path:
     ff, _ = _require_bins(ffmpeg_bin=ffmpeg_bin)
     src = Path(src_audio).resolve()

@@ -1,61 +1,14 @@
-# Colab MiniMax-H3 Studio（Windows 桌面客户端）
+# Colab MiniMax-H3 Studio (`colab-minimax-h3-gui`)
 
-独立隔离的 **MiniMax-H3 云端连贯视频生成桌面客户端**，采用 **FastAPI + 原生 Web UI（Edge/Chrome `--app` 独立隔离模式）+ 内置多账号 Colab Bridge 引擎**，实现无终端黑框的桌面级体验。
+独立隔离的 **MiniMax-H3 云端连贯视频生成桌面客户端**（复用已绑定 Colab 账号池或外发独立绑号使用，与 `minimax-h3-colab` 及 `/colab-minimax-h3` Skill 互不干扰）：
 
----
+- **账号区彻底区分 Free / Pro**：
+  - `🆓 免费模式`：仅显示并勾选 `Free` 账号，显卡锁死 `T4 GPU`，支持多号 `503`/掉线自动轮换接力，**绝不静默动用 Pro 额度**；试镜选帧等待期自动 **150 秒轻心跳保活**（最长 45 分钟），保住 15GB+ 模型缓存。
+  - `⚡ Pro 付费模式`：按需挑选 `L4 / T4 / A100 / G4 / H100` 及 `高 RAM`，试镜完成后 **3 分钟无操作自动停机**，全片结束/失败/取消后立即释放止费。
+- **两段式四维防漂移出片流**：先拍 5 秒快速试镜选定 `[1..4]` 定妆帧（或直接上传主角定妆照跳过试镜），再开启 `Ref2VA` 四维锁定（首帧衔接 + 原定妆图锁脸锁舞台 + 整首 BGM 按幕驱动 + 全局固定场景）连拍 `5s / 15s / 30s / 60s` 全片并由本机 `FFmpeg` 无停顿合成播放。
 
-## 环境要求
+## 启动与打包
 
-- **操作系统**：Windows 10 / 11 (x64)
-- **Python**：Python 3.10 或更高版本（需勾选 Add to PATH 或可通过 `py -3` 调用）
-- **FFmpeg**：系统 PATH 中可用 `ffmpeg` 与 `ffprobe`（用于抽帧、音频切片与 `0.042s` 首帧去重无缝拼接）
-- **浏览器**：Microsoft Edge 或 Google Chrome（优先自动探测并以无地址栏独立应用模式启动；缺失时自动回退系统默认浏览器）
-
----
-
-## 安装与启动
-
-### 1. 首次一键安装（创建独立 `.venv`）
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-### 2. 日常桌面静默启动（无黑框）
-- 直接双击 `run-gui.vbs`；
-- 或生成桌面快捷方式：
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\create-shortcut.ps1 -AlsoDesktop
-  ```
-
-### 3. 调试启动 / 安全停止
-- 控制台调试启动：`.\run.ps1`
-- 停止后台服务：`.\stop.ps1`（或直接点击界面右上角 **「安全退出」**）
-
-### 4. 打包便携外发包
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\export-portable.ps1
-```
-将在 `dist/Colab-MiniMax-H3-Studio-Portable.zip` 生成零个人账号 Token、零本地缓存视频的干净压缩包。
-
----
-
-## 核心功能速览
-
-1. **多账号绑定与 Free/Pro 隔离**
-   - 点击右上角 `+ 绑定 Google 账号` 走官方 OAuth PKCE 流程绑定多个 Google 账号。
-   - 免费模式自动过滤并锁定 Free 账号 + T4 GPU；付费模式支持选择 `L4 / T4 / A100 / G4 / H100` 与 `高 RAM`，并开启试镜 3 分钟自动停机护栏。
-2. **Google Drive 单盘全号共享缓存 + 断点续传**
-   - 只需选定 **1 个大空间 Google Drive 账号**（或保持自动选择），所有绑定账号（哪怕本身无 GCP 项目）均可共享同一份 `ColabMiniMaxH3_Cache` 模型缓存与分幕云端断点。
-   - 如所选账号首次使用 Google Cloud/Drive API 需要同意条款或启用服务，界面会自动弹出 **一键打开浏览器按钮 + 复检按钮**，绝不静默失败。
-   - 每次切换网盘账号或开关都会实时写入 `config/config.json`，安全退出重启后自动还原。
-3. **两阶段四维防漂移出片**
-   - **第 1 步（5 秒清晰试镜）**：快速验证主角外观、画风与场景，自动抽 4 帧供挑选定妆锚点（也可直接上传主角定妆照跳过试镜）。
-   - **第 2 步（Ref2VA 全片连拍）**：勾选 `5s / 15s / 30s / 60s`（如选 `5s` 且档位与试镜一致则零重拍秒复用），自动逐幕拍摄并无缝拼接输出 MP4。
-
----
-
-## 自动化测试
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
+- **本机无黑框桌面启动**：双击 [run-gui.vbs](file:///tools/colab-minimax-h3-gui/run-gui.vbs) 或先运行 `.\create-shortcut.ps1 -AlsoDesktop` 生成桌面快捷方式。
+- **调试启动 / 停止**：`.\run.ps1` / `.\stop.ps1`
+- **打包外发给他人电脑**：运行 `.\export-portable.ps1` 生成干净便携包 `dist/Colab-MiniMax-H3-Studio-Portable.zip`（不含任何本机 Token 与视频存档）；对方解压后运行 `.\install.ps1` 即可独立安装并通过界面右上角 `+ 绑定 Google 账号` 登录使用。

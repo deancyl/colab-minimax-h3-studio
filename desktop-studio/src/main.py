@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Colab MiniMax-H3 Studio — Standalone Windows Desktop GUI for Multi-Account Coherent Video Generation.
@@ -51,14 +51,14 @@ from fastapi.staticfiles import StaticFiles
 
 try:
     from .bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
-    from .job_manager import AccountConflictError, H3JobManager, VALID_PRO_GPUS, WAIT_POLICY_MAP, atomic_write_json, safe_read_json
-    from .remote_worker import DURATION_MAP, PRESET_MAP, TEMPLATES
-    from .video_media import find_ffmpeg_binaries
+    from .job_manager import AccountConflictError, H3JobManager, VALID_PRO_GPUS, WAIT_POLICY_MAP, atomic_write_json, safe_read_json, sanitize_filename
+    from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES
+    from .video_media import extract_bridge_keyframes, find_ffmpeg_binaries
 except (ImportError, ValueError):
     from bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
-    from job_manager import AccountConflictError, H3JobManager, VALID_PRO_GPUS, WAIT_POLICY_MAP, atomic_write_json, safe_read_json
-    from remote_worker import DURATION_MAP, PRESET_MAP, TEMPLATES
-    from video_media import find_ffmpeg_binaries
+    from job_manager import AccountConflictError, H3JobManager, VALID_PRO_GPUS, WAIT_POLICY_MAP, atomic_write_json, safe_read_json, sanitize_filename
+    from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES
+    from video_media import extract_bridge_keyframes, find_ffmpeg_binaries
 
 APP_ID = "colab-minimax-h3-gui"
 APP_TITLE = "Colab MiniMax-H3 Studio"
@@ -107,10 +107,11 @@ def load_config(config_file: Optional[Path] = None) -> Dict[str, Any]:
         "heartbeat_interval_sec": 150,
         "free_wait_keepalive_max_sec": 2700,
         "pro_audition_idle_stop_sec": 180,
+        "pro_post_idle_stop_sec": 180,
         "max_upload_mb": 200,
         "drive_cache_enabled": True,
         "drive_cache_account": "auto",
-        "drive_cache_preferred": "",
+        "drive_cache_preferred": "auto",
         "drive_check_updates": True,
         "drive_quota_projects": {},
     }
@@ -154,7 +155,7 @@ def create_app(
             return {
                 "drive_cache_enabled": bool(cfg.get("drive_cache_enabled", True)),
                 "drive_cache_account": str(cfg.get("drive_cache_account") or "auto").strip() or "auto",
-                "drive_cache_preferred": str(cfg.get("drive_cache_preferred") or "").strip(),
+                "drive_cache_preferred": str(cfg.get("drive_cache_preferred") or "auto").strip() or "auto",
                 "drive_check_updates": bool(cfg.get("drive_check_updates", True)),
             }
 
@@ -166,9 +167,10 @@ def create_app(
         heartbeat_interval_sec=float(cfg.get("heartbeat_interval_sec") or 150.0),
         free_wait_keepalive_max_sec=float(cfg.get("free_wait_keepalive_max_sec") or 2700.0),
         pro_audition_idle_stop_sec=float(cfg.get("pro_audition_idle_stop_sec") or 180.0),
+        pro_post_idle_stop_sec=float(cfg.get("pro_post_idle_stop_sec", 180.0)),
         drive_quota_projects=dict(cfg.get("drive_quota_projects") or {}),
         on_quota_projects_updated=_on_quota_updated,
-        drive_cache_preferred=str(cfg.get("drive_cache_preferred") or ""),
+        drive_cache_preferred=str(cfg.get("drive_cache_preferred") or "auto"),
     )
 
     def _persist_drive_prefs(
@@ -192,7 +194,7 @@ def create_app(
                 clean_res = str(resolved_account or "").strip()
                 if clean_res and clean_res != "auto":
                     cfg["drive_cache_preferred"] = clean_res
-            pref_now = str(cfg.get("drive_cache_preferred") or "")
+            pref_now = str(cfg.get("drive_cache_preferred") or "auto")
             _save_cfg_locked()
         job_mgr.set_drive_cache_preferred(pref_now)
         return _get_drive_prefs()
@@ -238,11 +240,51 @@ def create_app(
             "ok": True,
             "presets": PRESET_MAP,
             "durations": DURATION_MAP,
+            "pacing_modes": PACING_MODES,
+            "director_models": DIRECTOR_MODELS,
             "templates": TEMPLATES,
             "pro_gpus": list(VALID_PRO_GPUS),
             "wait_policies": WAIT_POLICY_MAP,
             "drive_preferences": _get_drive_prefs(),
         }
+
+    @api.get("/api/config")
+    def api_config():
+        return {
+            "ok": True,
+            "presets": PRESET_MAP,
+            "durations": DURATION_MAP,
+            "pacing_modes": PACING_MODES,
+            "director_models": DIRECTOR_MODELS,
+            "templates": TEMPLATES,
+            "pro_gpus": list(VALID_PRO_GPUS),
+            "wait_policies": WAIT_POLICY_MAP,
+            "drive_preferences": _get_drive_prefs(),
+        }
+
+    @api.get("/api/director/models")
+    def api_director_models():
+        return {"ok": True, "models": DIRECTOR_MODELS, "director_models": DIRECTOR_MODELS}
+
+    @api.post("/api/director/suggest")
+    def api_director_suggest(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        prefs = _get_drive_prefs()
+        try:
+            job = job_mgr.start_director_suggest_job(
+                idea=str(body.get("idea") or ""),
+                duration_sec=int(body.get("duration_sec") or 15),
+                pacing_mode=str(body.get("pacing_mode") or "narrative"),
+                model_key=str(body.get("model_key") or "qwen3_4b_abliterated"),
+                free_account=str(body.get("free_account") or "auto"),
+                existing_scene_lock=str(body.get("existing_scene_lock") or ""),
+                drive_cache=bool(body.get("drive_cache", prefs["drive_cache_enabled"])),
+                drive_cache_account=str(body.get("drive_cache_account") or prefs["drive_cache_account"]),
+                drive_check_updates=bool(body.get("drive_check_updates", prefs["drive_check_updates"])),
+            )
+            return {"ok": True, "job": job}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.get("/api/accounts")
     def api_accounts(refresh: bool = Query(default=False)):
@@ -376,6 +418,75 @@ def create_app(
         )
         return {"ok": True, "drive_preferences": prefs}
 
+    @api.post("/api/drive/prewarm")
+    def api_drive_prewarm(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        prefs = _get_drive_prefs()
+        try:
+            job = job_mgr.start_drive_prewarm_job(
+                target_preset=str(body.get("target_preset") or "quality_480p"),
+                target_gpu=str(body.get("target_gpu") or "A100"),
+                audition_preset=str(body.get("audition_preset") or "balanced"),
+                high_mem=bool(body.get("high_mem", False)),
+                free_account=str(body.get("free_account") or "auto"),
+                drive_cache_account=str(body.get("drive_cache_account") or prefs["drive_cache_account"]),
+                drive_check_updates=bool(body.get("drive_check_updates", prefs["drive_check_updates"])),
+            )
+            return {"ok": True, "job": job}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/remix/extract-frames")
+    async def api_remix_extract_frames(
+        source_video: UploadFile = File(...),
+        count: int = Form(default=3),
+    ):
+        max_bytes = int(cfg.get("max_upload_mb", 200)) * 1024 * 1024
+        raw = await source_video.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="上传的源视频为空")
+        if len(raw) > max_bytes:
+            raise HTTPException(status_code=413, detail="上传视频超出大小限制")
+        staging_id = f"rmx_{time.strftime('%Y%m%d_%H%M%S')}_{hashlib.sha1(raw[:4096]).hexdigest()[:6]}"
+        staging_dir = (job_mgr.jobs_dir / "_remix_staging" / staging_id).resolve()
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        src_name = sanitize_filename(source_video.filename or "source.mp4", fallback="source.mp4")
+        src_path = staging_dir / src_name
+        src_path.write_bytes(raw)
+        try:
+            res = extract_bridge_keyframes(src_path, staging_dir, count=max(2, min(5, int(count or 3))))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"提取关键帧失败: {exc}") from exc
+        frames_out = [
+            {
+                "index": f["index"],
+                "filename": f["filename"],
+                "timestamp": f["timestamp"],
+                "url": f"/api/remix/staging/{staging_id}/{f['filename']}",
+            }
+            for f in res.get("frames", [])
+        ]
+        return {
+            "ok": True,
+            "staging_id": staging_id,
+            "duration_sec": res.get("duration_sec", 0.0),
+            "width": res.get("width", 0),
+            "height": res.get("height", 0),
+            "frames": frames_out,
+        }
+
+    @api.get("/api/remix/staging/{staging_id}/{filename}")
+    def api_serve_remix_staging(staging_id: str, filename: str, download: bool = Query(default=False)):
+        base_dir = (job_mgr.jobs_dir / "_remix_staging" / sanitize_filename(staging_id, fallback="invalid")).resolve()
+        root_dir = (job_mgr.jobs_dir / "_remix_staging").resolve()
+        target = (base_dir / sanitize_filename(filename, fallback="invalid")).resolve()
+        if not target.is_relative_to(root_dir) or not target.is_file():
+            raise HTTPException(status_code=404, detail="关键帧文件不存在")
+        media_type, _ = mimetypes.guess_type(str(target))
+        if download:
+            return FileResponse(str(target), media_type=media_type or "image/png", filename=target.name)
+        return FileResponse(str(target), media_type=media_type or "image/png")
+
     @api.post("/api/system/open-url")
     def api_open_url(payload: Dict[str, Any]):
         url = str((payload or {}).get("url") or "").strip()
@@ -407,6 +518,7 @@ def create_app(
         gpu: str = Form(default="T4"),
         high_mem: bool = Form(default=False),
         duration_sec: int = Form(default=15),
+        pacing_mode: str = Form(default="narrative"),
         preset_key: str = Form(default="balanced"),
         scene_lock: str = Form(...),
         acts_json: str = Form(...),
@@ -426,8 +538,14 @@ def create_app(
         goal_auto_anchor: bool = Form(default=True),
         goal_max_hours: float = Form(default=6.0),
         goal_min_ccu_guard: float = Form(default=15.0),
+        reuse_warm_job_id: str = Form(default=""),
+        job_type: str = Form(default="standard"),
+        remix_staging_id: str = Form(default=""),
         ref_image: Optional[UploadFile] = File(default=None),
         bgm_audio: Optional[UploadFile] = File(default=None),
+        remix_frame_1: Optional[UploadFile] = File(default=None),
+        remix_frame_2: Optional[UploadFile] = File(default=None),
+        remix_frame_3: Optional[UploadFile] = File(default=None),
     ):
         try:
             accounts = json.loads(accounts_json)
@@ -466,6 +584,17 @@ def create_app(
             if data:
                 bgm_tuple = (bgm_audio.filename, data)
 
+        remix_tuples: List[Optional[tuple]] = []
+        for rf in (remix_frame_1, remix_frame_2, remix_frame_3):
+            if rf is not None and rf.filename:
+                data = await rf.read()
+                total_bytes += len(data)
+                if total_bytes > max_bytes:
+                    raise HTTPException(status_code=413, detail="上传文件超出大小限制")
+                remix_tuples.append((rf.filename, data) if data else None)
+            else:
+                remix_tuples.append(None)
+
         try:
             job = job_mgr.create_and_start_job(
                 mode=mode,
@@ -474,6 +603,7 @@ def create_app(
                 gpu=gpu,
                 high_mem=bool(high_mem),
                 duration_sec=int(duration_sec),
+                pacing_mode=pacing_mode,
                 preset_key=preset_key,
                 scene_lock=scene_lock,
                 acts=acts,
@@ -495,6 +625,10 @@ def create_app(
                 goal_min_ccu_guard=float(goal_min_ccu_guard),
                 user_ref=ref_tuple,
                 user_bgm=bgm_tuple,
+                reuse_warm_job_id=reuse_warm_job_id,
+                job_type=job_type,
+                remix_staging_id=remix_staging_id,
+                remix_frames=remix_tuples if job_type.strip().lower() == "remix" else None,
             )
             _persist_drive_prefs(
                 enabled=bool(drive_cache),

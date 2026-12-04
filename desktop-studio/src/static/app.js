@@ -3,6 +3,41 @@
 const state = {
   presets: {},
   durations: { "5": { acts: 1 }, "15": { acts: 1 }, "30": { acts: 2 }, "60": { acts: 4 } },
+  pacingModes: {
+    narrative: {
+      key: "narrative",
+      label: "电影叙事（15s/幕 · PW 4拍递进）",
+      desc: "60s=4幕×15s(16拍) / 30s=2幕×15s(8拍)，长镜头连贯叙事",
+      plans: {
+        "5": { acts: 1, frames_per_act: 124, beats_per_act: 1 },
+        "15": { acts: 1, frames_per_act: 360, beats_per_act: 4 },
+        "30": { acts: 2, frames_per_act: 360, beats_per_act: 4 },
+        "60": { acts: 4, frames_per_act: 360, beats_per_act: 4 },
+      },
+    },
+    film_6: {
+      key: "film_6",
+      label: "高密电影分镜（10s/镜 · PW 2拍）",
+      desc: "60s=6镜×10s(12拍) / 30s=3镜×10s(6拍)，信息密度更高",
+      plans: {
+        "5": { acts: 1, frames_per_act: 124, beats_per_act: 1 },
+        "15": { acts: 1, frames_per_act: 360, beats_per_act: 4 },
+        "30": { acts: 3, frames_per_act: 240, beats_per_act: 2 },
+        "60": { acts: 6, frames_per_act: 240, beats_per_act: 2 },
+      },
+    },
+    fast_cut: {
+      key: "fast_cut",
+      label: "MV 快切（5s/镜 · FG 独立动作）",
+      desc: "60s=12镜×5s / 30s=6镜×5s，每5秒独立单窗零动作重复",
+      plans: {
+        "5": { acts: 1, frames_per_act: 124, beats_per_act: 1 },
+        "15": { acts: 1, frames_per_act: 360, beats_per_act: 4 },
+        "30": { acts: 6, frames_per_act: 124, beats_per_act: 1 },
+        "60": { acts: 12, frames_per_act: 124, beats_per_act: 1 },
+      },
+    },
+  },
   templates: {},
   accounts: [],
   mode: "free",
@@ -25,6 +60,21 @@ const state = {
   hasSyncedInitialJob: false,
   specSyncedJobId: "",
   pendingResumeJobId: "",
+  reuseWarmJobId: "",
+  remixStagingId: "",
+  remixExtractedFrames: [],
+  directorModels: {},
+  directorJobId: "",
+  directorAppliedJobId: "",
+  directorScriptDirty: false,
+  pendingDirectorResult: null,
+  activeTab: "script",
+  activeTemplateKey: "",
+  directorAspect: "auto",
+  driveSettingsOpen: false,
+  actRawMode: new Set(),
+  specFormEdited: false,
+  prevWaitPolicyBeforeGoal: "balanced_15m",
 };
 
 const HALLUCINATION_WORDS = ["骑马", "horse", "riding", "reins", "gallop", "马匹"];
@@ -106,19 +156,317 @@ function getSelectedDuration() {
   return checked ? parseInt(checked.value, 10) : 15;
 }
 
+function getSelectedPacingMode() {
+  const sel = $("pacingModeSelect");
+  const val = (sel && sel.value) || "narrative";
+  return state.pacingModes[val] ? val : "narrative";
+}
+
+function getEffectiveActPlan() {
+  const dur = getSelectedDuration();
+  const durKey = String(dur);
+  const pacingKey = getSelectedPacingMode();
+  const pmObj = state.pacingModes[pacingKey] || state.pacingModes.narrative;
+  const plan = (pmObj && pmObj.plans && pmObj.plans[durKey]) || {
+    acts: (state.durations[durKey] && state.durations[durKey].acts) || 1,
+    frames_per_act: dur === 5 ? 124 : 360,
+    beats_per_act: dur === 5 ? 1 : 4,
+  };
+  return {
+    dur,
+    pacingKey,
+    actsCount: Math.max(1, Math.min(12, Number(plan.acts) || 1)),
+    framesPerAct: Number(plan.frames_per_act) || 360,
+    beatsPerAct: Number(plan.beats_per_act) || 1,
+  };
+}
+
+function autoResizeTextarea(ta) {
+  if (!ta) return;
+  ta.style.height = "auto";
+  const nextH = Math.max(ta.scrollHeight || 0, ta.classList.contains("beat-input") ? 34 : 52);
+  ta.style.height = `${nextH}px`;
+}
+
+function autoResizeAllVisibleTextareas() {
+  document.querySelectorAll(".auto-resize-ta, .beat-input").forEach((ta) => {
+    if (!ta.hidden && ta.offsetParent !== null) {
+      autoResizeTextarea(ta);
+    }
+  });
+}
+
+function switchWorkbenchTab(tabKey) {
+  const valid = tabKey === "director" || tabKey === "remix" ? tabKey : "script";
+  state.activeTab = valid;
+  const tabMap = {
+    script: { btn: "tabBtnScript", panel: "tabPanelScript" },
+    director: { btn: "tabBtnDirector", panel: "tabPanelDirector" },
+    remix: { btn: "tabBtnRemix", panel: "tabPanelRemix" },
+  };
+  for (const [k, ids] of Object.entries(tabMap)) {
+    const isActive = k === valid;
+    const btn = $(ids.btn);
+    const panel = $(ids.panel);
+    if (btn) {
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    }
+    if (panel) {
+      panel.hidden = !isActive;
+    }
+  }
+  window.requestAnimationFrame(autoResizeAllVisibleTextareas);
+}
+
+function getBeatTimeTags(beatsPerAct) {
+  if (beatsPerAct >= 4) return ["[0-4s]", "[4-8s]", "[8-12s]", "[12-15s]"];
+  if (beatsPerAct === 2) return ["[0-5s]", "[5-10s]"];
+  return ["[0-5s]"];
+}
+
+function parseActToBeats(rawText, beatsPerAct) {
+  const count = Math.max(1, Number(beatsPerAct) || 1);
+  const out = new Array(count).fill("");
+  const text = String(rawText || "").trim();
+  if (!text) return out;
+
+  const tags = getBeatTimeTags(count).map((t) => t.toLowerCase());
+  const tagRe = /^\[\s*(?:拍\s*\d+|beat\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]\s*/i;
+  const stripTag = (s) => String(s || "").trim().replace(tagRe, "").trim();
+
+  let rawParts = [];
+  if (text.includes("||")) {
+    rawParts = text.split("||").map((s) => s.trim()).filter(Boolean);
+  } else {
+    const markerRe = /\[\s*(?:拍\s*\d+|beat\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]/gi;
+    const matches = [...text.matchAll(markerRe)];
+    if (matches.length >= 2) {
+      for (let i = 0; i < matches.length; i += 1) {
+        const seg = text.slice(matches[i].index, i + 1 < matches.length ? matches[i + 1].index : text.length).replace(/^\s*\|+\s*|\s*\|+\s*$/g, "").trim();
+        if (seg) rawParts.push(seg);
+      }
+    } else if (text.includes("\n")) {
+      rawParts = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    } else {
+      rawParts = [text];
+    }
+  }
+
+  let nextSlot = 0;
+  for (const part of rawParts) {
+    const m = part.match(tagRe);
+    const body = stripTag(part);
+    if (!body) continue;
+    let slotIdx = -1;
+    if (m) {
+      const normalizedTag = m[0].replace(/\s+/g, "").toLowerCase();
+      slotIdx = tags.indexOf(normalizedTag);
+    }
+    if (slotIdx >= 0 && slotIdx < count && !out[slotIdx]) {
+      out[slotIdx] = body;
+      nextSlot = Math.max(nextSlot, slotIdx + 1);
+    } else if (nextSlot < count) {
+      while (nextSlot < count && out[nextSlot]) nextSlot += 1;
+      if (nextSlot < count) {
+        out[nextSlot] = body;
+        nextSlot += 1;
+      } else {
+        out[count - 1] = [out[count - 1], body].filter(Boolean).join("；");
+      }
+    } else {
+      out[count - 1] = [out[count - 1], body].filter(Boolean).join("；");
+    }
+  }
+  return out;
+}
+
+function assembleBeatsToAct(beatValues, beatsPerAct) {
+  const tags = getBeatTimeTags(beatsPerAct);
+  const nonEmpty = [];
+  for (let i = 0; i < tags.length; i += 1) {
+    const val = String((beatValues && beatValues[i]) || "").trim();
+    if (val) {
+      nonEmpty.push(`${tags[i]} ${val}`);
+    }
+  }
+  return nonEmpty.join(" || ");
+}
+
+function renderBeatTimelineForAct(box, idx, beatsPerAct) {
+  const timeline = box.querySelector(".beat-timeline");
+  const ta = $(`act${idx}Input`);
+  if (!timeline || !ta) return;
+  const tags = getBeatTimeTags(beatsPerAct);
+  const parsed = parseActToBeats(ta.value, beatsPerAct);
+  timeline.replaceChildren();
+
+  const beatInputs = [];
+  tags.forEach((tag, bIdx) => {
+    const row = document.createElement("div");
+    row.className = "beat-row";
+
+    const badge = document.createElement("span");
+    badge.className = "beat-tag";
+    badge.textContent = tag;
+
+    const inp = document.createElement("textarea");
+    inp.className = "beat-input";
+    inp.rows = 1;
+    inp.setAttribute("aria-label", `第 ${idx} 幕 ${tag} 节拍动作`);
+    inp.placeholder =
+      bIdx === 0
+        ? `填写第 ${idx} 幕 ${tag} 起始动作与景别...`
+        : `填写 ${tag} 递进变化（留空则提交时自动拆拍）...`;
+    inp.value = parsed[bIdx] || "";
+    beatInputs.push(inp);
+
+    inp.addEventListener("input", () => {
+      autoResizeTextarea(inp);
+      ta.value = assembleBeatsToAct(
+        beatInputs.map((el) => el.value),
+        beatsPerAct
+      );
+      markDirectorScriptDirtyIfWaiting();
+      checkHallucinationWarning();
+    });
+
+    row.appendChild(badge);
+    row.appendChild(inp);
+    timeline.appendChild(row);
+  });
+}
+
+function ensureActFields(minCount) {
+  const grid = $("actsGrid");
+  if (!grid) return;
+  const target = Math.max(4, Math.min(12, Number(minCount) || 4));
+  for (let idx = 1; idx <= target; idx += 1) {
+    let box = grid.querySelector(`.act-field[data-act="${idx}"]`);
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "act-field";
+      box.setAttribute("data-act", String(idx));
+      box.hidden = true;
+
+      const head = document.createElement("div");
+      head.className = "act-card-head";
+      const lbl = document.createElement("label");
+      lbl.setAttribute("for", `act${idx}Input`);
+      lbl.textContent = `第 ${idx} 镜动作`;
+      const rawBtn = document.createElement("button");
+      rawBtn.type = "button";
+      rawBtn.className = "btn xs act-raw-toggle";
+      rawBtn.setAttribute("data-act", String(idx));
+      rawBtn.textContent = "单框源码";
+      rawBtn.hidden = true;
+      head.appendChild(lbl);
+      head.appendChild(rawBtn);
+
+      const ta = document.createElement("textarea");
+      ta.id = `act${idx}Input`;
+      ta.name = `act_${idx}`;
+      ta.className = "act-raw-ta auto-resize-ta";
+      ta.rows = 2;
+      ta.placeholder = `描述第 ${idx} 镜的核心动作与镜头变化...`;
+      ta.addEventListener("input", () => {
+        autoResizeTextarea(ta);
+        markDirectorScriptDirtyIfWaiting();
+        checkHallucinationWarning();
+      });
+
+      const timeline = document.createElement("div");
+      timeline.className = "beat-timeline";
+      timeline.setAttribute("data-act", String(idx));
+      timeline.hidden = true;
+
+      box.appendChild(head);
+      box.appendChild(ta);
+      box.appendChild(timeline);
+      grid.appendChild(box);
+    }
+  }
+}
+
+function getVisibleActInputs() {
+  const { actsCount } = getEffectiveActPlan();
+  ensureActFields(actsCount);
+  const list = [];
+  for (let idx = 1; idx <= actsCount; idx += 1) {
+    const ta = $(`act${idx}Input`);
+    if (ta) list.push(ta);
+  }
+  return list;
+}
+
 function updateActVisibility() {
-  const dur = String(getSelectedDuration());
-  const actsCount = (state.durations[dur] && state.durations[dur].acts) || 1;
+  const { dur, pacingKey, actsCount, beatsPerAct } = getEffectiveActPlan();
+  ensureActFields(actsCount);
+  const grid = $("actsGrid");
+  if (grid) {
+    grid.classList.toggle("single-col", beatsPerAct > 1);
+  }
+  const unitLabel =
+    beatsPerAct === 1
+      ? "镜（5s 独立动作）"
+      : beatsPerAct === 2
+        ? "镜（10s · PW 2拍时间轴）"
+        : "幕（15s · PW 4拍时间轴）";
+
   document.querySelectorAll("#actsGrid .act-field").forEach((box) => {
     const idx = parseInt(box.getAttribute("data-act") || "1", 10);
     const visible = idx <= actsCount;
     box.hidden = !visible;
-    const ta = box.querySelector("textarea");
+    const lbl = box.querySelector("label");
+    if (lbl && visible) {
+      lbl.textContent = `第 ${idx} ${unitLabel}`;
+    }
+    const ta = $(`act${idx}Input`);
+    const timeline = box.querySelector(".beat-timeline");
+    const rawToggle = box.querySelector(".act-raw-toggle");
+    const useTimeline = visible && beatsPerAct > 1 && !state.actRawMode.has(idx);
+
+    if (rawToggle) {
+      rawToggle.hidden = !(visible && beatsPerAct > 1);
+      rawToggle.textContent = state.actRawMode.has(idx) ? "分拍视图" : "单框源码";
+    }
     if (ta) {
-      ta.required = visible && idx === 1;
+      ta.required = visible && idx === 1 && !useTimeline;
+      ta.hidden = useTimeline;
+      if (visible) {
+        ta.placeholder =
+          beatsPerAct >= 4
+            ? "支持用 || 或 [0-4s]...[4-8s]...[8-12s]...[12-15s] 写 4 拍递进动作（单句也会自动拆拍）..."
+            : beatsPerAct === 2
+              ? "支持用 || 或 [0-5s]...[5-10s]... 写 2 拍递进动作..."
+              : `描述第 ${idx} 镜 5 秒内的独立核心动作与景别变化...`;
+      }
+    }
+    if (timeline) {
+      timeline.hidden = !useTimeline;
+      if (useTimeline) {
+        renderBeatTimelineForAct(box, idx, beatsPerAct);
+      }
     }
   });
+
+  const pmObj = state.pacingModes[pacingKey];
+  const tipText = pmObj
+    ? dur <= 15
+      ? `当前 ${dur}s 固定单幕（${dur === 15 ? "自动走 PW 4 拍防重复" : "5s FG 单窗"}）；切到 30s/60s 可体验 ${pmObj.desc}。`
+      : `${pmObj.desc} · 当前将生成 ${actsCount} 段（共 ${actsCount * beatsPerAct} 个动作节拍）。`
+    : "";
+  const hintEl = $("pacingModeHint");
+  if (hintEl && tipText) hintEl.textContent = tipText;
+  const tipEl = $("pacingModeTip");
+  if (tipEl && tipText) tipEl.title = tipText;
+
+  const splitBtn = $("btnSplitBeats");
+  if (splitBtn) {
+    splitBtn.hidden = beatsPerAct <= 1;
+  }
   updateEtaBadge();
+  window.requestAnimationFrame(autoResizeAllVisibleTextareas);
 }
 
 function activeCooldownText(cooldowns) {
@@ -136,8 +484,7 @@ function activeCooldownText(cooldowns) {
 }
 
 function updateEtaBadge() {
-  const dur = getSelectedDuration();
-  const durInfo = state.durations[String(dur)] || { acts: 1 };
+  const { dur, actsCount, beatsPerAct } = getEffectiveActPlan();
   const presetKey = $("presetSelect").value || "balanced";
   const audPreset = ($("auditionPresetSelect") && $("auditionPresetSelect").value) || "balanced";
   const preset = state.presets[presetKey] || { label: presetKey, t4_min_per_5s: 9.0 };
@@ -146,9 +493,9 @@ function updateEtaBadge() {
   const isA100Class = isA100ClassSelection();
   const isL4Pro = isL4Selection();
   const isMicroSliced = state.mode === "free" && (presetKey === "quality" || presetKey === "quality_480p") && dur > 5;
-  const effActs = isMicroSliced ? Math.max(1, Math.round(dur / 5)) : durInfo.acts;
-  // 360-frame (15s) act runs 4 sliding windows (124f window, 18f overlap, 5f discard -> net 101f/window), not 3!
-  const windowsPerAct = isMicroSliced || dur === 5 ? 1 : 4;
+  const effActs = isMicroSliced ? Math.max(1, Math.round(dur / 5)) : actsCount;
+  // 360f=4 PW windows, 240f=2 PW windows, 124f=1 FG window
+  const windowsPerAct = isMicroSliced || dur === 5 ? 1 : Math.max(1, beatsPerAct);
 
   let minPerAct;
   let audMin;
@@ -191,18 +538,30 @@ function updateEtaBadge() {
     ? "；建议开启 5TB 网盘缓存省冷启下载烧费"
     : "；首次开机拉模型约 +4–6 分钟（有网盘缓存可省去）";
 
-  let modeExtraTip = "。";
+  const segLabel = isMicroSliced
+    ? `${effActs}×5s 微幕保护`
+    : `${effActs} 幕×${Math.round(dur / effActs)}s`;
+  const scopePrefix =
+    state.specSyncedJobId && !state.specFormEdited && state.activeJob && state.activeJob.job_id === state.specSyncedJobId
+      ? `历史任务配置「${state.activeJob.title || state.specSyncedJobId}」：`
+      : "当前表单新配置：";
+
+  let modeExtraTip = "";
   if (isA100Class && preset.a100_desc) {
-    modeExtraTip = ` · 引擎策略：${preset.a100_desc}。`;
+    modeExtraTip = ` · ${preset.a100_desc}`;
   } else if (isL4Pro && preset.l4_desc) {
-    modeExtraTip = ` · 引擎策略：${preset.l4_desc}。`;
+    modeExtraTip = ` · ${preset.l4_desc}`;
   } else if (state.mode === "free" && presetKey === "quality") {
-    modeExtraTip = ` · 自动走 6+2 步并切为 ${effActs}×5 秒短幕（每幕 ~23–26 分钟，防 60 分钟回收）。`;
+    modeExtraTip = ` · 6+2步防超时（每段 ~${Math.round(minPerAct)}m）`;
   } else if (presetKey === "quality_480p") {
-    modeExtraTip = ` · 每幕约 ${Math.round(minPerAct)} 分钟，拍完同机 AI 2x 超分至 1664×960${isMicroSliced ? `（已切为 ${effActs}×5 秒短幕防超时）` : ""}。`;
+    modeExtraTip = ` · 每段 ~${Math.round(minPerAct)}m + 2x超分`;
   }
-  $("etaBadge").textContent =
-    `预计正式连拍耗时：${dur} 秒 (${effActs} 幕) · ${gpu} 约 ${totalMin}–${maxMin} 分钟${ccuTip}${reuseTip}${coldTip}${modeExtraTip}`;
+
+  const badgeEl = $("etaBadge");
+  if (badgeEl) {
+    badgeEl.textContent = `${scopePrefix}${dur}s (${segLabel}) · ${gpu} 约 ${totalMin}–${maxMin}m${ccuTip}${reuseTip}`;
+    badgeEl.title = `${scopePrefix}${dur} 秒 (${segLabel}) · ${gpu} 预计 ${totalMin}–${maxMin} 分钟${ccuTip}${reuseTip}${coldTip}${modeExtraTip}`;
+  }
 }
 
 function renderModeControls() {
@@ -211,14 +570,24 @@ function renderModeControls() {
   $("proGpuBox").hidden = !isPro;
 
   const notice = $("modeNotice");
-  if (isPro) {
-    notice.className = "alert-box pro";
-    notice.textContent =
-      "警告：Pro 模式下将消耗所选账号的 CCU 算力单元！停留在试镜选帧超过 3 分钟或全部连拍结束时，系统会自动 stop_runtime 止损。";
-  } else {
-    notice.className = "alert-box free";
-    notice.textContent =
-      "免费模式已隔离保护：仅使用 Free 账号并锁定 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。";
+  const noticeText = $("modeNoticeText");
+  const fullDesc = isPro
+    ? "警告：Pro 模式下将消耗所选账号的 CCU 算力单元！停留在试镜选帧超过 3 分钟或全部连拍结束时，系统会自动 stop_runtime 止损。"
+    : "免费模式已隔离保护：仅使用 Free 账号并锁定 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。";
+  const shortDesc = isPro
+    ? "Pro 消耗 CCU · 试镜闲置 3m/完片自动止损"
+    : "Free 隔离锁定 T4 · 自动多号接力 0 扣费";
+
+  if (notice) {
+    notice.className = isPro ? "info-capsule pro" : "info-capsule free";
+    notice.title = fullDesc;
+    const tip = notice.querySelector(".help-tip");
+    if (tip) tip.title = fullDesc;
+  }
+  if (noticeText) {
+    noticeText.textContent = shortDesc;
+  } else if (notice) {
+    notice.textContent = shortDesc;
   }
   syncPresetOptionLabels();
   renderAccountList();
@@ -235,11 +604,11 @@ function renderAccountList() {
 
   if (filtered.length === 0) {
     const empty = document.createElement("div");
-    empty.className = "hint";
+    empty.className = "hint account-row is-empty";
     empty.textContent =
       state.mode === "pro"
-        ? "当前暂无已绑定的 Pro 账号，可切换至免费模式或点击右上角「+ 绑定 Google 账号」。"
-        : "当前暂无 Free 账号，请点击右上角「+ 绑定 Google 账号」。";
+        ? "暂无 Pro 账号，可切回免费模式或点击右上角「+ 绑定 Google 账号」。"
+        : "暂无 Free 账号，请点击右上角「+ 绑定 Google 账号」。";
     container.appendChild(empty);
     return;
   }
@@ -259,8 +628,17 @@ function renderAccountList() {
   }
 
   for (const acc of filtered) {
+    const rts = Array.isArray(acc.active_runtimes) ? acc.active_runtimes : [];
+    const cdTxt = activeCooldownText(acc.cooldowns);
+    const tierTxt = String(acc.tier || "free").toUpperCase();
+    const ccuVal = acc.tier === "pro" && acc.ccu_balance != null ? Number(acc.ccu_balance).toFixed(1) : "";
+    const hwList = rts.map((r) => r.hardware || "GPU").join("/");
+    const showLabel = acc.label && acc.label !== acc.account ? ` (${acc.label})` : "";
+    const shortName = String(acc.account || "").replace(/@gmail\.com$/i, "");
+
     const row = document.createElement("div");
     row.className = "account-row";
+    row.title = `${acc.account}${showLabel} · ${tierTxt}${ccuVal ? ` · CCU ${ccuVal}` : ""}${rts.length > 0 ? ` · 运行中 ${hwList}` : " · 空闲"}${cdTxt}`;
 
     const label = document.createElement("label");
     label.className = "account-check";
@@ -276,24 +654,37 @@ function renderAccountList() {
     });
 
     const info = document.createElement("div");
-    info.style.minWidth = "0";
+    info.className = "account-info";
+
     const emailEl = document.createElement("div");
     emailEl.className = "account-email";
-    const showLabel = acc.label && acc.label !== acc.account ? ` (${acc.label})` : "";
-    emailEl.textContent = `${acc.account}${showLabel}`;
+    emailEl.textContent = shortName || acc.account;
 
-    const metaEl = document.createElement("div");
-    metaEl.className = "account-meta";
-    const rts = Array.isArray(acc.active_runtimes) ? acc.active_runtimes : [];
-    const tierTxt = String(acc.tier || "free").toUpperCase();
-    const ccuTxt = acc.tier === "pro" && acc.ccu_balance != null ? ` · CCU ${Number(acc.ccu_balance).toFixed(1)}` : "";
-    const hwList = rts.map((r) => r.hardware || "GPU").join("/");
-    const rtTxt = rts.length > 0 ? ` · 运行中 ${hwList}` : " · 空闲";
-    const cdTxt = activeCooldownText(acc.cooldowns);
-    metaEl.textContent = `${tierTxt}${ccuTxt}${rtTxt}${cdTxt}`;
+    const badges = document.createElement("div");
+    badges.className = "account-badges";
+
+    const statusBadge = document.createElement("span");
+    if (rts.length > 0) {
+      statusBadge.className = "acc-status-badge running";
+      statusBadge.textContent = hwList ? `运行 ${hwList}` : "运行中";
+    } else if (cdTxt) {
+      statusBadge.className = "acc-status-badge cooldown";
+      statusBadge.textContent = "冷却";
+    } else {
+      statusBadge.className = "acc-status-badge idle";
+      statusBadge.textContent = "空闲";
+    }
+    badges.appendChild(statusBadge);
+
+    if (ccuVal) {
+      const ccuEl = document.createElement("span");
+      ccuEl.className = "acc-ccu-tag";
+      ccuEl.textContent = `${ccuVal} CCU`;
+      badges.appendChild(ccuEl);
+    }
 
     info.appendChild(emailEl);
-    info.appendChild(metaEl);
+    info.appendChild(badges);
     label.appendChild(cb);
     label.appendChild(info);
     row.appendChild(label);
@@ -301,8 +692,9 @@ function renderAccountList() {
     if (rts.length > 0) {
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
-      stopBtn.className = "btn small danger";
+      stopBtn.className = "btn xs danger acc-stop-btn";
       stopBtn.textContent = "停机";
+      stopBtn.title = `立即停止 ${acc.account} 上的活跃运行时`;
       stopBtn.addEventListener("click", async () => {
         stopBtn.disabled = true;
         try {
@@ -331,29 +723,247 @@ function updateSpecSyncHint(text, isDirty = false) {
   if (!text) {
     el.hidden = true;
     el.textContent = "";
+    el.title = "";
+    el.classList.remove("is-dirty");
     return;
   }
   el.textContent = text;
-  el.style.color = isDirty ? "var(--pro-fg)" : "var(--accent)";
+  el.title = text;
+  el.classList.toggle("is-dirty", Boolean(isDirty));
   el.hidden = false;
 }
 
 function markSpecFormEditedByUser() {
+  state.specFormEdited = true;
   if (state.activeJob && state.specSyncedJobId === state.activeJob.job_id) {
     const live = state.activeJob.state === "running" || state.activeJob.state === "waiting_gpu" || state.activeJob.state === "awaiting_anchor";
     if (live) {
-      updateSpecSyncHint(
-        `已修改配置（将用于下一次新任务，不会改动当前运行中任务 ${state.activeJob.title || state.activeJob.job_id}）`,
-        true
-      );
+      updateSpecSyncHint("新任务草稿（不改运行中）", true);
     } else {
       updateSpecSyncHint("");
+    }
+  }
+  updateEtaBadge();
+}
+
+function syncGoalWaitPolicyLink(checked, preserveExisting = false) {
+  const wpSel = $("waitPolicySelect");
+  const linkHint = $("waitPolicyLinkHint");
+  if ($("goalModeOptions")) {
+    $("goalModeOptions").hidden = !checked;
+  }
+  if (!wpSel) return;
+  if (checked) {
+    if (!preserveExisting && wpSel.value && wpSel.value !== "persistent") {
+      state.prevWaitPolicyBeforeGoal = wpSel.value;
+    }
+    if ([...wpSel.options].some((o) => o.value === "persistent")) {
+      wpSel.value = "persistent";
+    }
+    wpSel.classList.add("linked-highlight");
+    if (linkHint) linkHint.hidden = false;
+  } else {
+    wpSel.classList.remove("linked-highlight");
+    if (linkHint) linkHint.hidden = true;
+    if (!preserveExisting && wpSel.value === "persistent") {
+      const target =
+        state.prevWaitPolicyBeforeGoal && [...wpSel.options].some((o) => o.value === state.prevWaitPolicyBeforeGoal)
+          ? state.prevWaitPolicyBeforeGoal
+          : "balanced_15m";
+      wpSel.value = target;
+    }
+  }
+}
+
+function markDirectorScriptDirtyIfWaiting() {
+  if (state.directorJobId && state.directorAppliedJobId !== state.directorJobId) {
+    state.directorScriptDirty = true;
+  }
+}
+
+function renderDirectorPreview(result, jobId = "") {
+  const card = $("directorPreviewCard");
+  const body = $("directorPreviewBody");
+  const titleEl = $("directorPreviewTitle");
+  if (!card || !body) return;
+  if (!result || typeof result !== "object") {
+    card.hidden = true;
+    body.replaceChildren();
+    return;
+  }
+  state.lastDirectorPreview = { jobId, result };
+  const label = result.model_label || result.model_key || "AI 导演";
+  const secStr = result.elapsed_sec != null ? ` · ${result.elapsed_sec}s` : "";
+  const acts = Array.isArray(result.acts) ? result.acts : [];
+  if (titleEl) {
+    titleEl.textContent = `✨ AI 分镜预览（${acts.length} 段 · ${label}${secStr}）`;
+  }
+  body.replaceChildren();
+
+  const addBlock = (heading, text) => {
+    if (!text) return;
+    const block = document.createElement("div");
+    block.className = "director-preview-block";
+    const lbl = document.createElement("div");
+    lbl.className = "director-preview-label";
+    lbl.textContent = heading;
+    const txt = document.createElement("div");
+    txt.className = "director-preview-text";
+    txt.textContent = text;
+    block.appendChild(lbl);
+    block.appendChild(txt);
+    body.appendChild(block);
+  };
+
+  addBlock("主角与固定场景（scene_lock）", String(result.scene_lock || "").trim());
+  acts.forEach((actText, i) => {
+    addBlock(`第 ${i + 1} 幕 / 镜`, String(actText || "").trim());
+  });
+  addBlock("原生音效氛围（soundscape）", String(result.soundscape || "").trim());
+  card.hidden = false;
+}
+
+function applyDirectorResultToForm(result, jobId = "") {
+  if (!result || typeof result !== "object") return;
+  state.activeTemplateKey = "";
+  if ($("sceneLockInput") && typeof result.scene_lock === "string") {
+    $("sceneLockInput").value = result.scene_lock;
+  }
+  const acts = Array.isArray(result.acts) ? result.acts : [];
+  const { actsCount } = getEffectiveActPlan();
+  ensureActFields(Math.max(4, acts.length, actsCount));
+  for (let idx = 0; idx < 12; idx += 1) {
+    const ta = $(`act${idx + 1}Input`);
+    if (ta) ta.value = acts[idx] || "";
+  }
+  if ($("soundscapeInput") && typeof result.soundscape === "string" && result.soundscape.trim()) {
+    $("soundscapeInput").value = result.soundscape.trim();
+  }
+  if (jobId) {
+    state.directorAppliedJobId = jobId;
+  }
+  state.directorScriptDirty = false;
+  state.pendingDirectorResult = null;
+  if ($("btnApplyDirectorResult")) {
+    $("btnApplyDirectorResult").hidden = true;
+  }
+  renderDirectorPreview(result, jobId);
+  updateActVisibility();
+  checkHallucinationWarning();
+  markSpecFormEditedByUser();
+  const hintEl = $("directorHint");
+  if (hintEl) {
+    const label = result.model_label || result.model_key || "AI 导演";
+    const secStr = result.elapsed_sec != null ? ` · 用时 ${result.elapsed_sec}s` : "";
+    hintEl.textContent = `✅ 已回填 ${acts.length} 段分镜剧本（${label}${secStr}），可点击下方「回填剧本并切到编辑页」直接微调。`;
+  }
+}
+
+function syncDirectorJobState(job) {
+  if (!job || job.job_type !== "director_suggest") return;
+  if (state.directorJobId && job.job_id !== state.directorJobId) return;
+  const btn = $("btnDirectorSuggest");
+  const cancelBtn = $("btnCancelDirector");
+  const applyBtn = $("btnApplyDirectorResult");
+  const hintEl = $("directorHint");
+
+  if (job.state === "running" || job.state === "waiting_gpu") {
+    state.directorJobId = job.job_id;
+    if (btn) btn.disabled = true;
+    if (cancelBtn) cancelBtn.hidden = false;
+    if (hintEl) {
+      const pct = Math.round(Number(job.progress_pct || 0));
+      hintEl.textContent = job.status_text
+        ? `${job.status_text}（${pct}%）`
+        : `🎬 0-CCU CPU 导演推理中（${pct}%）...`;
+    }
+    return;
+  }
+
+  if (btn) btn.disabled = false;
+  if (cancelBtn) cancelBtn.hidden = true;
+  if (job.state === "completed" && job.director_result && typeof job.director_result === "object") {
+    renderDirectorPreview(job.director_result, job.job_id);
+    if (state.directorAppliedJobId === job.job_id) return;
+    if (!state.directorScriptDirty) {
+      applyDirectorResultToForm(job.director_result, job.job_id);
+    } else {
+      state.pendingDirectorResult = { jobId: job.job_id, result: job.director_result };
+      if (applyBtn) applyBtn.hidden = false;
+      if (hintEl) {
+        hintEl.textContent = "✨ AI 分镜已生成；检测到你在等待期间手动修改过剧本，未强行覆盖，请点击「采纳 AI 分镜结果」或下方预览按钮应用。";
+      }
+    }
+    return;
+  }
+
+  if (job.state === "failed" || job.state === "cancelled") {
+    if (hintEl) {
+      hintEl.textContent = job.error ? `❌ AI 导演失败：${job.error}` : (job.status_text || "AI 导演任务已结束");
+    }
+  }
+}
+
+function findMatchingTemplateKey() {
+  const curScene = (($("sceneLockInput") && $("sceneLockInput").value) || "").trim();
+  if (!curScene) return "";
+  if (
+    state.activeTemplateKey &&
+    state.activeTemplateKey !== "custom" &&
+    state.templates[state.activeTemplateKey] &&
+    String(state.templates[state.activeTemplateKey].scene_lock || "").trim() === curScene
+  ) {
+    return state.activeTemplateKey;
+  }
+  for (const [k, tpl] of Object.entries(state.templates || {})) {
+    if (k === "custom" || !tpl) continue;
+    if (String(tpl.scene_lock || "").trim() === curScene) {
+      return k;
+    }
+  }
+  return "";
+}
+
+function buildTemplateActsForPlan(tpl, actsCount, beatsPerAct) {
+  const rawActs = Array.isArray(tpl && tpl.acts) ? tpl.acts : [];
+  const allBeats = rawActs
+    .flatMap((a) => String(a || "").split("||").map((s) => s.replace(/^\[\s*\d+[-~～]\d+s?\s*\]\s*/i, "").trim()))
+    .filter(Boolean);
+  const res = [];
+  for (let idx = 0; idx < 12; idx += 1) {
+    if (allBeats.length === 0) {
+      res.push("");
+    } else if (actsCount <= 4) {
+      res.push(rawActs[idx] || "");
+    } else if (beatsPerAct === 2) {
+      const b1 = allBeats[(idx * 2) % allBeats.length];
+      const b2 = allBeats[(idx * 2 + 1) % allBeats.length];
+      res.push(`[0-5s] ${b1} || [5-10s] ${b2}`);
+    } else {
+      res.push(allBeats[idx % allBeats.length] || "");
+    }
+  }
+  return res;
+}
+
+function maybeBackfillTemplateActsOnExpand() {
+  const { actsCount, beatsPerAct } = getEffectiveActPlan();
+  if (actsCount <= 1) return;
+  const tplKey = findMatchingTemplateKey();
+  if (!tplKey || !state.templates[tplKey]) return;
+  const tplActs = buildTemplateActsForPlan(state.templates[tplKey], actsCount, beatsPerAct);
+  ensureActFields(actsCount);
+  for (let idx = 1; idx < actsCount; idx += 1) {
+    const ta = $(`act${idx + 1}Input`);
+    if (ta && !ta.value.trim() && tplActs[idx]) {
+      ta.value = tplActs[idx];
     }
   }
 }
 
 function restoreJobPrompts(job) {
   if (!job) return;
+  if (job.job_type === "director_suggest" || job.job_type === "drive_prewarm") return;
   if (job.mode && (job.mode === "free" || job.mode === "pro")) {
     const modeRadio = document.querySelector(`input[name="compute_mode"][value="${job.mode}"]`);
     if (modeRadio) {
@@ -373,6 +983,11 @@ function restoreJobPrompts(job) {
     const durRadio = document.querySelector(`input[name="duration_sec"][value="${job.duration_sec}"]`);
     if (durRadio) durRadio.checked = true;
   }
+  const pmSel = $("pacingModeSelect");
+  if (pmSel) {
+    const pmVal = job.pacing_mode && [...pmSel.options].some((o) => o.value === job.pacing_mode) ? job.pacing_mode : "narrative";
+    pmSel.value = pmVal;
+  }
   const audSel = $("auditionPresetSelect");
   if (audSel && job.audition_preset && [...audSel.options].some((o) => o.value === job.audition_preset)) {
     audSel.value = job.audition_preset;
@@ -382,10 +997,28 @@ function restoreJobPrompts(job) {
     presetSel.value = job.preset_key;
   }
   $("sceneLockInput").value = job.scene_lock || "";
-  const acts = Array.isArray(job.acts_prompt) ? job.acts_prompt : [];
-  ["act1Input", "act2Input", "act3Input", "act4Input"].forEach((id, idx) => {
-    $(id).value = acts[idx] || "";
-  });
+  state.activeTemplateKey = findMatchingTemplateKey();
+
+  const rawActs = Array.isArray(job.acts_prompt) ? job.acts_prompt : [];
+  const targetActsCount = getEffectiveActPlan().actsCount;
+  // Detect & ignore legacy 4x-cloned trailing entries on 1-act/short jobs, and only update
+  // the first restoreCount inputs so opening a 15s job never wipes or clones into acts 2..4.
+  let restoreCount = rawActs.length;
+  if (
+    targetActsCount < rawActs.length &&
+    rawActs.length > 1 &&
+    rawActs
+      .slice(targetActsCount)
+      .every((v) => String(v || "").trim() === String(rawActs[targetActsCount - 1] || "").trim())
+  ) {
+    restoreCount = targetActsCount;
+  }
+  ensureActFields(Math.max(4, restoreCount, targetActsCount));
+  for (let idx = 0; idx < Math.min(12, restoreCount); idx += 1) {
+    const ta = $(`act${idx + 1}Input`);
+    if (ta) ta.value = rawActs[idx] || "";
+  }
+
   $("soundscapeInput").value = job.soundscape || "";
   $("titleInput").value = job.title || "";
   if (job.seed != null) {
@@ -402,8 +1035,9 @@ function restoreJobPrompts(job) {
       : "不上传则由模型自动生成背景音";
   }
   if ($("goalModeCheck")) {
-    $("goalModeCheck").checked = Boolean(job.goal_mode);
-    if ($("goalModeOptions")) $("goalModeOptions").hidden = !Boolean(job.goal_mode);
+    const gm = Boolean(job.goal_mode);
+    $("goalModeCheck").checked = gm;
+    syncGoalWaitPolicyLink(gm, true);
   }
   if ($("goalAutoAnchorCheck") && job.goal_auto_anchor !== undefined) {
     $("goalAutoAnchorCheck").checked = Boolean(job.goal_auto_anchor);
@@ -418,9 +1052,10 @@ function restoreJobPrompts(job) {
     $("goalMinCcuInput").value = String(job.goal_min_ccu_guard);
   }
   state.specSyncedJobId = job.job_id || "";
+  state.specFormEdited = false;
   const presetObj = state.presets[job.preset_key];
   const pLabel = (presetObj && presetObj.label) || job.preset_label || job.preset_key || "-";
-  updateSpecSyncHint(`已同步当前查看任务「${job.title || job.job_id}」配置：${job.duration_sec}s · ${pLabel}`, false);
+  updateSpecSyncHint(`已同步：${job.duration_sec}s · ${pLabel}`, false);
   updateActVisibility();
   checkHallucinationWarning();
 }
@@ -428,27 +1063,103 @@ function restoreJobPrompts(job) {
 function applyTemplate(key) {
   const tpl = state.templates[key];
   if (!tpl) return;
+  state.activeTemplateKey = key;
   $("sceneLockInput").value = tpl.scene_lock || "";
-  const acts = Array.isArray(tpl.acts) ? tpl.acts : [];
-  ["act1Input", "act2Input", "act3Input", "act4Input"].forEach((id, idx) => {
-    $(id).value = acts[idx] || "";
-  });
+  const { actsCount, beatsPerAct } = getEffectiveActPlan();
+  ensureActFields(actsCount);
+  const mapped = key === "custom" ? new Array(12).fill("") : buildTemplateActsForPlan(tpl, actsCount, beatsPerAct);
+  for (let idx = 0; idx < 12; idx += 1) {
+    const ta = $(`act${idx + 1}Input`);
+    if (ta) ta.value = mapped[idx] || "";
+  }
   $("soundscapeInput").value = tpl.soundscape || "";
+  updateActVisibility();
+  checkHallucinationWarning();
+}
+
+function autoSplitBeatsForVisibleActs() {
+  const { beatsPerAct } = getEffectiveActPlan();
+  if (beatsPerAct <= 1) return;
+  const inputs = getVisibleActInputs();
+  let expandedCount = 0;
+  for (const ta of inputs) {
+    const raw = (ta.value || "").trim();
+    if (!raw) continue;
+    const hasExplicit =
+      raw.includes("||") ||
+      raw.includes("\n") ||
+      /\[\s*(?:拍\s*\d+|beat\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]/i.test(raw);
+    if (hasExplicit) continue;
+    if (beatsPerAct === 2) {
+      ta.value =
+        `[0-5s] 起手建置并自然展开动作：${raw} || ` +
+        `[5-10s] 动作推向表情特写高潮并平稳定格收尾：${raw}`;
+    } else {
+      ta.value =
+        `[0-4s] 起手建置，交代全景与起始姿态并启动动作：${raw} || ` +
+        `[4-8s] 动作顺畅推进，加大肢体幅度与镜头轻微跟移：${raw} || ` +
+        `[8-12s] 镜头略微推近至中近景特写，呈现表情与动作高潮：${raw} || ` +
+        `[12-15s] 镜头平稳拉开回归完整构图，稳稳定格在清晰终态姿态：${raw}`;
+    }
+    expandedCount += 1;
+  }
+  if (expandedCount === 0 && inputs[0] && !inputs[0].value.trim()) {
+    inputs[0].value =
+      beatsPerAct === 2
+        ? "[0-5s] 起手建置并展开核心动作 || [5-10s] 推近特写高潮并平稳定格收尾"
+        : "[0-4s] 起手建置并启动动作 || [4-8s] 动作幅度推进与镜头跟移 || [8-12s] 中近景特写高潮表现 || [12-15s] 镜头拉开定格清晰终态";
+  }
+  updateActVisibility();
   checkHallucinationWarning();
 }
 
 function checkHallucinationWarning() {
-  const combined = [
-    $("sceneLockInput").value,
-    $("act1Input").value,
-    $("act2Input").value,
-    $("act3Input").value,
-    $("act4Input").value,
-  ]
-    .join(" ")
-    .toLowerCase();
+  const sceneVal = ($("sceneLockInput") && $("sceneLockInput").value) || "";
+  const visibleInputs = getVisibleActInputs();
+  const actTexts = visibleInputs.map((ta) => (ta.value || "").trim());
+  const combined = [sceneVal, ...actTexts].join(" ").toLowerCase();
   const hit = HALLUCINATION_WORDS.some((w) => combined.includes(w.toLowerCase()));
   $("hallucinationWarn").hidden = !hit;
+
+  const lintEl = $("promptLintWarn");
+  if (lintEl) {
+    const tips = [];
+    if (sceneVal.trim().length > 420) {
+      tips.push(`主角/场景描述偏长（当前 ${sceneVal.trim().length} 字），建议精简至 150~300 字以内，以免稀释后面的动作词导致多幕雷同`);
+    }
+    if (/generate\s+a\b[^.\n]{0,40}photograph|editorial\s+photograph|static\s+pose|leans\s+her\s+back|still\s+photo/i.test(sceneVal)) {
+      tips.push("检测到静态生图/摆拍词汇（如 photograph / leans her back），容易让视频人物站在原地不动，建议删除并把动态动作写进下方各幕输入框");
+    }
+    const { beatsPerAct } = getEffectiveActPlan();
+    const repeatWordRe = /(一直|不断重复|反复|原地踏步|循环|continuously|repeatedly|looping|same pose|stay still)/i;
+    const hitRepeatIdx = actTexts.findIndex((t) => t && repeatWordRe.test(t));
+    if (hitRepeatIdx >= 0) {
+      tips.push(`第 ${hitRepeatIdx + 1} 幕包含易引发动作死循环的词（如「一直/反复/原地/loop」），建议改写为分段递进的具体动作`);
+    }
+    const nonEmptyActs = actTexts.filter(Boolean);
+    const uniqueActs = new Set(nonEmptyActs.map((t) => t.toLowerCase().replace(/\s+/g, "")));
+    if (nonEmptyActs.length >= 2 && uniqueActs.size < nonEmptyActs.length) {
+      tips.push("检测到多幕动作描述完全相同，容易导致不同分幕画面雷同，建议为每幕写出不同的动作变化与景别推进");
+    }
+    if (beatsPerAct >= 2) {
+      const singleLineActs = actTexts.filter(
+        (t) =>
+          t.length > 0 &&
+          !t.includes("||") &&
+          !t.includes("\n") &&
+          !/\[\s*(?:拍\s*\d+|beat\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]/i.test(t)
+      );
+      if (singleLineActs.length > 0) {
+        tips.push(`当前为 ${beatsPerAct} 拍 PW 滑窗模式，有 ${singleLineActs.length} 幕为单句描述；可点击「✨ 一键按节拍拆拍」细化每拍变化（直接提交也会自动拆拍）`);
+      }
+    }
+    if (tips.length > 0) {
+      lintEl.textContent = `💡 防雷同提示：${tips.join("；")}。`;
+      lintEl.hidden = false;
+    } else {
+      lintEl.hidden = true;
+    }
+  }
 }
 
 function updateUploadControls() {
@@ -526,12 +1237,19 @@ function humanizeStatusBody(rawText, winHint = "") {
     return "🚀 云端显卡已开工，每 25 秒自动更新一次进度...";
   }
   if (/\[WanGP\]\[Triton\]\s*Compiled/i.test(txt)) {
-    return "⚙️ 显卡热身完成，马上开始画画...";
+    return `⚙️ ${winTag}显卡热身完成，马上开始画画...`;
   }
-  if (/Loading Model/i.test(txt)) {
-    if (/FL2VA/i.test(txt)) return "📦 正在把试镜模型搬进显卡，马上开工...";
-    if (/Ref2VA/i.test(txt)) return "📦 正在把连拍锁脸模型搬进显卡，马上开工...";
-    return "📦 正在把视频模型搬进显卡，马上开工...";
+  if (/Preparing _modulate|Compiling/i.test(txt)) {
+    return `⚙️ ${winTag}正在编译显卡加速算子，马上开始画画...`;
+  }
+  if (/(?:^|[\]\-:\s])(?:Downloading|Fetching)\b/i.test(txt)) {
+    const pm = txt.match(/(\d+)%/);
+    return `⬇️ 正在下载云端模型权重（${pm ? `${pm[1]}%` : "拉取中"}）...`;
+  }
+  if (/\bLoading Model\b/i.test(txt)) {
+    if (/FL2VA/i.test(txt)) return `📦 ${winTag}正在把试镜模型搬进显卡，马上开工...`;
+    if (/Ref2VA/i.test(txt)) return `📦 ${winTag}正在把连拍锁脸模型搬进显卡，马上开工...`;
+    return `📦 ${winTag}正在把视频模型搬进显卡，马上开工...`;
   }
   if (/VAE Encoding:/i.test(txt)) {
     const pm = txt.match(/(\d+)%/);
@@ -543,8 +1261,9 @@ function humanizeStatusBody(rawText, winHint = "") {
   if (/Preparing Conditioning/i.test(txt)) {
     return `🖼️ ${winTag}对照定妆照和上一秒画面，准备续画...`;
   }
-  if (/Latent Upscaling|Upscaling H3 latent/i.test(txt)) {
-    return `🔍 ${winTag}初稿画好了，正在放大成高清尺寸...`;
+  if (/Latent Upscaling|Upscaling H3 latent|Upsampling\s*-\s*Starting|\bUpsampling\b/i.test(txt)) {
+    const pm = txt.match(/(\d+)%/);
+    return `🔍 ${winTag}初稿画好了，正在高清放大（${pm ? `${pm[1]}%` : "准备中"}）...`;
   }
 
   // Phase 2 tqdm: H3 phase 2 denoising:  67%|...| 2/3 [11:45<05:53, 353.87s/it]
@@ -597,6 +1316,15 @@ function humanizeStatusBody(rawText, winHint = "") {
   if (m) {
     return `🎨 ${winTag}正在画画面 第 ${m[1]}/${m[2]} 步（已画 ${formatMmSsZh(m[3])} / 预计共 ${formatMmSsZh(m[4])}）`;
   }
+  if (/Sliding Window\s+\d+\s*\/\s*\d+\s*-\s*Denoising|Denoising\s*-\s*Starting/i.test(txt)) {
+    return `🎨 ${winTag}正在进入本段画面去噪绘制...`;
+  }
+  if (/Sliding Window\s+\d+\s*\/\s*\d+\s*-\s*Starting/i.test(txt)) {
+    return `🎬 ${winTag}准备开始绘制本段画面...`;
+  }
+  if (/Queue completed/i.test(txt)) {
+    return "🏁 云端画面已全部绘制完毕，正在封装成片...";
+  }
 
   // VAE Decoding & Audio
   m = txt.match(/\[(\d+)\/(\d+)\].*VAE Decoding/i);
@@ -617,6 +1345,9 @@ function humanizeStatusBody(rawText, winHint = "") {
   if (/404 Client Error: Not Found.*\/api\/kernels/i.test(txt)) {
     if (/原地探活/.test(txt)) return "🩺 显卡突然失联，正在确认是不是被 Google 收回去了...";
     return "⚠️ 这台云端显卡已被 Google 回收下线，正在尝试恢复或换号接力...";
+  }
+  if (/Connection was lost\.|RPC_TIMEOUT/i.test(txt)) {
+    return txt.replace(/Connection was lost\.|RPC_TIMEOUT/gi, "与 Colab 机房瞬断/超时（后台自动重试）");
   }
   if (/HTTPSConnectionPool.*Read timed out/i.test(txt)) {
     return txt.replace(/HTTPSConnectionPool\([^)]+\):\s*Read timed out[^）)]*/i, "连 Google 机房超时没响应");
@@ -836,6 +1567,20 @@ function renderActiveJob(job) {
     if (btnInt412) btnInt412.hidden = true;
   }
 
+  const wlBanner = $("warmLeaseBanner");
+  if (wlBanner) {
+    const wl = job.warm_lease;
+    const showWarm = Boolean(job.state === "completed" && wl && wl.active && Number(wl.remaining_sec || 0) > 0);
+    wlBanner.hidden = !showWarm;
+    if (showWarm) {
+      const remSec = Math.max(0, Math.round(Number(wl.remaining_sec || 0)));
+      const mm = Math.floor(remSec / 60);
+      const ss = remSec % 60;
+      $("warmLeaseText").textContent =
+        `🔥 Pro 热机宽限期中（${wl.account} · ${wl.gpu}${wl.high_mem ? "+高RAM" : ""} · 剩余 ${mm} 分 ${ss} 秒自动停机）：可直接复用跳过模型下载！`;
+    }
+  }
+
   const kaBar = $("keepaliveBar");
   if (job.state === "awaiting_anchor") {
     if (job.mode === "free") {
@@ -867,11 +1612,12 @@ function renderActiveJob(job) {
     kaBar.hidden = true;
   }
 
-  // Live Preview Box (active only during running after GPU runtime is acquired)
+  // Live Preview Box (active only during running after GPU runtime is acquired; never for CPU director/prewarm jobs)
   const lpBox = $("livePreviewBox");
   if (lpBox) {
+    const isCpuAuxJob = job.job_type === "director_suggest" || job.job_type === "drive_prewarm";
     const hasLiveRuntime = Boolean(job.active_runtime && job.active_runtime.account);
-    if (job.state === "running" && hasLiveRuntime) {
+    if (job.state === "running" && hasLiveRuntime && !isCpuAuxJob) {
       lpBox.hidden = false;
       const autoChk = $("autoPreviewCheck");
       if (autoChk) autoChk.checked = job.auto_preview !== false;
@@ -987,7 +1733,11 @@ function renderActiveJob(job) {
     const item = document.createElement("div");
     item.className = "act-status-card";
     const head = document.createElement("strong");
-    head.textContent = `第 ${act.act_index} 幕 · ${actStatusZh(act.status)}`;
+    const actTitle =
+      act.macro_act_index && Number(act.sub_act_total || 1) > 1
+        ? `第 ${act.macro_act_index} 大幕 (${act.sub_act_index}/${act.sub_act_total})`
+        : `第 ${act.act_index} 幕`;
+    head.textContent = `${actTitle} · ${actStatusZh(act.status)}`;
     const body = document.createElement("div");
     body.className = "hint";
     const actMsg = act.status === "done" && act.duration_sec
@@ -1237,7 +1987,37 @@ async function loadPresets() {
   const data = await apiJson("/api/presets");
   state.presets = data.presets || {};
   state.durations = data.durations || state.durations;
+  if (data.pacing_modes && typeof data.pacing_modes === "object") {
+    state.pacingModes = data.pacing_modes;
+    const pmSel = $("pacingModeSelect");
+    if (pmSel) {
+      const curPm = pmSel.value || "narrative";
+      pmSel.replaceChildren();
+      for (const [k, v] of Object.entries(state.pacingModes)) {
+        const opt = document.createElement("option");
+        opt.value = k;
+        opt.textContent = v.label || k;
+        pmSel.appendChild(opt);
+      }
+      pmSel.value = state.pacingModes[curPm] ? curPm : "narrative";
+    }
+  }
   state.templates = data.templates || {};
+  if (data.director_models && typeof data.director_models === "object") {
+    state.directorModels = data.director_models;
+    const dSel = $("directorModelSelect");
+    if (dSel) {
+      const curDm = dSel.value || "qwen3_4b_abliterated";
+      dSel.replaceChildren();
+      for (const [k, v] of Object.entries(state.directorModels)) {
+        const opt = document.createElement("option");
+        opt.value = k;
+        opt.textContent = (v && v.label) || k;
+        dSel.appendChild(opt);
+      }
+      dSel.value = state.directorModels[curDm] ? curDm : "qwen3_4b_abliterated";
+    }
+  }
 
   const sel = $("presetSelect");
   const curVal = sel.value || "balanced";
@@ -1333,12 +2113,24 @@ async function loadJobs() {
     renderJobHistory();
     updateGlobalActiveGuardBanner();
     checkAutoResumeBanner();
+    const liveDirector = state.jobs.find(
+      (j) => j.job_type === "director_suggest" && (j.state === "running" || j.state === "waiting_gpu")
+    );
+    if (!state.directorJobId && liveDirector) {
+      state.directorJobId = liveDirector.job_id;
+    }
+    if (state.directorJobId) {
+      const dJob = state.jobs.find((j) => j.job_id === state.directorJobId);
+      if (dJob) syncDirectorJobState(dJob);
+    }
     if (state.activeJobId) {
       const updated = state.jobs.find((j) => j.job_id === state.activeJobId);
       if (updated) renderActiveJob(updated);
     } else if (state.jobs.length > 0) {
       const live = state.jobs.find(
-        (j) => j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor"
+        (j) =>
+          j.job_type !== "director_suggest" &&
+          (j.state === "running" || j.state === "waiting_gpu" || j.state === "awaiting_anchor")
       );
       if (live) {
         renderActiveJob(live);
@@ -1394,12 +2186,7 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
     tiers[acc.account] = acc.tier || "free";
   }
 
-  const acts = [
-    $("act1Input").value.trim(),
-    $("act2Input").value.trim(),
-    $("act3Input").value.trim(),
-    $("act4Input").value.trim(),
-  ];
+  const acts = getVisibleActInputs().map((ta) => ta.value.trim());
 
   const fd = new FormData();
   fd.append("mode", state.mode);
@@ -1408,6 +2195,7 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   fd.append("gpu", state.mode === "free" ? "T4" : ($("gpuSelect").value || "L4"));
   fd.append("high_mem", state.mode === "pro" && $("highMemCheck").checked ? "true" : "false");
   fd.append("duration_sec", String(getSelectedDuration()));
+  fd.append("pacing_mode", getSelectedPacingMode());
   fd.append("preset_key", $("presetSelect").value || "balanced");
   fd.append("scene_lock", sceneLock);
   fd.append("acts_json", JSON.stringify(acts));
@@ -1427,6 +2215,7 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   if ($("goalAutoAnchorCheck")) fd.append("goal_auto_anchor", $("goalAutoAnchorCheck").checked ? "true" : "false");
   if ($("goalMaxHoursSelect")) fd.append("goal_max_hours", $("goalMaxHoursSelect").value || "6");
   if ($("goalMinCcuInput")) fd.append("goal_min_ccu_guard", $("goalMinCcuInput").value || "15");
+  if (state.reuseWarmJobId) fd.append("reuse_warm_job_id", state.reuseWarmJobId);
   if (refFile) fd.append("ref_image", refFile);
   const bgmFile = $("bgmAudioInput").files[0] || null;
   if (bgmFile) fd.append("bgm_audio", bgmFile);
@@ -1437,6 +2226,8 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   btnSkip.disabled = true;
   try {
     const res = await apiJson("/api/jobs", { method: "POST", body: fd });
+    state.reuseWarmJobId = "";
+    if ($("warmReuseHintBanner")) $("warmReuseHintBanner").hidden = true;
     renderActiveJob(res.job);
     await Promise.all([loadJobs(), loadAccounts(false)]);
   } catch (err) {
@@ -1463,13 +2254,20 @@ function applyDrivePreferences(prefs) {
   state.drivePrefs = {
     drive_cache_enabled: prefs.drive_cache_enabled !== false,
     drive_cache_account: String(prefs.drive_cache_account || "auto").trim() || "auto",
-    drive_cache_preferred: String(prefs.drive_cache_preferred || "").trim(),
+    drive_cache_preferred: String(prefs.drive_cache_preferred || "auto").trim() || "auto",
     drive_check_updates: prefs.drive_check_updates !== false,
   };
   if ($("driveCacheCheck")) {
     $("driveCacheCheck").checked = state.drivePrefs.drive_cache_enabled;
     if ($("driveCacheOptions")) {
-      $("driveCacheOptions").hidden = !state.drivePrefs.drive_cache_enabled;
+      $("driveCacheOptions").hidden = !(state.drivePrefs.drive_cache_enabled && state.driveSettingsOpen);
+    }
+    if ($("btnDriveSettingsToggle")) {
+      $("btnDriveSettingsToggle").disabled = !state.drivePrefs.drive_cache_enabled;
+      $("btnDriveSettingsToggle").setAttribute(
+        "aria-expanded",
+        state.drivePrefs.drive_cache_enabled && state.driveSettingsOpen ? "true" : "false"
+      );
     }
   }
   if ($("driveCheckUpdatesCheck")) {
@@ -1551,18 +2349,22 @@ async function loadDriveStatus(autoEnable = false) {
     state.driveStatus = res || null;
     const action = (res && (res.action_required || res.preferred_action)) || null;
     if (res && res.enabled) {
-      const freeTxt = res.storage_free_gb ? ` · 剩余 ${res.storage_free_gb} GB` : "";
+      const shortAcct = String(res.account || "").replace(/@gmail\.com$/i, "");
+      const freeTxt = res.storage_free_gb ? ` ${res.storage_free_gb}GB` : "";
       const tier = res.storage_tier || (res.allow_ckpt_cache === false ? "checkpoint_only" : "full_cache");
       if (tier === "checkpoint_only") {
         hint.style.color = "var(--pro-fg)";
-        hint.textContent = `☁️ 轻量断点模式：${res.account}${freeTxt}（<60GB 禁传 14GB 模型防爆 Gmail · 仅备份分幕断点）`;
+        hint.textContent = `☁️ 断点:${shortAcct}${freeTxt}`;
+        hint.title = `轻量断点模式：${res.account}（剩余 ${res.storage_free_gb || "?"} GB，<60GB 仅备份分幕断点）`;
       } else {
         hint.style.color = "var(--free-fg)";
-        hint.textContent = `☁️ 完整缓存就绪：${res.account}${freeTxt}（模型缓存 + 分幕断点 · 与算力池解耦可独立选号）`;
+        hint.textContent = `☁️ 缓存:${shortAcct}${freeTxt}`;
+        hint.title = `完整缓存就绪：${res.account}（剩余 ${res.storage_free_gb || "?"} GB · 模型缓存 + 分幕断点）`;
       }
     } else {
       hint.style.color = "var(--pro-fg)";
-      hint.textContent = `⚠️ 当前未就绪：${(res && res.reason) || "请按下方引导完成启用"}`;
+      hint.textContent = "⚠️ 网盘未就绪";
+      hint.title = `当前未就绪：${(res && res.reason) || "请按下方引导完成启用"}`;
     }
     if (actBox && action && action.url) {
       const prefix = res && res.enabled ? `当前暂由 ${res.account} 兜底；优先账号提示：` : "";
@@ -1640,8 +2442,22 @@ function wireEvents() {
   }
   if ($("driveCacheCheck") && $("driveCacheOptions")) {
     $("driveCacheCheck").addEventListener("change", () => {
-      $("driveCacheOptions").hidden = !$("driveCacheCheck").checked;
+      const enabled = $("driveCacheCheck").checked;
+      if (!enabled) state.driveSettingsOpen = false;
+      $("driveCacheOptions").hidden = !(enabled && state.driveSettingsOpen);
+      if ($("btnDriveSettingsToggle")) {
+        $("btnDriveSettingsToggle").disabled = !enabled;
+        $("btnDriveSettingsToggle").setAttribute("aria-expanded", enabled && state.driveSettingsOpen ? "true" : "false");
+      }
       saveDrivePreferences();
+    });
+  }
+  if ($("btnDriveSettingsToggle") && $("driveCacheOptions")) {
+    $("btnDriveSettingsToggle").addEventListener("click", () => {
+      if ($("driveCacheCheck") && !$("driveCacheCheck").checked) return;
+      state.driveSettingsOpen = !state.driveSettingsOpen;
+      $("driveCacheOptions").hidden = !state.driveSettingsOpen;
+      $("btnDriveSettingsToggle").setAttribute("aria-expanded", state.driveSettingsOpen ? "true" : "false");
     });
   }
   if ($("driveCacheAccountSelect")) {
@@ -1671,27 +2487,184 @@ function wireEvents() {
       const sel = $("driveCacheAccountSelect");
       const act = state.driveStatus && (state.driveStatus.action_required || state.driveStatus.preferred_action);
       if (sel && act && act.account && sel.value === "auto") {
-        // Re-check with auto_enable=true so preferred Drive account is enabled and promoted immediately
+        // Re-check with auto_enable=true so preferred account is enabled and promoted immediately
         loadDriveStatus(true);
       } else {
         loadDriveStatus(true);
       }
     });
   }
+  document.querySelectorAll(".workbench-tab").forEach((tabBtn) => {
+    tabBtn.addEventListener("click", () => {
+      switchWorkbenchTab(tabBtn.getAttribute("data-tab") || "script");
+    });
+  });
+
+  document.querySelectorAll(".aspect-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.directorAspect = btn.getAttribute("data-aspect") || "auto";
+      document.querySelectorAll(".aspect-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+    });
+  });
+
+  if ($("actsGrid")) {
+    $("actsGrid").addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest(".act-raw-toggle") : null;
+      if (!btn) return;
+      const idx = parseInt(btn.getAttribute("data-act") || "0", 10);
+      if (!idx) return;
+      if (state.actRawMode.has(idx)) {
+        state.actRawMode.delete(idx);
+      } else {
+        state.actRawMode.add(idx);
+      }
+      updateActVisibility();
+    });
+  }
+
   document.querySelectorAll('input[name="duration_sec"]').forEach((r) => {
     r.addEventListener("change", () => {
+      maybeBackfillTemplateActsOnExpand();
       updateActVisibility();
+      checkHallucinationWarning();
       markSpecFormEditedByUser();
     });
   });
+
+  if ($("pacingModeSelect")) {
+    $("pacingModeSelect").addEventListener("change", () => {
+      maybeBackfillTemplateActsOnExpand();
+      updateActVisibility();
+      checkHallucinationWarning();
+      markSpecFormEditedByUser();
+    });
+  }
 
   document.querySelectorAll(".tpl-btn").forEach((btn) => {
     btn.addEventListener("click", () => applyTemplate(btn.getAttribute("data-tpl")));
   });
 
+  if ($("btnSplitBeats")) {
+    $("btnSplitBeats").addEventListener("click", autoSplitBeatsForVisibleActs);
+  }
+
   ["sceneLockInput", "act1Input", "act2Input", "act3Input", "act4Input"].forEach((id) => {
-    $(id).addEventListener("input", checkHallucinationWarning);
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      autoResizeTextarea(el);
+      markDirectorScriptDirtyIfWaiting();
+      checkHallucinationWarning();
+    });
   });
+  ["directorIdeaInput", "remixAct1Input", "remixAct2Input"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => autoResizeTextarea(el));
+  });
+  if ($("soundscapeInput")) {
+    $("soundscapeInput").addEventListener("input", markDirectorScriptDirtyIfWaiting);
+  }
+  if ($("btnApplyDirectorResult")) {
+    $("btnApplyDirectorResult").addEventListener("click", () => {
+      if (state.pendingDirectorResult && state.pendingDirectorResult.result) {
+        applyDirectorResultToForm(state.pendingDirectorResult.result, state.pendingDirectorResult.jobId);
+        switchWorkbenchTab("script");
+      }
+    });
+  }
+  if ($("btnDirectorApplyAndEdit")) {
+    $("btnDirectorApplyAndEdit").addEventListener("click", () => {
+      const src = state.pendingDirectorResult || state.lastDirectorPreview;
+      if (src && src.result) {
+        applyDirectorResultToForm(src.result, src.jobId || "");
+      }
+      switchWorkbenchTab("script");
+    });
+  }
+  if ($("btnCancelDirector")) {
+    $("btnCancelDirector").addEventListener("click", async () => {
+      if (!state.directorJobId) return;
+      const cancelBtn = $("btnCancelDirector");
+      cancelBtn.disabled = true;
+      try {
+        await apiJson(`/api/jobs/${encodeURIComponent(state.directorJobId)}/cancel`, { method: "POST" });
+        await loadJobs();
+      } catch (err) {
+        showFormError(`停止 AI 导演任务失败：${err.message}`);
+      } finally {
+        cancelBtn.disabled = false;
+      }
+    });
+  }
+  if ($("btnDirectorSuggest")) {
+    $("btnDirectorSuggest").addEventListener("click", async () => {
+      const btn = $("btnDirectorSuggest");
+      if (btn.disabled) return;
+      const hintEl = $("directorHint");
+      const applyBtn = $("btnApplyDirectorResult");
+      const rawIdea = (($("directorIdeaInput") && $("directorIdeaInput").value) || "").trim();
+      if (!rawIdea) {
+        showFormError("请先在「0-CCU AI 导演」中输入创意梗概或剧情想法。");
+        if ($("directorIdeaInput")) $("directorIdeaInput").focus();
+        return;
+      }
+      const aspectPrefix =
+        state.directorAspect === "9:16"
+          ? "[画幅方向: 9:16 竖屏构图，优先居中竖向景别] "
+          : state.directorAspect === "16:9"
+            ? "[画幅方向: 16:9 横屏电影构图，宽银幕景别] "
+            : "";
+      const idea =
+        aspectPrefix && !rawIdea.includes(state.directorAspect)
+          ? `${aspectPrefix}${rawIdea}`
+          : rawIdea;
+      showFormError("");
+      const dur = getSelectedDuration();
+      const pacingMode = getSelectedPacingMode();
+      const modelKey = ($("directorModelSelect") && $("directorModelSelect").value) || "qwen3_4b_abliterated";
+      const existingSceneLock = (($("sceneLockInput") && $("sceneLockInput").value) || "").trim();
+      const driveCache = $("driveCacheCheck") ? $("driveCacheCheck").checked : true;
+      const driveAcct = ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto";
+      const driveCheckUpd = $("driveCheckUpdatesCheck") ? $("driveCheckUpdatesCheck").checked : true;
+
+      state.directorScriptDirty = false;
+      state.pendingDirectorResult = null;
+      if (applyBtn) applyBtn.hidden = true;
+      btn.disabled = true;
+      if (hintEl) hintEl.textContent = `正在调度闲置 Free CPU（0-CCU）生成 ${dur}s / ${pacingMode} 分镜剧本...`;
+      try {
+        const res = await apiJson("/api/director/suggest", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            idea,
+            duration_sec: dur,
+            pacing_mode: pacingMode,
+            model_key: modelKey,
+            free_account: "auto",
+            existing_scene_lock: existingSceneLock,
+            drive_cache: Boolean(driveCache),
+            drive_cache_account: driveAcct,
+            drive_check_updates: Boolean(driveCheckUpd),
+          }),
+        });
+        state.directorJobId = (res.job && res.job.job_id) || "";
+        state.directorAppliedJobId = "";
+        if (hintEl) hintEl.textContent = `已启动 0-CCU CPU 导演任务：${state.directorJobId}，推理完成后将自动回填（不干扰主任务预览区）...`;
+        if (res.job) {
+          syncDirectorJobState(res.job);
+        }
+        await loadJobs();
+      } catch (err) {
+        btn.disabled = false;
+        if (hintEl) hintEl.textContent = `AI 导演启动失败：${err.message}`;
+        showFormError(`0-CCU AI 导演启动失败：${err.message}`);
+      }
+    });
+  }
 
   $("refImageInput").addEventListener("change", updateUploadControls);
   $("bgmAudioInput").addEventListener("change", updateUploadControls);
@@ -1804,6 +2777,253 @@ function wireEvents() {
     await loadAccounts(true);
   });
 
+  if ($("btnReleaseWarmLease")) {
+    $("btnReleaseWarmLease").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      const btn = $("btnReleaseWarmLease");
+      btn.disabled = true;
+      try {
+        await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/release`, { method: "POST" });
+        if (state.reuseWarmJobId === state.activeJobId) {
+          state.reuseWarmJobId = "";
+          if ($("warmReuseHintBanner")) $("warmReuseHintBanner").hidden = true;
+        }
+        await loadJobs();
+        await loadAccounts(true);
+      } catch (err) {
+        showFormError(`释放热机失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("btnReuseWarmLease")) {
+    $("btnReuseWarmLease").addEventListener("click", () => {
+      const job = state.activeJob;
+      if (!job || !job.warm_lease || !job.warm_lease.active) return;
+      const wl = job.warm_lease;
+      state.reuseWarmJobId = job.job_id;
+      if ($("modePro")) {
+        $("modePro").checked = true;
+        state.mode = "pro";
+        renderModeControls();
+      }
+      if ($("gpuSelect") && wl.gpu) $("gpuSelect").value = wl.gpu;
+      if ($("highMemCheck")) $("highMemCheck").checked = Boolean(wl.high_mem);
+      if (wl.account) {
+        state.selectedAccounts = new Set([wl.account]);
+        renderAccountList();
+      }
+      const hint = $("warmReuseHintBanner");
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = `🔥 已锁定复用 Pro 热机（${wl.account} · ${wl.gpu} · 来自任务 ${job.job_id}），修改剧本后提交将跳过冷启动与模型下载！`;
+      }
+      if ($("sceneLockInput")) {
+        $("sceneLockInput").scrollIntoView({ behavior: "smooth", block: "center" });
+        $("sceneLockInput").focus();
+      }
+    });
+  }
+
+  if ($("btnDrivePrewarm")) {
+    $("btnDrivePrewarm").addEventListener("click", async () => {
+      const btn = $("btnDrivePrewarm");
+      const stEl = $("drivePrewarmStatus");
+      const targetGpu = state.mode === "pro" ? (($("gpuSelect") && $("gpuSelect").value) || "A100") : "T4";
+      const targetPreset = ($("presetSelect") && $("presetSelect").value) || "quality_480p";
+      const auditionPreset = ($("auditionPresetSelect") && $("auditionPresetSelect").value) || "balanced";
+      const targetHm = state.mode === "pro" && $("highMemCheck") && $("highMemCheck").checked;
+      const driveAcct = ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto";
+      const checkUpd = $("driveCheckUpdatesCheck") ? $("driveCheckUpdatesCheck").checked : true;
+      btn.disabled = true;
+      if (stEl) {
+        stEl.hidden = false;
+        stEl.textContent = `正在调度空闲 Free CPU 预热 ${targetGpu} / ${targetPreset}（含试镜 + 正片完整权重）...`;
+      }
+      try {
+        const res = await apiJson("/api/drive/prewarm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_preset: targetPreset,
+            target_gpu: targetGpu,
+            audition_preset: auditionPreset,
+            high_mem: Boolean(targetHm),
+            drive_cache_account: driveAcct,
+            drive_check_updates: Boolean(checkUpd),
+          }),
+        });
+        if (stEl) stEl.textContent = `已启动 0-CCU 预热任务：${res.job.job_id}`;
+        renderActiveJob(res.job);
+        await loadJobs();
+      } catch (err) {
+        if (stEl) stEl.textContent = `预热启动失败：${err.message}`;
+        showFormError(`0-CCU 预热启动失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("btnRemixExtract")) {
+    $("btnRemixExtract").addEventListener("click", async () => {
+      const fileInput = $("remixVideoInput");
+      const stEl = $("remixExtractStatus");
+      const grid = $("remixFramesGrid");
+      const submitRow = $("remixSubmitRow");
+      const vid = fileInput && fileInput.files && fileInput.files[0];
+      if (!vid) {
+        showFormError("请先选择要二创的源视频文件（MP4/WebM/MOV）。");
+        return;
+      }
+      const btn = $("btnRemixExtract");
+      btn.disabled = true;
+      if (stEl) stEl.textContent = "正在提取 3 张关键帧...";
+      try {
+        const fd = new FormData();
+        fd.append("source_video", vid);
+        fd.append("count", "3");
+        const res = await apiJson("/api/remix/extract-frames", { method: "POST", body: fd });
+        state.remixStagingId = res.staging_id || "";
+        state.remixExtractedFrames = Array.isArray(res.frames) ? res.frames : [];
+        if (stEl) stEl.textContent = `已提取 ${state.remixExtractedFrames.length} 帧（源时长 ${res.duration_sec}s），可按需替换任意主角帧`;
+        if (grid) {
+          grid.replaceChildren();
+          state.remixExtractedFrames.forEach((fr, idx) => {
+            const card = document.createElement("div");
+            card.className = "remix-frame-card";
+
+            const title = document.createElement("div");
+            title.className = "remix-frame-title";
+            title.textContent = `关键帧 #${fr.index}（${fr.timestamp}s）`;
+
+            const img = document.createElement("img");
+            img.className = "remix-frame-img";
+            img.src = String(fr.url || "");
+            img.alt = `关键帧 ${fr.index}`;
+
+            const actions = document.createElement("div");
+            actions.className = "remix-frame-actions";
+
+            const dlLink = document.createElement("a");
+            dlLink.className = "btn xs";
+            dlLink.href = `${String(fr.url || "")}?download=1`;
+            dlLink.setAttribute("download", "");
+            dlLink.textContent = "下载原帧";
+
+            const replaceLbl = document.createElement("label");
+            replaceLbl.className = "hint";
+            replaceLbl.style.margin = "0";
+            replaceLbl.textContent = "替换新主角图：";
+
+            const replaceInput = document.createElement("input");
+            replaceInput.type = "file";
+            replaceInput.id = `remixReplace${idx + 1}`;
+            replaceInput.accept = "image/png,image/jpeg,image/webp";
+            replaceLbl.appendChild(replaceInput);
+
+            actions.appendChild(dlLink);
+            actions.appendChild(replaceLbl);
+
+            card.appendChild(title);
+            card.appendChild(img);
+            card.appendChild(actions);
+            grid.appendChild(card);
+          });
+          grid.hidden = false;
+        }
+        if ($("remixFramesEmpty")) $("remixFramesEmpty").hidden = state.remixExtractedFrames.length > 0;
+        if (submitRow) submitRow.hidden = state.remixExtractedFrames.length < 2;
+      } catch (err) {
+        if (stEl) stEl.textContent = `提取失败：${err.message}`;
+        showFormError(`提取关键帧失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  async function submitRemixJob(forceInterrupt = false, allowParallel = false) {
+    showFormError("");
+    const accounts = [...state.selectedAccounts];
+    if (accounts.length === 0) {
+      showFormError(`请先在左侧选择至少 1 个 ${state.mode === "pro" ? "Pro" : "Free"} 账号。`);
+      return;
+    }
+    if (!state.remixStagingId) {
+      showFormError("请先完成第 1 步：上传源视频并提取 3 张原始关键帧。");
+      return;
+    }
+    const sceneLock = ($("sceneLockInput").value || "").trim() || "Smooth cinematic remix transition preserving character identity and lighting.";
+    const tiers = {};
+    for (const acc of state.accounts) tiers[acc.account] = acc.tier || "free";
+    const rAct1 = ($("remixAct1Input") && $("remixAct1Input").value.trim()) || $("act1Input").value.trim();
+    const rAct2 = ($("remixAct2Input") && $("remixAct2Input").value.trim()) || $("act2Input").value.trim();
+    const rSound = ($("remixSoundscapeInput") && $("remixSoundscapeInput").value.trim()) || $("soundscapeInput").value.trim();
+    const acts = [
+      rAct1 || "Smoothly bridge from keyframe 1 to keyframe 2 with natural motion.",
+      rAct2 || "Smoothly bridge from keyframe 2 to keyframe 3 with coherent staging.",
+    ];
+    const fd = new FormData();
+    fd.append("job_type", "remix");
+    fd.append("remix_staging_id", state.remixStagingId);
+    fd.append("mode", state.mode);
+    fd.append("accounts_json", JSON.stringify(accounts));
+    fd.append("account_tiers_json", JSON.stringify(tiers));
+    fd.append("gpu", state.mode === "free" ? "T4" : ($("gpuSelect").value || "L4"));
+    fd.append("high_mem", state.mode === "pro" && $("highMemCheck").checked ? "true" : "false");
+    fd.append("duration_sec", "15");
+    fd.append("preset_key", $("presetSelect").value || "balanced");
+    fd.append("scene_lock", sceneLock);
+    fd.append("acts_json", JSON.stringify(acts));
+    fd.append("soundscape", rSound);
+    fd.append("seed", String(parseInt($("seedInput").value || "2028", 10) || 2028));
+    fd.append("title", ($("titleInput").value || "").trim() || "remix_bridge");
+    fd.append("skip_audition", "true");
+    fd.append("drive_cache", $("driveCacheCheck") ? ($("driveCacheCheck").checked ? "true" : "false") : "true");
+    fd.append("drive_cache_account", ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto");
+    fd.append("drive_check_updates", $("driveCheckUpdatesCheck") ? ($("driveCheckUpdatesCheck").checked ? "true" : "false") : "true");
+    if (forceInterrupt) fd.append("force_interrupt", "true");
+    if (allowParallel) fd.append("allow_parallel", "true");
+    if (state.reuseWarmJobId) fd.append("reuse_warm_job_id", state.reuseWarmJobId);
+    const bgmFile = $("bgmAudioInput").files[0] || null;
+    if (bgmFile) fd.append("bgm_audio", bgmFile);
+    for (let i = 1; i <= 3; i++) {
+      const inp = $(`remixReplace${i}`);
+      if (inp && inp.files && inp.files[0]) {
+        fd.append(`remix_frame_${i}`, inp.files[0]);
+      }
+    }
+    const btn = $("btnStartRemix");
+    btn.disabled = true;
+    try {
+      const res = await apiJson("/api/jobs", { method: "POST", body: fd });
+      state.reuseWarmJobId = "";
+      if ($("warmReuseHintBanner")) $("warmReuseHintBanner").hidden = true;
+      renderActiveJob(res.job);
+      await Promise.all([loadJobs(), loadAccounts(false)]);
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "ACCOUNT_BUSY" && $("conflictDialog")) {
+        openGlobalConflictDialog({
+          mode: "remix",
+          summary: err.message,
+          conflicts: err.data.conflicts || [],
+          hasAccountOverlap: err.data.has_account_overlap !== false,
+          canParallelAfterRemoteStop: Boolean(err.data.can_parallel_after_remote_stop),
+        });
+        return;
+      }
+      showFormError(`启动 Remix 任务失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  if ($("btnStartRemix")) {
+    $("btnStartRemix").addEventListener("click", () => submitRemixJob(false, false));
+  }
+
   $("btnResumeBanner").addEventListener("click", () => {
     const jid = $("btnResumeBanner").getAttribute("data-job-id");
     if (jid) resumeJobById(jid);
@@ -1865,6 +3085,10 @@ function wireEvents() {
           });
           return;
         }
+        if (state.conflictMode === "remix") {
+          await submitRemixJob(stopRemoteOnly, true);
+          return;
+        }
         await submitJob(state.pendingSkipAudition, stopRemoteOnly, true);
       });
     }
@@ -1888,6 +3112,10 @@ function wireEvents() {
         await resumeJobById(state.pendingResumeJobId, true, false, {
           preserveJobConfig: Boolean(state.pendingResumePreserveConfig),
         });
+        return;
+      }
+      if (state.conflictMode === "remix") {
+        await submitRemixJob(true, false);
         return;
       }
       await submitJob(state.pendingSkipAudition, true, false);
@@ -2005,9 +3233,14 @@ function wireEvents() {
       status.hidden = false;
     }
   });
+  if ($("btnBannerShutdown")) {
+    $("btnBannerShutdown").addEventListener("click", () => {
+      if ($("btnShutdown")) $("btnShutdown").click();
+    });
+  }
   if ($("goalModeCheck")) {
     $("goalModeCheck").addEventListener("change", () => {
-      if ($("goalModeOptions")) $("goalModeOptions").hidden = !$("goalModeCheck").checked;
+      syncGoalWaitPolicyLink($("goalModeCheck").checked, false);
     });
   }
   if ($("btnGoalManualStop")) {
@@ -2104,21 +3337,36 @@ async function boot() {
 
   state.pollTimer = window.setInterval(async () => {
     const prevState = state.activeJob ? state.activeJob.state : "";
+    const prevWarm = Boolean(state.activeJob && state.activeJob.warm_lease && state.activeJob.warm_lease.active);
     let newState = prevState;
+    let newWarm = prevWarm;
     if (state.activeJobId) {
       try {
         const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
         if (res && res.job) {
           renderActiveJob(res.job);
           newState = res.job.state;
+          newWarm = Boolean(res.job.warm_lease && res.job.warm_lease.active);
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }
+    let directorLive = false;
+    if (state.directorJobId && state.directorJobId !== state.activeJobId) {
+      try {
+        const dRes = await apiJson(`/api/jobs/${encodeURIComponent(state.directorJobId)}`);
+        if (dRes && dRes.job) {
+          syncDirectorJobState(dRes.job);
+          directorLive = dRes.job.state === "running" || dRes.job.state === "waiting_gpu";
         }
       } catch {
         // Ignore transient poll error
       }
     }
     const isLive =
-      newState === "running" || newState === "waiting_gpu" || newState === "awaiting_anchor";
-    if (isLive || newState !== prevState) {
+      newState === "running" || newState === "waiting_gpu" || newState === "awaiting_anchor" || directorLive;
+    if (isLive || newState !== prevState || newWarm !== prevWarm) {
       await loadJobs();
     }
   }, 2500);

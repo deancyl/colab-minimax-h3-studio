@@ -1,5 +1,37 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-03 · Pro 热卡宽限续拍 + 0 CCU CPU 预热网盘缓存 + 三关键帧桥接换主角二创
+
+### 变更摘要
+1. **Pro 完片后 3 分钟热卡宽限期（Warm-Lease Grace Period）(`src/job_manager.py`, `src/main.py`, `src/static/app.js`)**：
+   - Pro 非挂机正常成片后保留运行时 `180s`（`pro_post_idle_stop_sec=180.0`），后台单调时钟看门狗到期自动停机止损，支持随时手动释放；
+   - 新建 Pro 任务同账号同硬件时自动复用（或显式传 `reuse_warm_job_id`）跳过冷启下模型；前端完片卡片实时显示倒计时与「继续用此热机拍下一条」「立即释放热机止损」按钮。
+2. **0 CCU 免费 CPU 预热 5TB Google Drive 缓存 (`src/remote_worker.py`, `src/job_manager.py`, `src/main.py`, `src/static/index.html`, `src/static/app.js`)**：
+   - 新增 `--prewarm-drive-cache` 远端入口与 `POST /api/drive/prewarm` 接口，使用空闲 Free 账号纯 CPU（`gpu=None`，**0 CCU 消耗**）拉取目标 GPU/档位（如 A100 20B/32B Q4/X2-Detail）缺失权重并同步至共享 5TB Drive 后自动关机；左侧网盘面板新增「0 CCU 预热 5TB 缓存」按钮与进度提示。
+3. **三关键帧桥接换主角二创模式（Keyframe-Bridge Remix）(`src/video_media.py`, `src/remote_worker.py`, `src/job_manager.py`, `src/main.py`, `src/static/index.html`, `src/static/app.js`)**：
+   - `video_media.py` 新增 `extract_bridge_keyframes()` 从原视频抽取 3 张场景关键帧（`POST /api/remix/extract-frames`）；
+   - 支持用户替换 1~3 张新主角帧，`remote_worker.py` 与 `job_manager.py` 按 `image_start` + `image_end` 驱动 MiniMax-H3 首尾帧分段桥接并重配原生立体声音画，最后无缝拼接输出。
+
+### 验证结果
+- 单元测试：**44/44 PASS**（原 38 项 + `tests/test_new_features.py` 新增 6 项端到端测试）。
+- 静态检查与打包：`py_compile`、`node --check`、`export-portable.ps1` 全部 PASS。
+
+---
+
+## 2026-12-03 · 过夜挂机黑匣子根因修复与防雷同体验升级
+
+### 变更摘要
+1. **404 僵尸会话自动清理与轮换 (`src/job_manager.py`)**：Free/Pro 抢卡循环维护 `session_epochs`，遭遇 `404 / no longer active / sessionnotfound` 时立即调用 `stop_runtime` 清掉僵尸会话并轮换 `-e1` 新会话名，根治 182 轮空转。
+2. **临时 HTTP `403` 降级冷却 + `401` 二次复检 (`src/job_manager.py`)**：将 `403` 归为 `forbidden_transient`（清旧会话 + 3 分钟冷却后自动回归），彻底防止健康账号被误踢出抢卡池。
+3. **微切片三段式递进导演 & 放松 `Ref2VA` 过死姿态锁 (`src/job_manager.py`, `src/remote_worker.py`)**：新增 `_build_micro_act_action()` 对 12×5s 微幕自动注入 `Stage 1/3 Entry → Stage 2/3 Dynamic Peak → Stage 3/3 Flowing Transition` 递进引导并拉开 Seed 步长；`Ref2VA` 模板改为锁人/衣/景、释放身体姿态与运镜自然演进。
+4. **前端 UX 升级 (`src/static/index.html`, `src/static/app.js?v=27`)**：12 微幕按「第 X 大幕 (1/3 · 2/3 · 3/3)」分组展示；新增 `#promptLintWarn` 防雷同提示词实时体检；顶部旧后台黄条新增「一键安全退出以重启」按钮。
+
+### 验证结果
+- 单元测试：**38/38 PASS**（含新增 `test_overnight_audit_404_rotation_403_cooldown_and_micro_progression`）。
+- 静态检查与打包：`py_compile`、`node --check`、`export-portable.ps1` 全部 PASS。
+
+---
+
 ## 2026-12-02 · 挂机模式（Goal-Loop）与长视频四重一致性保障
 
 ### 变更摘要

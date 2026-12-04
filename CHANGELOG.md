@@ -2,6 +2,34 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.3.0] - 2026-12-04
+
+重磅功能与稳定性迭代：**0-CCU 免费 CPU 预热 5TB 缓存**、**0-CCU 无审查 4B AI 导演与 PW 四拍工作流**、**三关键帧桥接二创 (Remix)**、**Pro 热卡宽限续拍 (Warm-Lease)**、**工作台 UI/UX 全面重构** 与 **Windows `[WinError 5]` 多层韧性修复**。
+
+### Added
+- **⚡ 0-CCU 免费 CPU 预热 5TB Google Drive 缓存 (`--prewarm-drive-cache`, `POST /api/drive/prewarm`)**：
+  - 自动调度空闲 Free 账号纯 CPU（`0 CCU` 消耗）将目标 GPU/画质档位（如 A100 `20B Pruned` / `32B Q4` / `X2-Detail`、L4 `X2-Detail INT8`、T4 `14B + 4B TE`）全部缺失权重拉取并写入共享 Google Drive 后自动停机，彻底避免在付费 GPU 上空烧 CCU 下载模型。
+  - 校准全部 15 条 `DeepBeepMeep/MiniMax-H3` HuggingFace 仓库路径，并覆盖 `FL2VA` 与 `Ref2VA` 所需 VAE/骨干。
+- **🎬 0-CCU 免费 CPU 无审查 4B AI 导演 (`Qwen3-4B-Instruct-2507-abliterated`) & `PW` 四拍叙事工作流**：
+  - 支持在免费 CPU 上由 4B 导演模型将创意拆解为电影叙事 **4 拍递进动作（`PW`）** 与微切片递进提示词（`Stage 1/3 Entry → Stage 2/3 Dynamic Peak → Stage 3/3 Flowing Transition`），杜绝长镜头重复动作。
+  - 修复 `15s` 任务错误复制 4 幕、防雷同提示词实时体检（`#promptLintWarn`）与直观节拍时间轴 UI。
+- **🎭 三关键帧桥接换主角二创 (`Remix · FL2VA`)**：
+  - 支持上传参考视频自动抽取 3 张关键帧（`10% / 50% / 90%`），替换 1~3 张主角帧后通过 `image_start + image_end` 首尾帧桥接并重配原生立体声音画无缝拼接。
+- **🔥 Pro 完片后 3 分钟热卡宽限期 (`Warm-Lease`)**：
+  - Pro 正常出片后默认保留热机 `180s`（单调时钟看门狗到期自动停机止损），支持同账号同硬件一键续拍跳过冷启与下模型，或随时手动「立即释放热机止损」。
+- **🎨 桌面工作室 UI/UX 全面重构 (`app.js?v=30`)**：
+  - 精简侧边栏、新增剧本/导演/二创标签页工作台、优化大白话状态翻译与一键安全退出重启提示。
+
+### Changed & Fixed
+- **🛡️ Windows `[WinError 5] 拒绝访问。` 多层容错加固**：
+  - 在 `ColabBridgeAdapter._call` 为 `subprocess.run` 与只读/幂等 RPC 增加 Windows `PermissionError` / `WinError 5` / `WinError 32` 退避重试；在 `bridge_worker_cli.py` 运行期为 `storage.atomic_write_bytes` 与 Drive 下载替换注入重试保护。
+  - 将 `WinError 5/32`、`PermissionError`、`拒绝访问`、`RPC_PROCESS_ERROR` 纳入 `_is_failover_error`，云端轮询遇瞬间文件锁争用时原地重连而不丢弃热机；挂机重试改用渐进退避 `(2, 4, 6, 10, 15, 20, 30)` 秒。
+- **🔄 过夜挂机稳定性修复**：
+  - 修复 `404` 僵尸会话自动清理与 `session_epochs` 轮换（`-e1`）、`403` 临时 3 分钟冷却不误踢健康账号、`401` 二次复检防误踢，以及 `sync_drive_cache_upload` 瞬断重试与活跃 PID 领养。
+- 自动化测试扩展至 **64 项全通过**。
+
+---
+
 ## [0.2.0] - 2026-12-03
 
 重磅升级版本：**挂机模式（Goal-Loop）**、**Pro A100 (40GB/80GB) 与 Pro L4 非大内存方案 C 四档自适应引擎**、**长视频四重一致性保障** 与 **全链路实战鲁棒性加固**。

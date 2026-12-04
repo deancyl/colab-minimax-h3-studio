@@ -21,10 +21,11 @@ from PIL import Image
 
 try:
     from .bridge_adapter import BridgeAdapterError
-    from .remote_worker import DURATION_MAP, PRESET_MAP, TEMPLATES, guard_prompt_text
+    from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, guard_prompt_text, split_action_into_beats
     from .video_media import (
         convert_audio_to_wav32k,
         extract_best_tail_frame,
+        extract_bridge_keyframes,
         extract_last_frame,
         extract_mid_reference_frame,
         extract_preview_frames,
@@ -35,10 +36,11 @@ try:
     )
 except (ImportError, ValueError):
     from bridge_adapter import BridgeAdapterError
-    from remote_worker import DURATION_MAP, PRESET_MAP, TEMPLATES, guard_prompt_text
+    from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, guard_prompt_text, split_action_into_beats
     from video_media import (
         convert_audio_to_wav32k,
         extract_best_tail_frame,
+        extract_bridge_keyframes,
         extract_last_frame,
         extract_mid_reference_frame,
         extract_preview_frames,
@@ -78,6 +80,19 @@ def sanitize_filename(name: str, fallback: str = "file.bin") -> str:
     return cleaned
 
 
+def _atomic_replace_with_retry(src: Path, dst: Path, retries: int = 8, base_delay: float = 0.04) -> None:
+    delay = max(0.01, float(base_delay))
+    for attempt in range(max(1, int(retries))):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(0.5, delay * 1.5)
+
+
 def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
@@ -85,14 +100,7 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.flush()
-        for attempt in range(4):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if attempt >= 3:
-                    raise
-                time.sleep(0.025)
+        _atomic_replace_with_retry(tmp, path)
     finally:
         with contextlib.suppress(OSError):
             if tmp.exists():
@@ -175,6 +183,8 @@ def _is_failover_error(err_text: str, code: str = "") -> bool:
         "connection reset", "remotedisconnected", "broken pipe", "httpsconnectionpool",
         "connectionerror", "chunkedencodingerror", "protocolerror", "incompleteread",
         "no space left", "localentrynotfounderror", "hf_hub", "killed",
+        "winerror 5", "winerror 32", "permissionerror", "permission denied",
+        "拒绝访问", "另一个程序正在使用此文件", "rpc_process_error",
     )
     return any(m in low or m in c.lower() for m in markers)
 
@@ -208,9 +218,11 @@ def _classify_acquire_error(err_text: str, code: str = "") -> str:
         return "fatal"
     low = (err_text or "").lower()
     if c in {"NEED_AUTH", "ACCOUNT_NOT_FOUND"} or any(
-        m in low for m in ("401", "403", "invalid_grant", "unauthorized", "need_auth", "re-authenticate")
+        m in low for m in ("401", "invalid_grant", "unauthorized", "need_auth", "re-authenticate", "token expired")
     ):
         return "auth"
+    if "403" in low or "forbidden" in low:
+        return "forbidden_transient"
     if c == "TOO_MANY_ASSIGNMENTS" or "412" in low or "too many" in low or "toomanyassignments" in low:
         return "too_many"
     if c == "QUOTA_EXCEEDED" or any(
@@ -220,6 +232,69 @@ def _classify_acquire_error(err_text: str, code: str = "") -> str:
     if _is_failover_error(err_text, code):
         return "transient"
     return "fatal"
+
+
+def _summarize_acquire_error(err_text: str, limit: int = 96) -> str:
+    text = " ".join(str(err_text or "").split())
+    if not text:
+        return "503"
+    if len(text) <= limit:
+        return text
+    if ": " in text:
+        head, tail = text.rsplit(": ", 1)
+        tail = tail.strip()
+        if tail and len(tail) + 6 < limit:
+            prefix_len = max(16, limit - len(tail) - 5)
+            return f"{head[:prefix_len]}... : {tail}"
+    return f"{text[:max(16, limit - 3)]}..."
+
+
+def _build_micro_act_action(
+    prompts_list: Sequence[str],
+    act_idx_1based: int,
+    total_acts: int,
+) -> Tuple[str, int, int, int]:
+    """Map micro-act index to (progressive_action_text, macro_act_1based, sub_idx_1based, sub_total).
+
+    When 4 macro acts are sliced into 12x5s micro-acts, injects 3-stage progression cues so
+    consecutive 5s clips evolve smoothly instead of repeating the same static phrase 3 times.
+    """
+    plist = [str(p or "").strip() for p in (prompts_list or []) if str(p or "").strip()] or ["自然流畅地完成表演动作"]
+    n_macro = len(plist)
+    tot = max(1, int(total_acts))
+    idx0 = max(0, min(tot - 1, int(act_idx_1based) - 1))
+    if tot <= n_macro:
+        macro_idx = min(idx0, n_macro - 1)
+        return plist[macro_idx], macro_idx + 1, 1, 1
+
+    macro_idx = min(n_macro - 1, (idx0 * n_macro) // tot)
+    base_action = plist[macro_idx]
+    group_indices = [k for k in range(tot) if min(n_macro - 1, (k * n_macro) // tot) == macro_idx]
+    sub_total = max(1, len(group_indices))
+    sub_idx = (group_indices.index(idx0) + 1) if idx0 in group_indices else 1
+    if sub_total <= 1:
+        return base_action, macro_idx + 1, 1, 1
+    has_explicit_beats = (
+        "||" in base_action
+        or "\n" in base_action
+        or bool(re.search(r"\[\s*(?:拍\s*\d+|beat\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]", base_action, re.IGNORECASE))
+    )
+    if has_explicit_beats:
+        beats = split_action_into_beats(base_action, sub_total)
+        return beats[min(len(beats) - 1, sub_idx - 1)], macro_idx + 1, sub_idx, sub_total
+    if sub_idx == 1:
+        cue = f"[Stage 1/{sub_total} - Entry] Smoothly initiate the movement from the previous pose: {base_action}"
+    elif sub_idx >= sub_total:
+        cue = f"[Stage {sub_idx}/{sub_total} - Flowing Transition] Complete the gesture gracefully with natural posture progression and prepare a smooth lead-in to the next beat: {base_action}"
+    else:
+        mid_stages = (
+            ("Action Progression", "Develop the motion with fluid body weight shift and subtle camera tracking"),
+            ("Dynamic Peak", "Amplify the gesture into an expressive mid-shot climax with lively movement"),
+            ("Expressive Follow-Through", "Sustain kinetic momentum with natural secondary motion and framing shift"),
+        )
+        stage_label, stage_desc = mid_stages[(sub_idx - 2) % len(mid_stages)]
+        cue = f"[Stage {sub_idx}/{sub_total} - {stage_label}] {stage_desc}: {base_action}"
+    return cue, macro_idx + 1, sub_idx, sub_total
 
 
 class H3JobManager:
@@ -234,6 +309,7 @@ class H3JobManager:
         heartbeat_interval_sec: float = 150.0,
         free_wait_keepalive_max_sec: float = 2700.0,
         pro_audition_idle_stop_sec: float = 180.0,
+        pro_post_idle_stop_sec: float = 180.0,
         t4_retry_schedule_sec: Optional[Sequence[float]] = None,
         t4_stagger_sec: float = 1.5,
         t4_quota_cooldown_sec: float = 600.0,
@@ -244,7 +320,7 @@ class H3JobManager:
         remote_worker_path: Optional[Path] = None,
         drive_quota_projects: Optional[Dict[str, str]] = None,
         on_quota_projects_updated: Optional[Callable[[Dict[str, str]], None]] = None,
-        drive_cache_preferred: str = "",
+        drive_cache_preferred: str = "auto",
         on_drive_account_resolved: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.adapter = adapter
@@ -254,6 +330,7 @@ class H3JobManager:
         self.heartbeat_interval_sec = max(0.05, float(heartbeat_interval_sec))
         self.free_wait_keepalive_max_sec = max(0.2, float(free_wait_keepalive_max_sec))
         self.pro_audition_idle_stop_sec = max(0.2, float(pro_audition_idle_stop_sec))
+        self.pro_post_idle_stop_sec = max(0.0, float(pro_post_idle_stop_sec))
         self.t4_retry_schedule_sec = tuple(float(x) for x in (t4_retry_schedule_sec or (4.0, 6.0, 9.0, 12.0)))
         self.t4_stagger_sec = max(0.0, float(t4_stagger_sec))
         self.t4_quota_cooldown_sec = max(0.05, float(t4_quota_cooldown_sec))
@@ -275,6 +352,7 @@ class H3JobManager:
             )
         )
         self.drive_upload_poll_sec = max(0.02, float(drive_upload_poll_sec))
+        self.goal_retry_delays_sec = (2.0, 4.0, 6.0, 10.0, 15.0, 20.0, 30.0)
         self.remote_worker_path = (
             Path(remote_worker_path).resolve()
             if remote_worker_path
@@ -282,7 +360,7 @@ class H3JobManager:
         )
         self._drive_quota_projects: Dict[str, str] = dict(drive_quota_projects or {})
         self._on_quota_projects_updated = on_quota_projects_updated
-        self._drive_cache_preferred: str = str(drive_cache_preferred or "").strip()
+        self._drive_cache_preferred: str = str(drive_cache_preferred or "auto").strip() or "auto"
         self._on_drive_account_resolved = on_drive_account_resolved
 
         self._lock = threading.RLock()
@@ -293,6 +371,9 @@ class H3JobManager:
         self._watcher_gens: Dict[str, int] = {}
         self._worker_threads: Dict[str, threading.Thread] = {}
         self._watcher_threads: Dict[str, threading.Thread] = {}
+        self._warm_lease_stops: Dict[str, threading.Event] = {}
+        self._warm_lease_gens: Dict[str, int] = {}
+        self._warm_lease_threads: Dict[str, threading.Thread] = {}
         self._shutting_down = False
         self._load_existing_jobs()
 
@@ -320,6 +401,12 @@ class H3JobManager:
                     data["status_text"] = "检测到上次挂机任务因重启/断电中断，已就绪自动断点续拍"
                 else:
                     data["status_text"] = "检测到上次任务中断，点击恢复可从断点续拍"
+                atomic_write_json(jf, data)
+            wl = data.get("warm_lease")
+            if isinstance(wl, dict) and wl.get("active"):
+                wl["active"] = False
+                wl["remaining_sec"] = 0
+                data["active_runtime"] = None
                 atomic_write_json(jf, data)
             self._jobs[jid] = data
 
@@ -385,7 +472,9 @@ class H3JobManager:
         check_remote: bool = True,
         exclude_job_id: str = "",
         include_any_active_job: bool = True,
+        exclude_sessions: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> List[Dict[str, Any]]:
+        excluded_sess_set = {(str(a), str(s)) for a, s in (exclude_sessions or []) if a and s}
         """Detect active local jobs (account-overlapping or global) and blocking remote runtimes."""
         target_set = {str(a).strip() for a in accounts if str(a).strip()}
         if not target_set:
@@ -459,6 +548,8 @@ class H3JobManager:
                 for a_name, rts in remote_by_acc.items():
                     for item in rts:
                         sess = str(item.get("session_name") or "")
+                        if (a_name, sess) in excluded_sess_set:
+                            continue
                         managed = bool(sess and item.get("managed", True))
                         key = ("remote", a_name, sess)
                         if any(c["account"] == a_name and c.get("session_name") == sess and sess for c in conflicts):
@@ -592,6 +683,11 @@ class H3JobManager:
         goal_min_ccu_guard: float = 15.0,
         user_ref: Optional[Tuple[str, bytes]] = None,
         user_bgm: Optional[Tuple[str, bytes]] = None,
+        reuse_warm_job_id: str = "",
+        job_type: str = "standard",
+        remix_staging_id: str = "",
+        remix_frames: Optional[Sequence[Optional[Tuple[str, bytes]]]] = None,
+        pacing_mode: str = "narrative",
     ) -> Dict[str, Any]:
         validated = validate_mode_and_accounts(
             mode=mode,
@@ -618,23 +714,51 @@ class H3JobManager:
         if not scene_clean:
             raise ValueError("请填写「主角与固定场景」，或先套用一个示例模板。")
 
-        raw_acts = [str(a or "").strip() for a in acts]
-        norm_acts: List[str] = []
-        last_valid = (raw_acts[0] if raw_acts and raw_acts[0] else "自然流畅地完成表演动作")
-        for idx in range(4):
-            val = raw_acts[idx] if idx < len(raw_acts) and raw_acts[idx] else ""
-            if val:
-                last_valid = val
-            norm_acts.append(last_valid)
+        pacing_clean = (pacing_mode or "narrative").strip().lower()
+        if pacing_clean not in PACING_MODES:
+            pacing_clean = "narrative"
+        dur_cfg = DURATION_MAP[dur_key]
+        plan_acts, plan_frames, is_micro_720p = self._resolve_act_plan(
+            validated["mode"], preset_key, dur_cfg, pacing_mode=pacing_clean
+        )
+
+        raw_acts = [str(a or "").strip() for a in (acts or [])][:12]
+        non_empty_indices = [i for i, v in enumerate(raw_acts) if v]
+        if not non_empty_indices:
+            norm_acts: List[str] = ["自然流畅地完成表演动作"]
+        else:
+            # Preserve exact user-entered acts up to the last non-empty entry (trimming trailing blanks)
+            # without cloning act_1 into unfilled slots; runtime _build_micro_act_action handles progression.
+            last_non_empty = min(12, non_empty_indices[-1] + 1)
+            norm_acts = raw_acts[:last_non_empty]
+
+        job_type_clean = (job_type or "standard").strip().lower()
+        if job_type_clean not in {"standard", "remix"}:
+            job_type_clean = "standard"
+        is_remix = job_type_clean == "remix"
 
         has_ref = bool(user_ref and user_ref[1])
-        if skip_audition and not has_ref:
+        if (not is_remix) and skip_audition and not has_ref:
             raise ValueError("仅当上传了「主角定妆图」时才可跳过 5 秒试镜直接连拍。")
+
+        warm_match = self._find_warm_pro_lease_for_job(
+            mode=validated["mode"],
+            accounts=validated["accounts"],
+            gpu=validated["gpu"],
+            high_mem=validated["high_mem"],
+            reuse_warm_job_id=reuse_warm_job_id,
+        )
+        exclude_warm_sess = (
+            [(str(warm_match[1]["account"]), str(warm_match[1]["session_name"]))]
+            if warm_match
+            else []
+        )
 
         conflicts = self.find_account_conflicts(
             validated["accounts"],
             check_remote=True,
             include_any_active_job=True,
+            exclude_sessions=exclude_warm_sess,
         )
         handoff_rt: Optional[Dict[str, Any]] = None
         if conflicts:
@@ -671,10 +795,6 @@ class H3JobManager:
                 )
                 raise AccountConflictError(msg, conflicts=conflicts)
 
-        dur_cfg = DURATION_MAP[dur_key]
-        plan_acts, plan_frames, is_micro_720p = self._resolve_act_plan(
-            validated["mode"], preset_key, dur_cfg
-        )
         job_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         job_dir = self.jobs_dir / job_id
         for sub in ("input", "audition", "acts", "acts_previews", "output", "live"):
@@ -682,7 +802,38 @@ class H3JobManager:
 
         user_ref_path = ""
         anchor_ref_path = ""
-        if user_ref and user_ref[1]:
+        remix_keyframe_paths: List[str] = []
+        if is_remix:
+            resolved_kfs: List[Path] = []
+            raw_rframes = list(remix_frames or [])
+            staging_root = (self.jobs_dir / "_remix_staging" / sanitize_filename(remix_staging_id, fallback="")).resolve() if remix_staging_id else None
+            staging_base = (self.jobs_dir / "_remix_staging").resolve()
+            if staging_root is not None and not staging_root.is_relative_to(staging_base):
+                staging_root = None
+            slot_count = max(3, len(raw_rframes))
+            for slot_idx in range(1, slot_count + 1):
+                up_item = raw_rframes[slot_idx - 1] if (slot_idx - 1) < len(raw_rframes) else None
+                dst_png = job_dir / "input" / f"remix_kf_{slot_idx}.png"
+                if up_item and up_item[1]:
+                    raw_dst = job_dir / "input" / f"remix_kf_{slot_idx}_raw_{sanitize_filename(up_item[0], fallback='frame.png')}"
+                    raw_dst.write_bytes(up_item[1])
+                    self._normalize_image_to_png(raw_dst, dst_png)
+                    resolved_kfs.append(dst_png)
+                elif staging_root is not None and (staging_root / f"bridge_kf_{slot_idx}.png").is_file():
+                    self._normalize_image_to_png(staging_root / f"bridge_kf_{slot_idx}.png", dst_png)
+                    resolved_kfs.append(dst_png)
+            if len(resolved_kfs) < 2:
+                raise ValueError("Remix 模式至少需要 2 张关键帧（请先提取原视频关键帧或上传 2~3 张关键帧）。")
+            remix_keyframe_paths = [str(p) for p in resolved_kfs]
+            anc_dst = job_dir / "input" / "anchor_ref.png"
+            shutil.copy2(resolved_kfs[0], anc_dst)
+            anchor_ref_path = str(anc_dst)
+            user_ref_path = str(resolved_kfs[0])
+            skip_audition = True
+            plan_acts = len(resolved_kfs) - 1
+            plan_frames = 124
+            is_micro_720p = False
+        elif user_ref and user_ref[1]:
             ref_name = sanitize_filename(user_ref[0], fallback="user_ref.png")
             ref_dst = job_dir / "input" / ref_name
             ref_dst.write_bytes(user_ref[1])
@@ -691,6 +842,11 @@ class H3JobManager:
                 anc_dst = job_dir / "input" / "anchor_ref.png"
                 self._normalize_image_to_png(ref_dst, anc_dst)
                 anchor_ref_path = str(anc_dst)
+
+        if handoff_rt is None and warm_match is not None:
+            claimed = self._claim_warm_pro_lease(warm_match[0], job_id)
+            if claimed is not None:
+                handoff_rt = claimed
 
         bgm_wav_path = ""
         if user_bgm and user_bgm[1]:
@@ -704,18 +860,21 @@ class H3JobManager:
         _, hit_warn = guard_prompt_text(scene_clean + " " + " ".join(norm_acts))
         safe_title = sanitize_filename(title or f"h3_{dur_key}s", fallback=f"h3_{dur_key}s")
         start_phase = "production" if skip_audition else "audition"
-        act_items = [
-            {
+        act_items = []
+        for i in range(1, plan_acts + 1):
+            _, m_idx, s_idx, s_tot = _build_micro_act_action(norm_acts, i, plan_acts)
+            act_items.append({
                 "act_index": i,
+                "macro_act_index": m_idx,
+                "sub_act_index": s_idx,
+                "sub_act_total": s_tot,
                 "status": "pending",
                 "account": "",
                 "duration_sec": 0.0,
                 "mp4_path": "",
                 "previews": [],
                 "message": "等待排期",
-            }
-            for i in range(1, plan_acts + 1)
-        ]
+            })
 
         _preset_cfg = PRESET_MAP[preset_key]
         _gpu_up = str(validated["gpu"]).upper()
@@ -730,6 +889,8 @@ class H3JobManager:
 
         job: Dict[str, Any] = {
             "job_id": job_id,
+            "job_type": job_type_clean,
+            "remix_keyframes": remix_keyframe_paths,
             "title": safe_title,
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -747,6 +908,7 @@ class H3JobManager:
             "gpu": validated["gpu"],
             "high_mem": validated["high_mem"],
             "duration_sec": dur_cfg["seconds"],
+            "pacing_mode": pacing_clean,
             "num_acts": plan_acts,
             "frames_per_act": plan_frames,
             "micro_720p_sliced": is_micro_720p,
@@ -775,7 +937,12 @@ class H3JobManager:
             "acts": act_items,
             "final_output": {"filename": "", "path": "", "url": "", "duration_sec": 0.0, "bytes": 0},
             "active_runtime": handoff_rt,
-            "touched_pro_sessions": [],
+            "touched_pro_sessions": (
+                [{"account": str(handoff_rt["account"]), "session_name": str(handoff_rt["session_name"])}]
+                if (isinstance(handoff_rt, dict) and handoff_rt.get("mode") == "pro" and handoff_rt.get("account") and handoff_rt.get("session_name"))
+                else []
+            ),
+            "warm_lease": {"active": False, "account": "", "session_name": "", "gpu": "", "high_mem": False, "expires_at": 0.0, "remaining_sec": 0},
             "keepalive": {"active": False, "count": 0, "last_at": ""},
             "pro_countdown_sec": 0,
             "wait_policy": policy_clean,
@@ -809,7 +976,13 @@ class H3JobManager:
                 f"🛡️ Free T4 防超时保护已启用：自动拆分为 {plan_acts} 段 × 5 秒短幕（每段约 {per_act_hint} 即落盘并同步网盘断点）。",
             )
         if handoff_rt:
-            self._log(job_id, f"🔄 已打断前序任务并接管账号 {handoff_rt['account']} 的热 T4 实例（{handoff_rt['session_name']}），免重新排卡直连。")
+            if handoff_rt.get("reused_from_job_id"):
+                self._log(
+                    job_id,
+                    f"🔥 已接管前序 Pro 任务 {handoff_rt['reused_from_job_id']} 的热机（{handoff_rt['account']} / {handoff_rt['session_name']}），跳过冷启动与模型下载！",
+                )
+            else:
+                self._log(job_id, f"🔄 已打断前序任务并接管账号 {handoff_rt['account']} 的热 T4 实例（{handoff_rt['session_name']}），免重新排卡直连。")
         self._launch_phase_thread(job_id, start_phase)
         return self.get_job(job_id) or job
 
@@ -820,7 +993,7 @@ class H3JobManager:
         try:
             with Image.open(src) as img:
                 img.convert("RGB").save(tmp, format="PNG")
-            os.replace(tmp, dst)
+            _atomic_replace_with_retry(tmp, dst)
         finally:
             with contextlib.suppress(OSError):
                 if tmp.exists():
@@ -977,30 +1150,174 @@ class H3JobManager:
         self._launch_phase_thread(job_id, "production")
         return self.get_job(job_id) or {}
 
+    def _stop_pro_warm_lease_watcher(self, job_id: str) -> None:
+        with self._lock:
+            self._warm_lease_gens[job_id] = self._warm_lease_gens.get(job_id, 0) + 1
+            ev = self._warm_lease_stops.pop(job_id, None)
+            if ev is not None:
+                ev.set()
+
+    def _start_pro_warm_lease_watcher(self, job_id: str) -> None:
+        self._stop_pro_warm_lease_watcher(job_id)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            wl = job.get("warm_lease") if isinstance(job, dict) else None
+            if not job or not isinstance(wl, dict) or not wl.get("active"):
+                return
+            acct = str(wl.get("account") or "")
+            sess = str(wl.get("session_name") or "")
+            if not acct or not sess:
+                return
+            gen = self._warm_lease_gens.get(job_id, 0) + 1
+            self._warm_lease_gens[job_id] = gen
+            stop_ev = threading.Event()
+            self._warm_lease_stops[job_id] = stop_ev
+            grace_sec = max(0.05, float(self.pro_post_idle_stop_sec))
+
+        def _watch_warm_lease() -> None:
+            deadline = time.monotonic() + grace_sec
+            while not self._shutting_down:
+                rem = max(0.0, deadline - time.monotonic())
+                with self._lock:
+                    if self._warm_lease_gens.get(job_id) != gen:
+                        return
+                    j = self._jobs.get(job_id)
+                    if not j or not isinstance(j.get("warm_lease"), dict) or not j["warm_lease"].get("active"):
+                        return
+                    j["warm_lease"]["remaining_sec"] = int(round(rem))
+                    self._save_job_locked(j)
+                if rem <= 0.0:
+                    break
+                step = min(0.2, rem) if grace_sec <= 5.0 else (min(1.0, rem) if grace_sec <= 15.0 else min(5.0, rem))
+                if stop_ev.wait(step):
+                    return
+            with self._lock:
+                if self._warm_lease_gens.get(job_id) != gen:
+                    return
+                j = self._jobs.get(job_id)
+                if not j or not isinstance(j.get("warm_lease"), dict) or not j["warm_lease"].get("active"):
+                    return
+            self._stop_all_pro_sessions_for_job(job_id)
+            self._log(job_id, f"⏱️ Pro 热机宽限期（{int(round(grace_sec))}s）已到期，已自动停机止损（{acct} / {sess}）。")
+
+        th = threading.Thread(target=_watch_warm_lease, name=f"h3-warm-lease-{job_id}", daemon=True)
+        with self._lock:
+            self._warm_lease_threads[job_id] = th
+        th.start()
+
+    def _find_warm_pro_lease_for_job(
+        self,
+        *,
+        mode: str,
+        accounts: Sequence[str],
+        gpu: str,
+        high_mem: bool,
+        reuse_warm_job_id: str = "",
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        if str(mode).lower() != "pro":
+            return None
+        acct_set = {str(a).strip() for a in accounts if str(a).strip()}
+        gpu_up = str(gpu or "").strip().upper()
+        want_hm = bool(high_mem)
+        now_ts = time.time()
+
+        def _matches(j: Dict[str, Any]) -> bool:
+            if j.get("state") != "completed" or str(j.get("mode") or "").lower() != "pro":
+                return False
+            wl = j.get("warm_lease")
+            if not isinstance(wl, dict) or not wl.get("active"):
+                return False
+            if float(wl.get("expires_at") or 0.0) <= now_ts and int(wl.get("remaining_sec") or 0) <= 0:
+                return False
+            if str(wl.get("account") or "") not in acct_set:
+                return False
+            if str(wl.get("gpu") or "").upper() != gpu_up:
+                return False
+            if bool(wl.get("high_mem", False)) != want_hm:
+                return False
+            return bool(wl.get("session_name"))
+
+        with self._lock:
+            if reuse_warm_job_id:
+                j_pref = self._jobs.get(str(reuse_warm_job_id).strip())
+                if j_pref and _matches(j_pref):
+                    return str(j_pref["job_id"]), dict(j_pref["warm_lease"])
+            cands = [
+                (str(j["job_id"]), dict(j["warm_lease"]))
+                for j in self._jobs.values()
+                if _matches(j)
+            ]
+        if not cands:
+            return None
+        cands.sort(key=lambda item: float(item[1].get("expires_at") or 0.0), reverse=True)
+        return cands[0]
+
+    def _claim_warm_pro_lease(self, donor_job_id: str, new_job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            donor = self._jobs.get(donor_job_id)
+            if not donor or not isinstance(donor.get("warm_lease"), dict) or not donor["warm_lease"].get("active"):
+                return None
+            wl = donor["warm_lease"]
+            acct = str(wl.get("account") or "")
+            sess = str(wl.get("session_name") or "")
+            gpu = str(wl.get("gpu") or donor.get("gpu") or "")
+            hm = bool(wl.get("high_mem", donor.get("high_mem", False)))
+            if not acct or not sess:
+                return None
+            self._stop_pro_warm_lease_watcher(donor_job_id)
+            wl["active"] = False
+            wl["remaining_sec"] = 0
+            wl["handed_off_to"] = new_job_id
+            donor["active_runtime"] = None
+            donor["touched_pro_sessions"] = []
+            self._save_job_locked(donor)
+        self._log(donor_job_id, f"🔥 热机已无损移交给新任务 {new_job_id}（{acct} / {sess}）。")
+        return {
+            "account": acct,
+            "session_name": sess,
+            "mode": "pro",
+            "gpu": gpu,
+            "high_mem": hm,
+            "reused_from_job_id": donor_job_id,
+        }
+
     def release_job_runtime(self, job_id: str) -> Dict[str, Any]:
         self._stop_anchor_watcher(job_id)
+        self._stop_pro_warm_lease_watcher(job_id)
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 raise KeyError(f"任务不存在: {job_id}")
             rt = job.get("active_runtime")
+            wl = job.get("warm_lease") if isinstance(job.get("warm_lease"), dict) else None
+            targets: List[Dict[str, Any]] = []
+            if isinstance(rt, dict) and rt.get("account") and rt.get("session_name"):
+                targets.append({"account": str(rt["account"]), "session_name": str(rt["session_name"])})
+            if wl and wl.get("active") and wl.get("account") and wl.get("session_name"):
+                pair = {"account": str(wl["account"]), "session_name": str(wl["session_name"])}
+                if pair not in targets:
+                    targets.append(pair)
         stopped = []
-        if isinstance(rt, dict) and rt.get("account") and rt.get("session_name"):
+        for target in targets:
             try:
                 self.adapter.stop_runtime(
-                    account=str(rt["account"]),
-                    session_name=str(rt["session_name"]),
+                    account=str(target["account"]),
+                    session_name=str(target["session_name"]),
                     stop_all_for_account=False,
                 )
-                stopped.append(rt)
-                self._log(job_id, f"🛑 已手动释放运行时：{rt['account']} / {rt['session_name']}")
+                stopped.append(target)
+                self._log(job_id, f"🛑 已手动释放运行时：{target['account']} / {target['session_name']}")
             except Exception as exc:
                 self._log(job_id, f"⚠️ 释放运行时失败：{exc}")
         with self._lock:
             j = self._jobs.get(job_id)
             if j is not None:
                 j["active_runtime"] = None
+                j["touched_pro_sessions"] = []
                 j["pro_countdown_sec"] = 0
+                if isinstance(j.get("warm_lease"), dict):
+                    j["warm_lease"]["active"] = False
+                    j["warm_lease"]["remaining_sec"] = 0
                 self._save_job_locked(j)
         return {"ok": True, "stopped": stopped}
 
@@ -1059,11 +1376,21 @@ class H3JobManager:
             return True
 
     @staticmethod
-    def _resolve_act_plan(mode: str, preset_key: str, dur_cfg: Dict[str, Any]) -> Tuple[int, int, bool]:
-        """Slice Free T4 heavy presets (quality 720p / quality_480p 8-step+2xSR, >5s) into 5s (124f) micro-acts to avoid 60m VM recycle."""
+    def _resolve_act_plan(
+        mode: str,
+        preset_key: str,
+        dur_cfg: Dict[str, Any],
+        pacing_mode: str = "narrative",
+    ) -> Tuple[int, int, bool]:
+        """Resolve (num_acts, frames_per_act, is_micro_720p) with pacing_mode support and Free T4 5s micro-act protection."""
         secs = int(dur_cfg["seconds"])
         if mode == "free" and preset_key in {"quality", "quality_480p"} and secs > 5:
             return max(1, secs // 5), 124, True
+        pm_key = (pacing_mode or "narrative").strip().lower()
+        pm_cfg = PACING_MODES.get(pm_key) or PACING_MODES["narrative"]
+        plan = (pm_cfg.get("plans") or {}).get(str(secs))
+        if isinstance(plan, dict):
+            return int(plan["acts"]), int(plan["frames_per_act"]), False
         return int(dur_cfg["acts"]), int(dur_cfg["frames_per_act"]), False
 
     def resume_job(
@@ -1244,14 +1571,7 @@ class H3JobManager:
         tmp = live_dir / f".live_preview.{uuid.uuid4().hex[:6]}.tmp"
         try:
             tmp.write_bytes(raw_bytes)
-            for attempt in range(4):
-                try:
-                    os.replace(tmp, dst)
-                    break
-                except PermissionError:
-                    if attempt >= 3:
-                        raise
-                    time.sleep(0.025)
+            _atomic_replace_with_retry(tmp, dst)
         finally:
             with contextlib.suppress(OSError):
                 if tmp.exists():
@@ -1404,12 +1724,16 @@ class H3JobManager:
                 self._log(job_id, f"🛡️ Pro 运行时已安全释放：{acct} / {sess}")
             except Exception as exc:
                 self._log(job_id, f"⚠️ 释放 Pro 运行时失败 ({acct}): {exc}")
+        self._stop_pro_warm_lease_watcher(job_id)
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
                 job["active_runtime"] = None
                 job["touched_pro_sessions"] = []
                 job["pro_countdown_sec"] = 0
+                if isinstance(job.get("warm_lease"), dict):
+                    job["warm_lease"]["active"] = False
+                    job["warm_lease"]["remaining_sec"] = 0
                 self._save_job_locked(job)
 
     def set_drive_cache_preferred(self, account: str) -> None:
@@ -1603,6 +1927,7 @@ class H3JobManager:
             "mode": job.get("mode"),
             "gpu": job.get("gpu"),
             "duration_sec": job.get("duration_sec"),
+            "pacing_mode": job.get("pacing_mode", "narrative"),
             "num_acts": job.get("num_acts"),
             "frames_per_act": job.get("frames_per_act"),
             "preset_key": job.get("preset_key"),
@@ -1752,10 +2077,11 @@ class H3JobManager:
         cache_account: str,
         local_scratch_dir: Path,
         cancel_ev: threading.Event,
-    ) -> None:
+    ) -> bool:
         """Mint a fresh token after output.mp4 is safely saved locally, and upload new/updated ckpts & L2 clip to Drive."""
         if cancel_ev.is_set() or self._shutting_down or not hasattr(self.adapter, "prepare_drive_cache"):
-            return
+            return False
+        is_prewarm = str(step_tag or "").strip().lower() == "prewarm"
         remote_up_rel = f"{remote_base}/.drive_upload_auth.json"
         remote_auth_abs, drive_acct = self._prepare_ephemeral_drive_auth(
             job_id=job_id,
@@ -1768,25 +2094,81 @@ class H3JobManager:
             step_tag=step_tag,
         )
         if not remote_auth_abs:
-            return
+            return False
         with self._lock:
             j_st = self._jobs.get(job_id)
             if j_st:
-                j_st["status_text"] = f"☁️ [{acct}] 正在备份 {step_tag}.mp4 与新模型至 Google Drive ({drive_acct})..."
+                if is_prewarm:
+                    j_st["status_text"] = f"☁️ [{acct}] 正在同步预热模型权重至 Google Drive ({drive_acct})..."
+                else:
+                    j_st["status_text"] = f"☁️ [{acct}] 正在备份 {step_tag}.mp4 与新模型至 Google Drive ({drive_acct})..."
                 self._save_job_locked(j_st)
-        self._log(job_id, f"☁️ 正在检查并回写新模型与断点产物至 Google Drive（{drive_acct}）...")
-        remote_out_abs = f"/{remote_base}/output.mp4"
+        if is_prewarm:
+            self._log(job_id, f"☁️ 正在将预热拉取的模型权重同步至 Google Drive（{drive_acct}）...")
+        else:
+            self._log(job_id, f"☁️ 正在检查并回写新模型与断点产物至 Google Drive（{drive_acct}）...")
+        remote_out_abs = "" if is_prewarm else f"/{remote_base}/output.mp4"
         remote_status_abs = f"/{remote_base}/drive_upload_status.json"
         remote_log_abs = f"/{remote_base}/drive_upload.log"
+        remote_pid_abs = "/content/h3_jobs/drive_upload.pid"
         launch_code = (
-            "import pathlib, subprocess\n"
+            "import json, os, pathlib, subprocess\n"
             f"st_p = pathlib.Path({remote_status_abs!r})\n"
-            "st_p.unlink(missing_ok=True)\n"
-            f"log_f = open({remote_log_abs!r}, 'w', encoding='utf-8')\n"
-            f"proc = subprocess.Popen(['/usr/bin/python3', '-u', '/content/h3_bin/remote_worker.py', "
+            f"pid_p = pathlib.Path({remote_pid_abs!r})\n"
+            "adopted_pid = 0\n"
+            f"adopted_status = {remote_status_abs!r}\n"
+            "if pid_p.is_file():\n"
+            "    old_pid = 0\n"
+            "    try:\n"
+            "        raw_pid = pid_p.read_text(encoding='utf-8').strip()\n"
+            "        if raw_pid.startswith('{'):\n"
+            "            meta = json.loads(raw_pid)\n"
+            "            old_pid = int(meta.get('pid') or 0)\n"
+            "            if meta.get('status_path'):\n"
+            "                adopted_status = str(meta['status_path'])\n"
+            "        elif raw_pid:\n"
+            "            old_pid = int(raw_pid)\n"
+            "    except Exception:\n"
+            "        old_pid = 0\n"
+            "    if old_pid > 0:\n"
+            "        alive_old = False\n"
+            "        try:\n"
+            "            os.kill(old_pid, 0)\n"
+            "            alive_old = True\n"
+            "        except OSError:\n"
+            "            alive_old = False\n"
+            "        if alive_old:\n"
+            "            sp = pathlib.Path(f'/proc/{old_pid}/stat')\n"
+            "            if sp.is_file():\n"
+            "                try:\n"
+            "                    parts = sp.read_text(encoding='utf-8', errors='ignore').rsplit(')', 1)[-1].split()\n"
+            "                    if parts and parts[0] == 'Z':\n"
+            "                        alive_old = False\n"
+            "                except Exception:\n"
+            "                    pass\n"
+            "        if alive_old:\n"
+            "            cp = pathlib.Path(f'/proc/{old_pid}/cmdline')\n"
+            "            if cp.is_file():\n"
+            "                try:\n"
+            "                    cmd_txt = cp.read_bytes().decode('utf-8', errors='ignore')\n"
+            "                    if '--sync-drive-upload' not in cmd_txt:\n"
+            "                        alive_old = False\n"
+            "                except Exception:\n"
+            "                    alive_old = False\n"
+            "        if alive_old:\n"
+            "            adopted_pid = old_pid\n"
+            "if adopted_pid > 0:\n"
+            "    print(f'ADOPTED:{adopted_pid}:{adopted_status}')\n"
+            "else:\n"
+            "    pid_p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    st_p.unlink(missing_ok=True)\n"
+            "    pid_p.unlink(missing_ok=True)\n"
+            f"    log_f = open({remote_log_abs!r}, 'w', encoding='utf-8')\n"
+            f"    proc = subprocess.Popen(['/usr/bin/python3', '-u', '/content/h3_bin/remote_worker.py', "
             f"'--sync-drive-upload', '--drive-auth', {remote_auth_abs!r}, '--job-output', {remote_out_abs!r}, "
             f"'--status', {remote_status_abs!r}], stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)\n"
-            "print(f'LAUNCHED:{proc.pid}')\n"
+            f"    pid_p.write_text(json.dumps({{'pid': proc.pid, 'status_path': {remote_status_abs!r}}}), encoding='utf-8')\n"
+            "    print(f'LAUNCHED:{proc.pid}')\n"
         )
         try:
             launch_res = self.adapter.exec_code(
@@ -1799,9 +2181,18 @@ class H3JobManager:
             launch_out = str((launch_res or {}).get("stdout") or "").strip()
             info: Dict[str, Any] = {}
             pid = 0
+            poll_status_abs = remote_status_abs
             if launch_out:
                 last_line = launch_out.splitlines()[-1].strip()
-                if last_line.startswith("LAUNCHED:"):
+                if last_line.startswith("ADOPTED:"):
+                    parts = last_line.split(":", 2)
+                    with contextlib.suppress(ValueError):
+                        pid = int(parts[1].strip())
+                    if len(parts) >= 3 and parts[2].strip():
+                        poll_status_abs = parts[2].strip()
+                    if pid > 0:
+                        self._log(job_id, f"♻️ 检测到同会话已有活跃的 Drive 缓存上传进程（PID={pid}），直接复用并继续轮询进度...")
+                elif last_line.startswith("LAUNCHED:"):
                     with contextlib.suppress(ValueError):
                         pid = int(last_line.split(":", 1)[1].strip())
                 else:
@@ -1813,9 +2204,17 @@ class H3JobManager:
             if not info and pid > 0:
                 poll_code = (
                     "import json, os, pathlib\n"
-                    f"st_p = pathlib.Path({remote_status_abs!r})\n"
+                    f"st_p = pathlib.Path({poll_status_abs!r})\n"
                     "alive = False\n"
                     f"try:\n    os.kill({pid}, 0)\n    alive = True\nexcept OSError:\n    alive = False\n"
+                    "if alive:\n"
+                    f"    sp = pathlib.Path('/proc/{pid}/stat')\n"
+                    "    if sp.is_file():\n"
+                    "        try:\n"
+                    "            parts = sp.read_text(encoding='utf-8', errors='ignore').rsplit(')', 1)[-1].split()\n"
+                    "            if parts and parts[0] == 'Z':\n"
+                    "                alive = False\n"
+                    "        except Exception:\n            pass\n"
                     "st = {}\n"
                     "if st_p.is_file():\n"
                     "    try:\n        st = json.loads(st_p.read_text(encoding='utf-8-sig'))\n"
@@ -1824,18 +2223,40 @@ class H3JobManager:
                 )
                 deadline = time.monotonic() + 900.0
                 last_prog_sig = ""
+                consecutive_poll_errs = 0
+                max_poll_errs = 5
                 while time.monotonic() < deadline:
                     if cancel_ev.is_set() or self._shutting_down:
-                        return
+                        return False
                     if cancel_ev.wait(self.drive_upload_poll_sec):
-                        return
-                    p_res = self.adapter.exec_code(
-                        account=acct,
-                        session_name=sess,
-                        code=poll_code,
-                        auto_create=False,
-                        timeout_sec=35.0,
-                    )
+                        return False
+                    try:
+                        p_res = self.adapter.exec_code(
+                            account=acct,
+                            session_name=sess,
+                            code=poll_code,
+                            auto_create=False,
+                            timeout_sec=35.0,
+                        )
+                    except Exception as poll_exc:
+                        p_msg = str(poll_exc)
+                        p_code = str(getattr(poll_exc, "code", "") or "")
+                        if _is_failover_error(p_msg, p_code):
+                            consecutive_poll_errs += 1
+                            if consecutive_poll_errs <= max_poll_errs:
+                                self._log(
+                                    job_id,
+                                    f"🩺 [{acct}] Drive 缓存回写轮询瞬断 ({p_msg[:80]})，后台上传仍在运行，重试中（{consecutive_poll_errs}/{max_poll_errs}）...",
+                                )
+                                if cancel_ev.is_set() or self._shutting_down:
+                                    return False
+                                if cancel_ev.wait(min(self.drive_upload_poll_sec, 3.0)):
+                                    return False
+                                if self._shutting_down:
+                                    return False
+                                continue
+                        raise
+                    consecutive_poll_errs = 0
                     p_out = str((p_res or {}).get("stdout") or "").strip()
                     p_obj: Dict[str, Any] = {}
                     if p_out:
@@ -1890,10 +2311,14 @@ class H3JobManager:
                     self._log(job_id, f"☁️ Google Drive 模型缓存已更新：新上传 {up_cnt} 个文件（{gb:.1f} GB, {spd} MB/s），跳过 {sk_cnt} 个已缓存。")
                 else:
                     self._log(job_id, f"☁️ Google Drive 模型缓存已是最新（{sk_cnt} 个文件无需重复上传）。")
-            else:
-                self._log(job_id, f"⚠️ Drive 缓存回写未完成（不影响成片）：{str(info.get('error') or 'unknown')[:120]}")
+                return True
+            err_suffix = "" if is_prewarm else "（不影响成片）"
+            self._log(job_id, f"⚠️ Drive 缓存回写未完成{err_suffix}：{str(info.get('error') or 'unknown')[:120]}")
+            return False
         except Exception as exc:
-            self._log(job_id, f"⚠️ Drive 缓存回写跳过（不影响成片）：{str(exc)[:120]}")
+            err_suffix = "" if is_prewarm else "（不影响成片）"
+            self._log(job_id, f"⚠️ Drive 缓存回写跳过{err_suffix}：{str(exc)[:120]}")
+            return False
 
     def _call_with_transient_retry(
         self,
@@ -2321,6 +2746,8 @@ class H3JobManager:
 
         wait_elapsed_sec = 0.0
         auth_dead: set = set()
+        auth_strikes: Dict[str, int] = {}
+        session_epochs: Dict[str, int] = {}
         dead_warm: set = set()
         rescued_warm: set = set()
         pending_assign_accts: set = set()
@@ -2384,7 +2811,9 @@ class H3JobManager:
                                 err_kinds[a] = "too_many"
                                 cooldown_until[a] = now_mono + self.t4_too_many_cooldown_sec
                                 continue
-                            # Confirmed eligible & idle by live read-only query -> clear cooldown and aggressively grab!
+                            if in_cd and err_kinds.get(a) in {"forbidden_transient", "quota"}:
+                                continue
+                            # Confirmed eligible & idle by live read-only query -> clear transient/412 cooldown and grab!
                             cooldown_until[a] = 0.0
                             err_kinds.pop(a, None)
                             eligible_to_grab.append(a)
@@ -2414,7 +2843,8 @@ class H3JobManager:
                 for acct in ready_accts:
                     if cancel_ev.is_set() or self._shutting_down:
                         raise InterruptedError("任务已取消")
-                    sess = f"h3-free-{job_id[-6:]}"
+                    ep = int(session_epochs.get(acct, 0))
+                    sess = f"h3-free-{job_id[-6:]}" if ep == 0 else f"h3-free-{job_id[-6:]}-e{ep}"
                     total_attempts += 1
                     try:
                         self.adapter.exec_code(
@@ -2427,20 +2857,39 @@ class H3JobManager:
                             timeout_sec=55.0,
                         )
                         won_pair = (acct, sess)
+                        auth_strikes.pop(acct, None)
                         self._log(job_id, f"🏆 账号 {acct} 抢占免费 T4 成功（第 {round_num} 轮）！")
                         break
                     except Exception as exc_e:
                         now_after = time.monotonic()
                         code_e = str(getattr(exc_e, "code", "") or "")
                         msg_e = str(exc_e)
+                        low_e = msg_e.lower()
                         last_err_text = msg_e
                         kind = _classify_acquire_error(msg_e, code_e)
                         err_kinds[acct] = kind
+                        is_zombie_404 = any(
+                            tok in low_e for tok in ("404", "no longer active", "not longer active", "sessionnotfound")
+                        )
+                        if is_zombie_404 or kind == "forbidden_transient":
+                            dead_warm.add((acct, sess))
+                            session_epochs[acct] = ep + 1
+                            with contextlib.suppress(Exception):
+                                self.adapter.stop_runtime(account=acct, session_name=sess)
                         if kind == "fatal":
                             raise exc_e
                         if kind == "auth":
-                            auth_dead.add(acct)
-                            self._log(job_id, f"🔒 账号 {acct} 授权失效，本轮已排除（请稍后重新绑定）。")
+                            strikes = int(auth_strikes.get(acct, 0)) + 1
+                            auth_strikes[acct] = strikes
+                            if strikes >= 2:
+                                auth_dead.add(acct)
+                                self._log(job_id, f"🔒 账号 {acct} 连续 2 次授权校验失效，本轮已排除（请稍后重新绑定）。")
+                            else:
+                                cooldown_until[acct] = now_after + min(60.0, self.t4_quota_cooldown_sec)
+                                self._log(job_id, f"⚠️ 账号 {acct} 遭遇疑似授权异常，60s 后自动复检确认（防单次抖动误踢）。")
+                        elif kind == "forbidden_transient":
+                            cooldown_until[acct] = now_after + min(180.0, self.t4_quota_cooldown_sec)
+                            self._log(job_id, f"⏳ 账号 {acct} 遇临时 403/代理过期，已清理旧会话并冷却 3 分钟后自动回归抢卡池。")
                         elif kind == "quota":
                             cooldown_until[acct] = now_after + self.t4_quota_cooldown_sec
                             self._log(job_id, f"⏳ 账号 {acct} 今日免费 T4 配额受限，转入只读查询避让。")
@@ -2456,16 +2905,24 @@ class H3JobManager:
                             self._log(job_id, f"ℹ️ 账号 {acct} 已有运行中的实例 (412)，暂避让不干扰网页端。")
                         else:
                             low_e = msg_e.lower()
-                            if any(tok in low_e or tok in code_e.lower() for tok in ("timed out", "timeout", "max retries", "rpc_timeout", "connection")):
+                            if any(
+                                tok in low_e or tok in code_e.lower()
+                                for tok in (
+                                    "timed out", "timeout", "max retries", "rpc_timeout", "connection",
+                                    "winerror 5", "winerror 32", "permission", "拒绝访问", "另一个程序正在使用此文件",
+                                )
+                            ):
                                 pending_assign_accts.add(acct)
                                 timed_out_this_round.append(acct)
-                                self._log(job_id, f"🔎 账号 {acct} 申请超时，先探查远端是否已分配 T4（避免重复申请触发 412）...")
+                                self._log(job_id, f"🔎 账号 {acct} 申请遇临时波动（{msg_e[:64]}），先探查远端是否已分配 T4（避免重复申请触发 412）...")
                                 adopted = self._try_adopt_pending_t4(job_id, acct, dead_warm)
                                 if adopted is not None:
                                     pending_assign_accts.discard(acct)
                                     won_pair = adopted
                                     self._log(job_id, f"🏆 账号 {adopted[0]} 抢占免费 T4 成功（第 {round_num} 轮）！")
                                     break
+                                if any(tok in low_e for tok in ("winerror 5", "winerror 32", "permission", "拒绝访问")):
+                                    time.sleep(0.6)
                             cooldown_until[acct] = 0.0
 
                 for slow_a in timed_out_this_round:
@@ -2530,6 +2987,9 @@ class H3JobManager:
                         except Exception:
                             pass
                     dead_warm.add((acct_w, sess_w))
+                    session_epochs[acct_w] = int(session_epochs.get(acct_w, 0)) + 1
+                    with contextlib.suppress(Exception):
+                        self.adapter.stop_runtime(account=acct_w, session_name=sess_w)
                     with self._lock:
                         j_dead = self._jobs.get(job_id)
                         if j_dead:
@@ -2574,7 +3034,7 @@ class H3JobManager:
             if wait_s >= 2.0:
                 self._log(
                     job_id,
-                    f"🕒 本轮 {len(ready_accts)} 个免费号暂无可用 T4（{last_err_text[:90] or '503'}），{int(round(wait_s))}s 后开启第 {round_num + 1} 轮抢卡...",
+                    f"🕒 本轮 {len(ready_accts)} 个免费号暂无可用 T4（{_summarize_acquire_error(last_err_text)}），{int(round(wait_s))}s 后开启第 {round_num + 1} 轮抢卡...",
                 )
 
             sleep_start = time.monotonic()
@@ -2675,15 +3135,38 @@ class H3JobManager:
         candidates = self._ordered_accounts(job)
         last_err: Optional[Exception] = None
 
+        warm_rt_cur = job.get("active_runtime") if isinstance(job.get("active_runtime"), dict) else None
         for acct in candidates:
             if cancel_ev.is_set() or self._shutting_down:
                 raise InterruptedError("任务已取消")
 
-            sess = f"h3-{mode}-{job_id[-6:]}"
+            reuse_warm_sess = (
+                warm_rt_cur
+                and str(warm_rt_cur.get("account") or "") == acct
+                and str(warm_rt_cur.get("session_name") or "")
+            )
+            sess = str(reuse_warm_sess) if reuse_warm_sess else f"h3-{mode}-{job_id[-6:]}"
             try:
+                if reuse_warm_sess:
+                    try:
+                        self.adapter.exec_code(
+                            account=acct,
+                            session_name=sess,
+                            code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('warm_ready')",
+                            gpu=gpu,
+                            high_mem=high_mem,
+                            auto_create=False,
+                            timeout_sec=45.0,
+                        )
+                        self._log(job_id, f"🔥 [{acct}] 命中 Pro 热机复用（{sess}），零冷启动直连！")
+                        self._record_touched_session(job_id, acct, sess, mode)
+                    except Exception:
+                        reuse_warm_sess = ""
+                        sess = f"h3-{mode}-{job_id[-6:]}"
+
                 retry_delays = self.pro_assign_retry_delays_sec
                 total_conn_attempts = 1 + len(retry_delays)
-                for _conn_idx in range(total_conn_attempts):
+                for _conn_idx in range(0 if reuse_warm_sess else total_conn_attempts):
                     if cancel_ev.is_set() or self._shutting_down:
                         raise InterruptedError("任务已取消")
                     attempt_tag = f"（第 {_conn_idx + 1}/{total_conn_attempts} 次尝试）" if _conn_idx > 0 else ""
@@ -2826,6 +3309,7 @@ class H3JobManager:
             retry_ev.clear()
 
         schedule = self.pro_goal_wait_schedule_sec
+        pro_session_epochs: Dict[str, int] = {}
         round_num = 0
         total_attempts = 0
         last_err_text = ""
@@ -2876,7 +3360,8 @@ class H3JobManager:
                             continue
 
                 total_attempts += 1
-                sess = f"h3-pro-{job_id[-6:]}"
+                p_ep = int(pro_session_epochs.get(acct, 0))
+                sess = f"h3-pro-{job_id[-6:]}" if p_ep == 0 else f"h3-pro-{job_id[-6:]}-e{p_ep}"
                 try:
                     with self._lock:
                         j_r = self._jobs.get(job_id)
@@ -2975,6 +3460,8 @@ class H3JobManager:
                         self._stop_all_pro_sessions_for_job(job_id)
                         raise RuntimeError(f"确定性错误（已止损停止挂机防空烧 CCU）：{msg_s}") from exc
                     last_err_text = msg_s
+                    if any(tok in low_s for tok in ("404", "no longer active", "not longer active", "sessionnotfound", "403")):
+                        pro_session_epochs[acct] = int(pro_session_epochs.get(acct, 0)) + 1
                     self._stop_all_pro_sessions_for_job(job_id)
                     with self._lock:
                         j_rec = self._jobs.get(job_id)
@@ -3047,9 +3534,13 @@ class H3JobManager:
         aud_preset = str(job.get("audition_preset") or "balanced")
         if aud_preset not in PRESET_MAP:
             aud_preset = "balanced"
+        first_valid_act = next(
+            (str(a).strip() for a in (job.get("acts_prompt") or []) if str(a).strip()),
+            "自然流畅地完成表演动作",
+        )
         spec = {
             "scene_lock": job["scene_lock"],
-            "action_text": job["acts_prompt"][0],
+            "action_text": first_valid_act,
             "preset_key": aud_preset,
             "target_preset_key": str(job.get("preset_key") or aud_preset),
             "target_gpu": str(job.get("gpu") or "T4"),
@@ -3124,7 +3615,8 @@ class H3JobManager:
                             job_id,
                             f"🔄 [挂机自愈] 5 秒试镜遭遇异常（{msg_aud[:100]}），已清理残片并自动重试（第 {aud_attempt + 1} 次）...",
                         )
-                        if cancel_ev.wait(2.0):
+                        retry_wait = self.goal_retry_delays_sec[min(aud_attempt - 1, len(self.goal_retry_delays_sec) - 1)]
+                        if cancel_ev.wait(retry_wait):
                             raise InterruptedError("任务已取消")
             if job.get("drive_cache"):
                 self._sync_local_file_to_drive(
@@ -3136,6 +3628,7 @@ class H3JobManager:
                 )
             frames = extract_preview_frames(aud_mp4, job_dir / "audition", count=4)
             info = probe_media(aud_mp4)
+            self._sync_job_manifest_to_drive(job_id)
             with self._lock:
                 j = self._jobs[job_id]
                 j["state"] = "awaiting_anchor"
@@ -3156,7 +3649,6 @@ class H3JobManager:
                     ],
                 }
                 self._save_job_locked(j)
-            self._sync_job_manifest_to_drive(job_id)
             self._log(job_id, f"✅ [{acct}] 5 秒试镜完成，已提取 4 张候选帧（会话 {sess}）。")
 
             if bool(job.get("goal_mode")) and bool(job.get("goal_auto_anchor", True)) and frames:
@@ -3212,6 +3704,7 @@ class H3JobManager:
         acts_dir.mkdir(parents=True, exist_ok=True)
         anchor_local = Path(str(job["anchor_ref_path"]))
         bgm_wav = Path(str(job["bgm_wav_path"])) if job.get("bgm_wav_path") and Path(str(job["bgm_wav_path"])).is_file() else None
+        keep_warm_lease = False
 
         try:
             # Complementary anchor_ref.png protection: recover from Drive if missing locally, or back up if present
@@ -3251,9 +3744,11 @@ class H3JobManager:
                 act_files = [aud_mp4]
                 with self._lock:
                     j = self._jobs[job_id]
+                    aud_dur = probe_media(aud_mp4)["duration"]
                     j["acts"][0]["status"] = "done"
                     j["acts"][0]["mp4_path"] = str(aud_mp4)
-                    j["acts"][0]["duration_sec"] = probe_media(aud_mp4)["duration"]
+                    j["acts"][0]["duration_sec"] = aud_dur
+                    j["acts"][0]["message"] = f"已复用试镜成片（{aud_dur:.1f}s）"
                     self._save_job_locked(j)
             else:
                 for idx in range(1, num_acts + 1):
@@ -3295,6 +3790,7 @@ class H3JobManager:
                             j["acts"][idx - 1]["status"] = "done"
                             j["acts"][idx - 1]["mp4_path"] = str(act_mp4)
                             j["acts"][idx - 1]["duration_sec"] = existing["duration"]
+                            j["acts"][idx - 1]["message"] = f"已从{resumed_src}恢复（{existing['duration']:.1f}s）"
                             j["progress_pct"] = round(25.0 + 70.0 * (idx / num_acts), 1)
                             self._save_job_locked(j)
                         continue
@@ -3303,8 +3799,18 @@ class H3JobManager:
                     r_anchor = f"content/h3_jobs/{job_id}/anchor_ref.png"
                     uploads.append((anchor_local, r_anchor))
                     image_refs_remote: List[str] = [f"/{r_anchor}"]
+                    r_end = ""
+                    remix_kfs = list(job.get("remix_keyframes") or [])
+                    is_remix_bridge = (job.get("job_type") == "remix") and (len(remix_kfs) >= idx + 1)
 
-                    if idx == 1:
+                    if is_remix_bridge:
+                        kf_start_p = Path(str(remix_kfs[idx - 1]))
+                        kf_end_p = Path(str(remix_kfs[idx]))
+                        r_start = f"content/h3_jobs/{job_id}/remix_bridge_{idx:02d}_start.png"
+                        r_end = f"content/h3_jobs/{job_id}/remix_bridge_{idx:02d}_end.png"
+                        uploads.append((kf_start_p, r_start))
+                        uploads.append((kf_end_p, r_end))
+                    elif idx == 1:
                         r_start = r_anchor
                     else:
                         last_png = job_dir / "input" / f"act_{idx - 1:02d}_last.png"
@@ -3336,22 +3842,20 @@ class H3JobManager:
                         self._save_job_locked(j)
 
                     prompts_list = list(job.get("acts_prompt") or ["自然流畅地完成表演动作"])
-                    if num_acts > len(prompts_list):
-                        prompt_idx = min(len(prompts_list) - 1, int(((idx - 1) * len(prompts_list)) // max(1, num_acts)))
-                    else:
-                        prompt_idx = min(idx - 1, len(prompts_list) - 1)
+                    action_text_resolved, m_act, s_act, s_tot = _build_micro_act_action(prompts_list, idx, num_acts)
                     spec = {
                         "scene_lock": job["scene_lock"],
-                        "action_text": prompts_list[prompt_idx],
+                        "action_text": action_text_resolved,
                         "preset_key": preset_key,
                         "target_preset_key": preset_key,
                         "target_gpu": str(job.get("gpu") or "T4"),
                         "is_audition": False,
                         "compute_mode": str(job.get("mode") or "free"),
                         "num_frames": frames_per_act,
-                        "seed": int(job["seed"]) + idx,
+                        "seed": int(job["seed"]) + idx * (17 if s_tot > 1 else 1),
                         "soundscape": job["soundscape"],
                         "image_start": f"/{r_start}",
+                        "image_end": f"/{r_end}" if r_end else "",
                         "image_refs": image_refs_remote,
                         "audio_guide": f"/{r_audio}" if r_audio else "",
                         "drive_check_updates": bool(job.get("drive_check_updates", True)),
@@ -3394,7 +3898,8 @@ class H3JobManager:
                                 job_id,
                                 f"🔄 [挂机自愈] 第 {idx}/{num_acts} 幕中断（{msg_a[:100]}），已清理残片并自动重试（第 {act_attempt + 1} 次）...",
                             )
-                            if cancel_ev.wait(2.0):
+                            retry_wait = self.goal_retry_delays_sec[min(act_attempt - 1, len(self.goal_retry_delays_sec) - 1)]
+                            if cancel_ev.wait(retry_wait):
                                 raise InterruptedError("任务已取消")
                     act_info = probe_media(act_mp4)
                     if job.get("drive_cache"):
@@ -3416,6 +3921,7 @@ class H3JobManager:
                             "account": acct,
                             "mp4_path": str(act_mp4),
                             "duration_sec": act_info.get("duration", 0.0),
+                            "message": f"已完成（{acct} · {act_info.get('duration', 0.0):.1f}s）",
                             "previews": [
                                 f"/api/jobs/{job_id}/files/act_prev_{idx:02d}/{f['filename']}"
                                 for f in prev_frames
@@ -3438,7 +3944,40 @@ class H3JobManager:
             )
             final_info = probe_media(final_mp4)
 
-            if job["mode"] == "pro":
+            warm_lease_obj: Optional[Dict[str, Any]] = None
+            if (
+                job["mode"] == "pro"
+                and (not bool(job.get("goal_mode")))
+                and (not cancel_ev.is_set())
+                and (not self._shutting_down)
+                and self.pro_post_idle_stop_sec > 0.0
+            ):
+                with self._lock:
+                    j_cur = self._jobs.get(job_id) or {}
+                    cur_rt = j_cur.get("active_runtime") if isinstance(j_cur.get("active_runtime"), dict) else None
+                    touched = list(j_cur.get("touched_pro_sessions") or [])
+                keep_acct = str((cur_rt or {}).get("account") or "")
+                keep_sess = str((cur_rt or {}).get("session_name") or "")
+                if (not keep_acct or not keep_sess) and touched:
+                    keep_acct = str(touched[-1].get("account") or "")
+                    keep_sess = str(touched[-1].get("session_name") or "")
+                if keep_acct and keep_sess:
+                    for pair in touched:
+                        p_a, p_s = str(pair.get("account") or ""), str(pair.get("session_name") or "")
+                        if p_a and p_s and (p_a, p_s) != (keep_acct, keep_sess):
+                            with contextlib.suppress(Exception):
+                                self.adapter.stop_runtime(account=p_a, session_name=p_s, stop_all_for_account=False)
+                    keep_warm_lease = True
+                    warm_lease_obj = {
+                        "active": True,
+                        "account": keep_acct,
+                        "session_name": keep_sess,
+                        "gpu": str(job.get("gpu") or "L4"),
+                        "high_mem": bool(job.get("high_mem", False)),
+                        "expires_at": round(time.time() + self.pro_post_idle_stop_sec, 1),
+                        "remaining_sec": int(round(self.pro_post_idle_stop_sec)),
+                    }
+            if job["mode"] == "pro" and not keep_warm_lease:
                 self._stop_all_pro_sessions_for_job(job_id)
 
             with self._lock:
@@ -3453,11 +3992,29 @@ class H3JobManager:
                     "duration_sec": final_info.get("duration", 0.0),
                     "bytes": final_mp4.stat().st_size if final_mp4.is_file() else 0,
                 }
+                if warm_lease_obj is not None:
+                    j["warm_lease"] = warm_lease_obj
+                    j["active_runtime"] = {
+                        "account": warm_lease_obj["account"],
+                        "session_name": warm_lease_obj["session_name"],
+                        "mode": "pro",
+                    }
+                    j["touched_pro_sessions"] = [
+                        {"account": warm_lease_obj["account"], "session_name": warm_lease_obj["session_name"]}
+                    ]
                 self._save_job_locked(j)
             self._log(job_id, f"🎉 完整成品已保存至：{final_mp4}")
+            if keep_warm_lease and warm_lease_obj is not None:
+                self._log(
+                    job_id,
+                    f"🔥 Pro 热机宽限期已开启（{int(round(self.pro_post_idle_stop_sec))}s · {warm_lease_obj['account']} / {warm_lease_obj['gpu']}），可直接复拍下一条或点击立即释放止损。",
+                )
+                self._start_pro_warm_lease_watcher(job_id)
         except InterruptedError:
+            keep_warm_lease = False
             self._log(job_id, "🛑 连拍任务已取消。")
         except Exception as exc:
+            keep_warm_lease = False
             self._log(job_id, f"❌ 连拍中断：{exc}")
             with self._lock:
                 j = self._jobs.get(job_id)
@@ -3468,8 +4025,796 @@ class H3JobManager:
                     j["status_text"] = f"中断：{exc}（已拍完分幕已保留，点击恢复可断点续拍）"
                     self._save_job_locked(j)
         finally:
-            if job["mode"] == "pro":
+            if job["mode"] == "pro" and not keep_warm_lease:
                 self._stop_all_pro_sessions_for_job(job_id)
+
+    def start_drive_prewarm_job(
+        self,
+        *,
+        target_preset: str = "quality_480p",
+        target_gpu: str = "A100",
+        audition_preset: str = "balanced",
+        high_mem: bool = False,
+        free_account: str = "auto",
+        drive_cache_account: str = "auto",
+        drive_check_updates: bool = True,
+    ) -> Dict[str, Any]:
+        """Spin up a 0-CCU Free CPU runtime to download missing HF weights and sync them into 5TB Google Drive cache."""
+        p_key = target_preset if target_preset in PRESET_MAP else "quality_480p"
+        aud_key = str(audition_preset or "balanced").strip().lower()
+        if aud_key not in PRESET_MAP:
+            aud_key = "balanced"
+        gpu_up = str(target_gpu or "A100").strip().upper()
+
+        acc_data = self.adapter.list_accounts(refresh_usage=False) if hasattr(self.adapter, "list_accounts") else {}
+        rt_data = self.adapter.list_runtimes(sync_remote=False) if hasattr(self.adapter, "list_runtimes") else {}
+        raw_accts = acc_data.get("accounts") if isinstance(acc_data, dict) else []
+        raw_rts = rt_data.get("runtimes") if isinstance(rt_data, dict) else []
+
+        free_accts = [
+            str(a.get("account") or a.get("name") or "")
+            for a in (raw_accts or [])
+            if isinstance(a, dict) and str(a.get("tier") or "free").lower() == "free" and (a.get("account") or a.get("name"))
+        ]
+        if not free_accts:
+            raise ValueError("未检测到已绑定的 Free 账号，无法执行 0-CCU 免费 CPU 预热（严禁使用 Pro 账号）。")
+
+        req_acct = str(free_account or "auto").strip()
+        if req_acct and req_acct != "auto":
+            if req_acct not in free_accts:
+                raise ValueError(f"账号 {req_acct} 不是 Free 账号，0-CCU 预热仅允许使用 Free 账号。")
+            chosen_acct = req_acct
+        else:
+            busy_accts = {
+                str(r.get("account") or "")
+                for r in (raw_rts or [])
+                if isinstance(r, dict) and r.get("account")
+            }
+            with self._lock:
+                for j in self._jobs.values():
+                    if j.get("state") in {"running", "waiting_gpu", "awaiting_anchor"}:
+                        for a in (j.get("accounts") or []):
+                            busy_accts.add(str(a))
+            idle_free = [a for a in free_accts if a not in busy_accts]
+            chosen_acct = idle_free[0] if idle_free else free_accts[0]
+
+        job_id = f"prewarm_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        job_dir = self.jobs_dir / job_id
+        for sub in ("input", "output", "live"):
+            (job_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        job: Dict[str, Any] = {
+            "job_id": job_id,
+            "job_type": "drive_prewarm",
+            "title": f"0-CCU 预热 ({gpu_up} · {p_key})",
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "phase": "prewarm",
+            "state": "running",
+            "progress_pct": 2.0,
+            "status_text": f"🆓 正在使用 Free 账号 {chosen_acct} 启动 0-CCU 纯 CPU 预热（目标 {gpu_up} / {p_key}）...",
+            "mode": "free",
+            "accounts": [chosen_acct],
+            "account_tiers": {chosen_acct: "free"},
+            "gpu": "CPU",
+            "target_gpu": gpu_up,
+            "high_mem": False,
+            "target_high_mem": bool(high_mem),
+            "duration_sec": 0,
+            "num_acts": 0,
+            "frames_per_act": 0,
+            "preset_key": p_key,
+            "audition_preset": aud_key,
+            "preset_label": f"0-CCU 预热 · {gpu_up} / {p_key}",
+            "drive_cache": True,
+            "drive_cache_account": (drive_cache_account or "auto").strip() or "auto",
+            "drive_cache_resolved_account": "",
+            "drive_check_updates": bool(drive_check_updates),
+            "acts": [],
+            "audition": {"video_url": "", "mp4_path": "", "frames": []},
+            "final_output": {"filename": "", "path": "", "url": "", "duration_sec": 0.0, "bytes": 0},
+            "active_runtime": None,
+            "touched_pro_sessions": [],
+            "warm_lease": {"active": False, "account": "", "session_name": "", "gpu": "", "high_mem": False, "expires_at": 0.0, "remaining_sec": 0},
+            "keepalive": {"active": False, "count": 0, "last_at": ""},
+            "pro_countdown_sec": 0,
+            "goal_mode": False,
+            "logs": [],
+            "error": "",
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._cancel_events[job_id] = threading.Event()
+            self._retry_events[job_id] = threading.Event()
+            self._save_job_locked(job)
+
+        th = threading.Thread(
+            target=self._run_drive_prewarm_worker,
+            args=(job_id,),
+            name=f"h3-prewarm-{job_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_threads[job_id] = th
+        th.start()
+        return self.get_job(job_id) or job
+
+    def _run_drive_prewarm_worker(self, job_id: str) -> None:
+        job = self.get_job(job_id)
+        if not job:
+            return
+        cancel_ev = self._cancel_events.get(job_id) or threading.Event()
+        job_dir = self.jobs_dir / job_id
+        acct = str((job.get("accounts") or [""])[0])
+        sess = f"h3-prewarm-{job_id[-6:]}"
+        remote_base = f"content/h3_jobs/{job_id}/prewarm"
+        target_preset = str(job.get("preset_key") or "quality_480p")
+        audition_preset = str(job.get("audition_preset") or "balanced")
+        target_gpu = str(job.get("target_gpu") or "A100")
+        target_hm = bool(job.get("target_high_mem", False))
+        cache_acct = str(job.get("drive_cache_account") or "auto")
+        check_updates = bool(job.get("drive_check_updates", True))
+        cpu_attempted = False
+
+        try:
+            self._log(job_id, f"🆓 [{acct}] 正在连接 Free CPU 运行时（gpu=None, high_mem=False, 0 CCU）...")
+            cpu_attempted = True
+            self.adapter.exec_code(
+                account=acct,
+                session_name=sess,
+                code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('cpu_ready')",
+                gpu=None,
+                high_mem=False,
+                auto_create=True,
+                timeout_sec=120.0,
+            )
+            self._record_touched_session(job_id, acct, sess, "free")
+
+            self._call_with_transient_retry(
+                job_id,
+                acct,
+                "上传预热脚本",
+                lambda: self.adapter.upload_file(
+                    account=acct,
+                    session_name=sess,
+                    local_path=self.remote_worker_path,
+                    remote_path="content/h3_bin/remote_worker.py",
+                ),
+                cancel_ev,
+            )
+            remote_auth_abs, resolved_drive = self._prepare_ephemeral_drive_auth(
+                job_id=job_id,
+                acct=acct,
+                sess=sess,
+                remote_auth_rel=f"{remote_base}/.drive_prewarm_auth.json",
+                cache_account=cache_acct,
+                local_scratch_dir=job_dir / "input",
+                cancel_ev=cancel_ev,
+                step_tag="prewarm",
+            )
+            if not remote_auth_abs:
+                raise RuntimeError("未获取到可用 Google Drive 缓存凭据，无法执行 5TB 网盘预热。")
+
+            remote_status = f"/{remote_base}/prewarm_status.json"
+            remote_log = f"/{remote_base}/prewarm.log"
+            hm_flag = ", '--high-mem'" if target_hm else ""
+            upd_flag = "" if check_updates else ", '--no-check-updates'"
+            launch_code = (
+                "import pathlib, subprocess\n"
+                f"st_p = pathlib.Path({remote_status!r})\n"
+                "st_p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "st_p.unlink(missing_ok=True)\n"
+                f"log_f = open({remote_log!r}, 'w', encoding='utf-8')\n"
+                "proc = subprocess.Popen(['/usr/bin/python3', '-u', '/content/h3_bin/remote_worker.py', "
+                f"'--prewarm-drive-cache', '--target-preset', {target_preset!r}, '--target-gpu', {target_gpu!r}, "
+                f"'--audition-preset', {audition_preset!r}"
+                f"{hm_flag}{upd_flag}, '--drive-auth', {remote_auth_abs!r}, '--status', {remote_status!r}], "
+                "stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "print(f'LAUNCHED:{proc.pid}')\n"
+            )
+            l_res = self._call_with_transient_retry(
+                job_id,
+                acct,
+                "启动 0-CCU 预热进程",
+                lambda: self.adapter.exec_code(
+                    account=acct,
+                    session_name=sess,
+                    code=launch_code,
+                    gpu=None,
+                    high_mem=False,
+                    auto_create=False,
+                    timeout_sec=60.0,
+                ),
+                cancel_ev,
+            )
+            l_out = str((l_res or {}).get("stdout") or "").strip()
+            pid = 0
+            if l_out and l_out.splitlines()[-1].startswith("LAUNCHED:"):
+                with contextlib.suppress(ValueError):
+                    pid = int(l_out.splitlines()[-1].split(":", 1)[1].strip())
+
+            poll_code = (
+                "import json, os, pathlib\n"
+                f"st_p = pathlib.Path({remote_status!r})\n"
+                "alive = False\n"
+                f"if {pid} > 0:\n"
+                "    try:\n"
+                f"        os.kill({pid}, 0)\n"
+                "        alive = True\n"
+                "    except OSError:\n"
+                "        alive = False\n"
+                "    if alive:\n"
+                f"        sp = pathlib.Path('/proc/{pid}/stat')\n"
+                "        if sp.is_file():\n"
+                "            try:\n"
+                "                parts = sp.read_text(encoding='utf-8', errors='ignore').rsplit(')', 1)[-1].split()\n"
+                "                if parts and parts[0] == 'Z':\n"
+                "                    alive = False\n"
+                "            except Exception:\n                pass\n"
+                "st = {}\n"
+                "if st_p.is_file():\n"
+                "    try:\n        st = json.loads(st_p.read_text(encoding='utf-8-sig'))\n"
+                "    except Exception:\n        st = {}\n"
+                "print(json.dumps({'alive': alive, 'status': st}, ensure_ascii=False))\n"
+            )
+            deadline = time.monotonic() + 2400.0
+            pw_result: Dict[str, Any] = {}
+            consecutive_poll_errs = 0
+            while time.monotonic() < deadline:
+                if cancel_ev.is_set() or self._shutting_down:
+                    raise InterruptedError("预热任务已取消")
+                try:
+                    p_res = self.adapter.exec_code(
+                        account=acct,
+                        session_name=sess,
+                        code=poll_code,
+                        gpu=None,
+                        high_mem=False,
+                        auto_create=False,
+                        timeout_sec=35.0,
+                    )
+                    consecutive_poll_errs = 0
+                except Exception as poll_exc:
+                    consecutive_poll_errs += 1
+                    self._log(job_id, f"⚠️ 预热轮询瞬态异常（第 {consecutive_poll_errs} 次）：{poll_exc}")
+                    if consecutive_poll_errs >= 5:
+                        raise RuntimeError(f"预热任务轮询连续失败：{poll_exc}") from poll_exc
+                    if cancel_ev.wait(min(self.drive_upload_poll_sec, 3.0)):
+                        raise InterruptedError("预热任务已取消")
+                    continue
+                p_out = str((p_res or {}).get("stdout") or "").strip()
+                p_obj: Dict[str, Any] = {}
+                if p_out:
+                    with contextlib.suppress(Exception):
+                        p_obj = json.loads(p_out.splitlines()[-1])
+                st = p_obj.get("status") if isinstance(p_obj.get("status"), dict) else {}
+                stage = str(st.get("stage") or "")
+                if st.get("message"):
+                    with self._lock:
+                        j_u = self._jobs.get(job_id)
+                        if j_u:
+                            j_u["status_text"] = str(st["message"])
+                            if st.get("step_pct") is not None:
+                                j_u["progress_pct"] = float(st["step_pct"])
+                            self._save_job_locked(j_u)
+                if stage == "done":
+                    pw_result = st.get("result") if isinstance(st.get("result"), dict) else {}
+                    break
+                if stage == "failed":
+                    raise RuntimeError(str(st.get("error") or "CPU 预热下载失败"))
+                if not p_obj.get("alive", True) and pid > 0:
+                    break
+                if cancel_ev.wait(min(self.drive_upload_poll_sec, 5.0)):
+                    raise InterruptedError("预热任务已取消")
+
+            sync_ok = self._sync_drive_cache_upload(
+                job_id=job_id,
+                acct=acct,
+                sess=sess,
+                remote_base=remote_base,
+                step_tag="prewarm",
+                cache_account=resolved_drive or cache_acct,
+                local_scratch_dir=job_dir / "input",
+                cancel_ev=cancel_ev,
+            )
+            dl_cnt = len(pw_result.get("downloaded") or [])
+            sk_cnt = len(pw_result.get("skipped") or [])
+            if dl_cnt > 0 and not sync_ok:
+                raise RuntimeError("已拉取权重但同步至 Google Drive 未完成，请稍后重试预热。")
+
+            with self._lock:
+                j = self._jobs[job_id]
+                j["state"] = "completed"
+                j["progress_pct"] = 100.0
+                j["status_text"] = f"✅ 0-CCU 预热完成（{target_gpu}/{target_preset} · 含试镜+正片全部权重 · 新增 {dl_cnt} 个，复用 {sk_cnt} 个已缓存）"
+                self._save_job_locked(j)
+            self._log(job_id, "✅ 0-CCU 5TB 网盘预热完成，已自动释放 Free CPU 运行时。")
+        except InterruptedError:
+            self._log(job_id, "🛑 0-CCU 预热任务已取消。")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "cancelled"
+                    j["status_text"] = "0-CCU 预热任务已取消"
+                    self._save_job_locked(j)
+        except Exception as exc:
+            self._log(job_id, f"❌ 0-CCU 预热失败：{exc}")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "failed"
+                    j["error"] = str(exc)
+                    j["status_text"] = f"预热失败：{exc}"
+                    self._save_job_locked(j)
+        finally:
+            if cpu_attempted:
+                with contextlib.suppress(Exception):
+                    self.adapter.stop_runtime(account=acct, session_name=sess, stop_all_for_account=False)
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["active_runtime"] = None
+                    self._save_job_locked(j)
+
+    def _select_idle_free_account(self, free_account: str = "auto") -> str:
+        """Select a Free-only account for 0-CCU CPU workloads, avoiding busy, active-runtime, cooldown, and 412 accounts."""
+        acc_data = self.adapter.list_accounts(refresh_usage=False) if hasattr(self.adapter, "list_accounts") else {}
+        rt_data = self.adapter.list_runtimes(sync_remote=False) if hasattr(self.adapter, "list_runtimes") else {}
+        raw_accts = acc_data.get("accounts") if isinstance(acc_data, dict) else []
+        raw_rts = rt_data.get("runtimes") if isinstance(rt_data, dict) else []
+
+        free_accts: List[str] = []
+        restricted_accts: set = set()
+        now_utc = datetime.now(timezone.utc)
+        for item in (raw_accts or []):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("account") or item.get("name") or "").strip()
+            if not name:
+                continue
+            tier = str(item.get("tier") or "free").lower()
+            if tier != "free":
+                continue
+            free_accts.append(name)
+            if item.get("blocked_412") or str(item.get("status") or "").lower() in {"cooldown", "blocked_412", "412"}:
+                restricted_accts.add(name)
+            cds = item.get("cooldowns")
+            if isinstance(cds, dict):
+                for until_val in cds.values():
+                    if isinstance(until_val, (int, float)) and float(until_val) > 0:
+                        restricted_accts.add(name)
+                        break
+                    if isinstance(until_val, str) and until_val.strip():
+                        try:
+                            dt = datetime.fromisoformat(until_val.strip().replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            if (dt - now_utc).total_seconds() > 0:
+                                restricted_accts.add(name)
+                                break
+                        except ValueError:
+                            continue
+
+        if not free_accts:
+            raise ValueError("未检测到已绑定的 Free 账号，无法执行 0-CCU 免费 CPU 导演编排（严禁使用 Pro 账号）。")
+
+        req_acct = str(free_account or "auto").strip()
+        if req_acct and req_acct != "auto":
+            if req_acct not in free_accts:
+                raise ValueError(f"账号 {req_acct} 不是 Free 账号，0-CCU 导演编排仅允许使用 Free 账号（严禁使用 Pro 账号）。")
+            return req_acct
+
+        busy_accts = {
+            str(r.get("account") or "").strip()
+            for r in (raw_rts or [])
+            if isinstance(r, dict) and r.get("account")
+        }
+        with self._lock:
+            for j in self._jobs.values():
+                if j.get("state") in {"running", "waiting_gpu", "awaiting_anchor"}:
+                    for a in (j.get("accounts") or []):
+                        busy_accts.add(str(a))
+                gw = j.get("gpu_wait")
+                if isinstance(gw, dict):
+                    for a412 in (gw.get("blocked_412_accounts") or []):
+                        if a412:
+                            restricted_accts.add(str(a412))
+
+        ideal_free = [a for a in free_accts if a not in busy_accts and a not in restricted_accts]
+        if ideal_free:
+            return ideal_free[0]
+        not_busy_free = [a for a in free_accts if a not in busy_accts]
+        if not_busy_free:
+            return not_busy_free[0]
+        return free_accts[0]
+
+    def start_director_suggest_job(
+        self,
+        *,
+        idea: str,
+        duration_sec: int = 15,
+        pacing_mode: str = "narrative",
+        model_key: str = "qwen3_4b_abliterated",
+        free_account: str = "auto",
+        existing_scene_lock: str = "",
+        drive_cache: bool = True,
+        drive_cache_account: str = "auto",
+        drive_check_updates: bool = True,
+    ) -> Dict[str, Any]:
+        """Spin up a 0-CCU Free CPU runtime to generate a storyboard script via uncensored 4B/3B GGUF."""
+        clean_idea = str(idea or "").strip()
+        if not clean_idea:
+            raise ValueError("请先输入创意想法或分镜梗概。")
+        with self._lock:
+            for existing_j in self._jobs.values():
+                if existing_j.get("job_type") == "director_suggest" and existing_j.get("state") in {"running", "waiting_gpu"}:
+                    raise ValueError(f"当前已有正在执行的 AI 导演任务（{existing_j.get('job_id')}），请等待完成或先点击「停止导演任务」。")
+
+        m_key = model_key if model_key in DIRECTOR_MODELS else "qwen3_4b_abliterated"
+        m_cfg = DIRECTOR_MODELS[m_key]
+        dur_key = str(duration_sec) if str(duration_sec) in DURATION_MAP else "15"
+        dur_sec = int(DURATION_MAP[dur_key]["seconds"])
+        pm_key = (pacing_mode or "narrative").strip().lower()
+        pm_cfg = PACING_MODES.get(pm_key) or PACING_MODES["narrative"]
+        pm_key = str(pm_cfg["key"])
+        plan = (pm_cfg.get("plans") or {}).get(dur_key) or {"acts": DURATION_MAP[dur_key]["acts"], "beats_per_act": 4 if dur_sec >= 15 else 1}
+        num_acts = max(1, int(plan.get("acts") or 1))
+        beats_per_act = max(1, int(plan.get("beats_per_act") or 1))
+
+        chosen_acct = self._select_idle_free_account(free_account=free_account)
+
+        job_id = f"director_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        job_dir = self.jobs_dir / job_id
+        for sub in ("input", "output", "live"):
+            (job_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        job: Dict[str, Any] = {
+            "job_id": job_id,
+            "job_type": "director_suggest",
+            "title": f"0-CCU AI导演 ({dur_sec}s · {pm_key})",
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "phase": "director",
+            "state": "running",
+            "progress_pct": 2.0,
+            "status_text": f"🎬 正在使用 Free 账号 {chosen_acct} 启动 0-CCU 纯 CPU 导演编排（{m_cfg['label']}）...",
+            "mode": "free",
+            "accounts": [chosen_acct],
+            "account_tiers": {chosen_acct: "free"},
+            "gpu": "CPU",
+            "high_mem": False,
+            "duration_sec": dur_sec,
+            "pacing_mode": pm_key,
+            "num_acts": num_acts,
+            "beats_per_act": beats_per_act,
+            "frames_per_act": int(plan.get("frames_per_act") or 360),
+            "preset_key": m_key,
+            "preset_label": str(m_cfg["label"]),
+            "director_idea": clean_idea,
+            "director_model_key": m_key,
+            "director_model_label": str(m_cfg["label"]),
+            "existing_scene_lock": str(existing_scene_lock or "").strip(),
+            "drive_cache": bool(drive_cache),
+            "drive_cache_account": (drive_cache_account or "auto").strip() or "auto",
+            "drive_cache_resolved_account": "",
+            "drive_check_updates": bool(drive_check_updates),
+            "director_result": None,
+            "acts": [],
+            "audition": {"video_url": "", "mp4_path": "", "frames": []},
+            "final_output": {"filename": "", "path": "", "url": "", "duration_sec": 0.0, "bytes": 0},
+            "active_runtime": None,
+            "touched_pro_sessions": [],
+            "warm_lease": {"active": False, "account": "", "session_name": "", "gpu": "", "high_mem": False, "expires_at": 0.0, "remaining_sec": 0},
+            "keepalive": {"active": False, "count": 0, "last_at": ""},
+            "pro_countdown_sec": 0,
+            "goal_mode": False,
+            "logs": [],
+            "error": "",
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._cancel_events[job_id] = threading.Event()
+            self._retry_events[job_id] = threading.Event()
+            self._save_job_locked(job)
+
+        th = threading.Thread(
+            target=self._run_director_suggest_worker,
+            args=(job_id,),
+            name=f"h3-director-{job_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_threads[job_id] = th
+        th.start()
+        return self.get_job(job_id) or job
+
+    def _run_director_suggest_worker(self, job_id: str) -> None:
+        job = self.get_job(job_id)
+        if not job:
+            return
+        cancel_ev = self._cancel_events.get(job_id) or threading.Event()
+        job_dir = self.jobs_dir / job_id
+        acct = str((job.get("accounts") or [""])[0])
+        sess = f"h3-director-{job_id[-6:]}"
+        remote_base = f"content/h3_jobs/{job_id}/director"
+        idea = str(job.get("director_idea") or "")
+        duration_sec = int(job.get("duration_sec") or 15)
+        pacing_mode = str(job.get("pacing_mode") or "narrative")
+        num_acts = int(job.get("num_acts") or 1)
+        beats_per_act = int(job.get("beats_per_act") or 4)
+        model_key = str(job.get("director_model_key") or "qwen3_4b_abliterated")
+        model_label = str(job.get("director_model_label") or DIRECTOR_MODELS.get(model_key, {}).get("label") or model_key)
+        existing_scene_lock = str(job.get("existing_scene_lock") or "")
+        use_drive = bool(job.get("drive_cache", True))
+        cache_acct = str(job.get("drive_cache_account") or "auto")
+        check_updates = bool(job.get("drive_check_updates", True))
+        cpu_attempted = False
+        t0 = time.monotonic()
+
+        try:
+            self._log(job_id, f"🆓 [{acct}] 正在连接 Free CPU 运行时（gpu=None, high_mem=False, 0 CCU）...")
+            cpu_attempted = True
+            self.adapter.exec_code(
+                account=acct,
+                session_name=sess,
+                code="import pathlib; pathlib.Path('/content/h3_bin').mkdir(parents=True, exist_ok=True); print('cpu_ready')",
+                gpu=None,
+                high_mem=False,
+                auto_create=True,
+                timeout_sec=120.0,
+            )
+            self._record_touched_session(job_id, acct, sess, "free")
+
+            self._call_with_transient_retry(
+                job_id,
+                acct,
+                "上传导演脚本",
+                lambda: self.adapter.upload_file(
+                    account=acct,
+                    session_name=sess,
+                    local_path=self.remote_worker_path,
+                    remote_path="content/h3_bin/remote_worker.py",
+                ),
+                cancel_ev,
+            )
+
+            remote_auth_abs = ""
+            if use_drive:
+                try:
+                    remote_auth_abs, _ = self._prepare_ephemeral_drive_auth(
+                        job_id=job_id,
+                        acct=acct,
+                        sess=sess,
+                        remote_auth_rel=f"{remote_base}/.drive_director_auth.json",
+                        cache_account=cache_acct,
+                        local_scratch_dir=job_dir / "input",
+                        cancel_ev=cancel_ev,
+                        step_tag="director",
+                    )
+                except Exception as drv_exc:
+                    self._log(job_id, f"⚠️ 未能获取 Drive 凭据，将直接从 HF 拉取导演模型：{drv_exc}")
+                    remote_auth_abs = ""
+
+            remote_status = f"/{remote_base}/director_status.json"
+            remote_output = f"/{remote_base}/director_output.json"
+            remote_log = f"/{remote_base}/director.log"
+            cmd_args = [
+                "/usr/bin/python3",
+                "-u",
+                "/content/h3_bin/remote_worker.py",
+                "--director-suggest",
+                f"--idea={idea}",
+                "--duration-sec",
+                str(duration_sec),
+                "--pacing-mode",
+                pacing_mode,
+                "--num-acts",
+                str(num_acts),
+                "--beats-per-act",
+                str(beats_per_act),
+                "--model-key",
+                model_key,
+                f"--existing-scene-lock={existing_scene_lock}",
+                "--director-dir",
+                "/content/h3_director",
+                "--status",
+                remote_status,
+                "--output",
+                remote_output,
+            ]
+            if remote_auth_abs:
+                cmd_args.extend(["--drive-auth", remote_auth_abs])
+            if not check_updates:
+                cmd_args.append("--no-check-updates")
+
+            launch_code = (
+                "import pathlib, subprocess\n"
+                f"st_p = pathlib.Path({remote_status!r})\n"
+                f"out_p = pathlib.Path({remote_output!r})\n"
+                "st_p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "st_p.unlink(missing_ok=True)\n"
+                "out_p.unlink(missing_ok=True)\n"
+                f"log_f = open({remote_log!r}, 'w', encoding='utf-8')\n"
+                f"cmd = {cmd_args!r}\n"
+                "proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "print(f'LAUNCHED:{proc.pid}')\n"
+            )
+            l_res = self._call_with_transient_retry(
+                job_id,
+                acct,
+                "启动 0-CCU 导演进程",
+                lambda: self.adapter.exec_code(
+                    account=acct,
+                    session_name=sess,
+                    code=launch_code,
+                    gpu=None,
+                    high_mem=False,
+                    auto_create=False,
+                    timeout_sec=60.0,
+                ),
+                cancel_ev,
+            )
+            l_out = str((l_res or {}).get("stdout") or "").strip()
+            pid = 0
+            if l_out and l_out.splitlines()[-1].startswith("LAUNCHED:"):
+                with contextlib.suppress(ValueError):
+                    pid = int(l_out.splitlines()[-1].split(":", 1)[1].strip())
+
+            poll_code = (
+                "import json, os, pathlib\n"
+                f"st_p = pathlib.Path({remote_status!r})\n"
+                f"out_p = pathlib.Path({remote_output!r})\n"
+                "alive = False\n"
+                f"if {pid} > 0:\n"
+                "    try:\n"
+                f"        os.kill({pid}, 0)\n"
+                "        alive = True\n"
+                "    except OSError:\n"
+                "        alive = False\n"
+                "    if alive:\n"
+                f"        sp = pathlib.Path('/proc/{pid}/stat')\n"
+                "        if sp.is_file():\n"
+                "            try:\n"
+                "                parts = sp.read_text(encoding='utf-8', errors='ignore').rsplit(')', 1)[-1].split()\n"
+                "                if parts and parts[0] == 'Z':\n"
+                "                    alive = False\n"
+                "            except Exception:\n                pass\n"
+                "st = {}\n"
+                "if st_p.is_file():\n"
+                "    try:\n        st = json.loads(st_p.read_text(encoding='utf-8-sig'))\n"
+                "    except Exception:\n        st = {}\n"
+                "out_data = None\n"
+                "if out_p.is_file():\n"
+                "    try:\n        out_data = json.loads(out_p.read_text(encoding='utf-8-sig'))\n"
+                "    except Exception:\n        out_data = None\n"
+                "print(json.dumps({'alive': alive, 'status': st, 'output': out_data}, ensure_ascii=False))\n"
+            )
+
+            deadline = time.monotonic() + 1800.0
+            dir_result: Optional[Dict[str, Any]] = None
+            consecutive_poll_errs = 0
+            while time.monotonic() < deadline:
+                if cancel_ev.is_set() or self._shutting_down:
+                    raise InterruptedError("AI 导演任务已取消")
+                try:
+                    p_res = self.adapter.exec_code(
+                        account=acct,
+                        session_name=sess,
+                        code=poll_code,
+                        gpu=None,
+                        high_mem=False,
+                        auto_create=False,
+                        timeout_sec=35.0,
+                    )
+                    consecutive_poll_errs = 0
+                except Exception as poll_exc:
+                    consecutive_poll_errs += 1
+                    self._log(job_id, f"⚠️ 导演轮询瞬态异常（第 {consecutive_poll_errs} 次）：{poll_exc}")
+                    if consecutive_poll_errs >= 5:
+                        raise RuntimeError(f"导演任务轮询连续失败：{poll_exc}") from poll_exc
+                    if cancel_ev.wait(min(self.drive_upload_poll_sec, 3.0)):
+                        raise InterruptedError("AI 导演任务已取消")
+                    continue
+
+                p_out = str((p_res or {}).get("stdout") or "").strip()
+                p_obj: Dict[str, Any] = {}
+                if p_out:
+                    with contextlib.suppress(Exception):
+                        p_obj = json.loads(p_out.splitlines()[-1])
+                st = p_obj.get("status") if isinstance(p_obj.get("status"), dict) else {}
+                out_obj = p_obj.get("output") if isinstance(p_obj.get("output"), dict) else None
+                if out_obj is not None:
+                    dir_result = out_obj
+                stage = str(st.get("stage") or "")
+                if st.get("message"):
+                    with self._lock:
+                        j_u = self._jobs.get(job_id)
+                        if j_u:
+                            j_u["status_text"] = str(st["message"])
+                            if st.get("step_pct") is not None:
+                                j_u["progress_pct"] = float(st["step_pct"])
+                            self._save_job_locked(j_u)
+                if stage == "done":
+                    if dir_result is None and isinstance(st.get("result"), dict):
+                        dir_result = dict(st["result"])
+                    break
+                if stage == "failed":
+                    raise RuntimeError(str(st.get("error") or "CPU AI 导演推理失败"))
+                if not p_obj.get("alive", True) and pid > 0:
+                    if dir_result is None and isinstance(st.get("result"), dict):
+                        dir_result = dict(st["result"])
+                    break
+                if cancel_ev.wait(min(self.drive_upload_poll_sec, 4.0)):
+                    raise InterruptedError("AI 导演任务已取消")
+
+            if not isinstance(dir_result, dict) or not isinstance(dir_result.get("acts"), list):
+                read_out_res = self.adapter.exec_code(
+                    account=acct,
+                    session_name=sess,
+                    code=f"import pathlib; p = pathlib.Path({remote_output!r}); print(p.read_text(encoding='utf-8-sig') if p.is_file() else '')",
+                    gpu=None,
+                    high_mem=False,
+                    auto_create=False,
+                    timeout_sec=30.0,
+                )
+                raw_out_txt = str((read_out_res or {}).get("stdout") or "").strip()
+                if raw_out_txt:
+                    with contextlib.suppress(Exception):
+                        parsed_out = json.loads(raw_out_txt)
+                        if isinstance(parsed_out, dict):
+                            dir_result = parsed_out
+
+            if not isinstance(dir_result, dict) or not isinstance(dir_result.get("acts"), list):
+                raise RuntimeError("未获取到 AI 导演生成的分镜结果 JSON。")
+
+            final_director_result: Dict[str, Any] = {
+                "scene_lock": str(dir_result.get("scene_lock") or "").strip(),
+                "acts": [str(a or "").strip() for a in (dir_result.get("acts") or [])],
+                "soundscape": str(dir_result.get("soundscape") or "").strip(),
+                "model_key": str(dir_result.get("model_key") or model_key),
+                "model_label": str(dir_result.get("model_label") or model_label),
+                "elapsed_sec": round(float(dir_result.get("elapsed_sec") or (time.monotonic() - t0)), 1),
+            }
+            if dir_result.get("drive_cache_path"):
+                final_director_result["drive_cache_path"] = str(dir_result["drive_cache_path"])
+
+            with self._lock:
+                j = self._jobs[job_id]
+                j["director_result"] = final_director_result
+                j["state"] = "completed"
+                j["progress_pct"] = 100.0
+                j["status_text"] = (
+                    f"✅ 0-CCU AI 导演分镜已生成（{len(final_director_result['acts'])} 段 · "
+                    f"{final_director_result['model_label']} · {final_director_result['elapsed_sec']}s）"
+                )
+                self._save_job_locked(j)
+            self._log(job_id, "✅ 0-CCU AI 导演分镜生成完成，已持久化并释放 Free CPU 运行时。")
+        except InterruptedError:
+            self._log(job_id, "🛑 0-CCU AI 导演任务已取消。")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "cancelled"
+                    j["status_text"] = "AI 导演任务已取消"
+                    self._save_job_locked(j)
+        except Exception as exc:
+            self._log(job_id, f"❌ 0-CCU AI 导演失败：{exc}")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "failed"
+                    j["error"] = str(exc)
+                    j["status_text"] = f"AI 导演失败：{exc}"
+                    self._save_job_locked(j)
+        finally:
+            if cpu_attempted:
+                with contextlib.suppress(Exception):
+                    self.adapter.stop_runtime(account=acct, session_name=sess, stop_all_for_account=False)
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["active_runtime"] = None
+                    self._save_job_locked(j)
 
     def shutdown(self) -> None:
         self._shutting_down = True
@@ -3479,9 +4824,15 @@ class H3JobManager:
             self._retry_events[jid].set()
         for jid in list(self._watcher_stops):
             self._stop_anchor_watcher(jid)
+        for jid in list(self._warm_lease_stops):
+            self._stop_all_pro_sessions_for_job(jid)
         cur = threading.current_thread()
         with self._lock:
-            threads = list(self._worker_threads.values()) + list(self._watcher_threads.values())
+            threads = (
+                list(self._worker_threads.values())
+                + list(self._watcher_threads.values())
+                + list(self._warm_lease_threads.values())
+            )
         for th in threads:
             if th.is_alive() and th is not cur:
                 th.join(timeout=3.0)

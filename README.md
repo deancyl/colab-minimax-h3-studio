@@ -1,6 +1,6 @@
 # Colab MiniMax-H3 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.2.0)
+[![Release](https://img.shields.io/badge/release-v0.3.0-blue.svg)](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.3.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Google Colab T4/L4/A100](https://img.shields.io/badge/Colab-Free%20T4%20%7C%20Pro%20L4%2FA100-F9AB00.svg)](notebooks/)
@@ -53,7 +53,7 @@ flowchart LR
 
 | 目录 | 面向人群 | 特点与入口 |
 | :--- | :--- | :--- |
-| **[`desktop-studio/`](desktop-studio/)** | Windows 桌面重度用户（**最推荐**） | 独立无黑框桌面应用，内置挂机模式（Goal-Loop）、Pro L4/A100 专属引擎、Google Drive 断点续传、大白话实时日志与 FFmpeg 无缝合成。👉 [桌面端安装指南](desktop-studio/README.md) 或直接下载 [Release v0.2.0 便携包](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.2.0) |
+| **[`desktop-studio/`](desktop-studio/)** | Windows 桌面重度用户（**最推荐**） | 独立无黑框桌面应用，内置挂机模式（Goal-Loop）、Pro L4/A100 专属引擎、0-CCU CPU 预热缓存、4B AI 导演、三关键帧二创与 FFmpeg 无缝合成。👉 [桌面端安装指南](desktop-studio/README.md) 或直接下载 [Release v0.3.0 便携包](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.3.0) |
 | **[`notebooks/`](notebooks/)** | 零本机安装 / 浏览器直接使用 | 3 份经实测的 Google Colab Notebook（可视化工作室版、免费 T4 GDrive 缓存版、Pro L4 高速版），点开即跑。👉 [Notebook 使用说明](notebooks/README.md) |
 | **[`skill/colab-minimax-h3/`](skill/colab-minimax-h3/SKILL.md)** | Antigravity / Claude / 自动化 Agent 用户 | 标准化 `SKILL.md` 规范，可直接导入 AI 编程助手触发 `/colab-minimax-h3` 自动化出片流水线。 |
 
@@ -75,7 +75,7 @@ flowchart LR
 ## 快速上手（Windows 桌面客户端）
 
 ### 方式 1：直接下载 Release 便携包（推荐）
-1. 前往 [Releases](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.2.0) 下载 `Colab-MiniMax-H3-Studio-v0.2.0-Windows-Portable.zip` 并解压到任意英文/无特殊字符路径。
+1. 前往 [Releases](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.3.0) 下载 `Colab-MiniMax-H3-Studio-v0.3.0-Windows-Portable.zip` 并解压到任意英文/无特殊字符路径。
 2. 确认本机已安装 **Python 3.10+** 与 **FFmpeg**（如无 `ffmpeg`，安装脚本会提示）。
 3. 右键或终端运行一键安装：
    ```powershell

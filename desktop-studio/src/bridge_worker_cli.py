@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 
 def _setup_sys_path() -> Path:
@@ -24,7 +25,45 @@ def _setup_sys_path() -> Path:
     return bridge_home
 
 
+def _atomic_replace_with_retry(src: Path, dst: Path, retries: int = 8, base_delay: float = 0.04) -> None:
+    delay = max(0.01, float(base_delay))
+    for attempt in range(max(1, int(retries))):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(0.5, delay * 1.5)
+
+
+def _patch_bridge_storage_retries(storage_mod: Any) -> None:
+    """Retry transient Windows WinError 5/32 locks in colab-bridge's atomic_write_bytes without editing colab-bridge."""
+    orig: Callable[[Path, bytes], None] | None = getattr(storage_mod, "atomic_write_bytes", None)
+    if orig is None or getattr(orig, "_h3_win_retry_patched", False):
+        return
+
+    def _retrying_atomic_write_bytes(path: Path, payload: bytes) -> None:
+        delay = 0.04
+        for attempt in range(8):
+            try:
+                orig(path, payload)
+                return
+            except PermissionError:
+                if attempt >= 7:
+                    raise
+                time.sleep(delay)
+                delay = min(0.5, delay * 1.5)
+
+    setattr(_retrying_atomic_write_bytes, "_h3_win_retry_patched", True)
+    storage_mod.atomic_write_bytes = _retrying_atomic_write_bytes
+
+
 def _build_local_service(bridge_home: Path) -> Any:
+    import storage as _bridge_storage
+    _patch_bridge_storage_retries(_bridge_storage)
+
     from auth_manager import AuthManager
     from colab_service import ColabService
     from router import AccountRouter
@@ -314,7 +353,7 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             return str(d_c["id"])
 
         req_acc = str(params.get("account") or "auto").strip()
-        pref_acc = str(params.get("preferred_account") or "").strip()
+        pref_acc = str(params.get("preferred_account") or "auto").strip()
         cached_qp = params.get("cached_quota_projects") if isinstance(params.get("cached_quota_projects"), dict) else {}
         include_token = bool(params.get("include_token", True))
         auto_enable = bool(params.get("auto_enable", True))
@@ -526,7 +565,7 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
                     cur_off += len(part)
         if total_sz > 0 and part_p.stat().st_size != total_sz:
             return {"ok": False, "found": True, "error": "partial_download_incomplete"}
-        os.replace(part_p, local_dest)
+        _atomic_replace_with_retry(part_p, local_dest)
         return {"ok": True, "found": True, "file_id": fid, "size": local_dest.stat().st_size}
 
     if action == "upload_drive_job_file":

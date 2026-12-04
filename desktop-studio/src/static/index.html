@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Colab MiniMax-H3 Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
 </head>
 <body>
   <header class="topbar">
@@ -26,16 +26,17 @@
     </div>
   </header>
 
-  <div id="restartBanner" class="alert-box warn" hidden style="position:sticky;top:0;z-index:95;margin:0 20px;box-shadow:0 4px 12px rgba(0,0,0,0.12);" role="status" aria-live="polite">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-      <span>⚠️ 检测到后台服务运行的是旧版本代码，当前已安装新功能（实时预览 / 清晰试镜 / 480p 8步精修）。请在手头任务结束后点击右上角<strong>「安全退出」</strong>并重新双击桌面图标重启。</span>
+  <div id="restartBanner" class="alert-box warn sticky-banner" hidden role="status" aria-live="polite">
+    <div class="banner-row">
+      <span>⚠️ 检测到后台服务运行的是旧版本代码，磁盘已安装最新升级。请在手头任务结束后安全退出并重新双击桌面图标重启。</span>
+      <button type="button" id="btnBannerShutdown" class="btn small danger">一键安全退出以重启</button>
     </div>
   </div>
 
-  <div id="autoResumeBanner" class="alert-box free" hidden style="position:sticky;top:4px;z-index:94;margin:6px 20px 0;box-shadow:0 4px 12px rgba(0,0,0,0.12);" role="status" aria-live="polite">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+  <div id="autoResumeBanner" class="alert-box free sticky-banner" hidden role="status" aria-live="polite">
+    <div class="banner-row">
       <span id="autoResumeText">🎯 检测到上次未完成的挂机任务，将在 10 秒后自动断点续拍...</span>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <div class="banner-actions">
         <button type="button" id="btnAutoResumeNow" class="btn small primary">立即断点续拍</button>
         <button type="button" id="btnAutoResumeCancel" class="btn small">取消自动续拍</button>
       </div>
@@ -44,9 +45,10 @@
 
   <main class="workspace">
     <aside class="sidebar">
-      <section class="card" aria-labelledby="compute-heading">
-        <div class="card-header">
+      <section class="card compact-card" aria-labelledby="compute-heading">
+        <div class="card-header compact-header">
           <h2 id="compute-heading" class="card-title">1. 算力模式与账号池</h2>
+          <button type="button" id="btnPoolRefresh" class="btn xs">刷新</button>
         </div>
 
         <fieldset class="clean-fieldset">
@@ -56,166 +58,194 @@
               <input type="radio" id="modeFree" name="compute_mode" value="free" class="visually-hidden" checked>
               <label for="modeFree">
                 <span class="mode-title">免费版 (Free)</span>
-                <span class="mode-desc">仅 Free 账号 · 锁定 T4 · 零扣费</span>
+                <span class="mode-desc">锁定 T4 · 零扣费</span>
               </label>
             </div>
             <div class="mode-option">
               <input type="radio" id="modePro" name="compute_mode" value="pro" class="visually-hidden">
               <label for="modePro">
                 <span class="mode-title">付费版 (Pro)</span>
-                <span class="mode-desc">仅 Pro 账号 · 消耗算力单元</span>
+                <span class="mode-desc">消耗 CCU · 自动止损</span>
               </label>
             </div>
           </div>
         </fieldset>
 
-        <div id="modeNotice" class="alert-box free" role="status" aria-live="polite">
-          当前为免费模式：只使用 Free 账号并强制使用免费 T4；断线或 503 时自动切换下一张 Free 账号接力，绝不误扣 Pro 账号。
+        <div id="modeNotice" class="info-capsule free" role="status" aria-live="polite" title="免费模式已隔离保护：仅使用 Free 账号并强制使用免费 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。">
+          <span id="modeNoticeText" class="info-capsule-text">Free 隔离锁定 T4 · 自动多号接力 0 扣费</span>
+          <span class="help-tip" tabindex="0" aria-label="模式说明" title="免费模式已隔离保护：仅使用 Free 账号并强制使用免费 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。">?</span>
         </div>
 
-        <div class="field">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <span class="field-label">可用账号（按当前模式自动隔离，可多选接力）</span>
-            <button type="button" id="btnPoolRefresh" class="btn small">刷新</button>
+        <div class="field compact-field">
+          <div class="field-inline-head">
+            <span class="field-label">可用账号 <span class="help-tip" tabindex="0" title="按当前 Free/Pro 模式自动隔离，可多选接力；鼠标悬停账号胶囊可查看完整邮箱与详细冷却时间。">?</span></span>
+            <span id="accountSyncStatus" class="hint compact-sync" role="status" aria-live="polite"></span>
           </div>
-          <div id="accountSyncStatus" class="hint" role="status" aria-live="polite"></div>
           <div id="accountList" class="account-list scroller"></div>
         </div>
 
-        <div class="field">
-          <span class="field-label">GPU 硬件</span>
+        <div class="field compact-field">
           <div id="freeGpuBox">
-            <div id="freeGpuBadge" class="gpu-locked-pill">
-              NVIDIA T4 GPU（15GB VRAM · 免费防扣费锁定）
+            <div class="gpu-policy-row">
+              <div id="freeGpuBadge" class="gpu-locked-pill compact-pill" title="NVIDIA T4 GPU（15GB VRAM · 免费防扣费锁定）">
+                T4 15GB · 锁定
+              </div>
+              <div class="policy-select-wrap">
+                <label for="waitPolicySelect" class="visually-hidden">T4 抢占重试策略</label>
+                <select id="waitPolicySelect" name="wait_policy" title="T4 遇 503 机房暂满时的自动退避蹲卡策略">
+                  <option value="balanced_15m">守卡 15m（默认）</option>
+                  <option value="fast_3m">快速重试 3m</option>
+                  <option value="persistent">死磕挂机（不限）</option>
+                </select>
+              </div>
             </div>
-            <div class="field" style="margin-top:8px;">
-              <label for="waitPolicySelect">T4 抢占重试策略（遇 503 机房暂满自动退避蹲卡）</label>
-              <select id="waitPolicySelect" name="wait_policy">
-                <option value="balanced_15m">持续守卡（默认 · 最多等 15 分钟）</option>
-                <option value="fast_3m">快速重试（最多等 3 分钟）</option>
-                <option value="persistent">死磕挂机（直到抢到 T4 或手动停止）</option>
-              </select>
-            </div>
+            <div id="waitPolicyLinkHint" class="hint linked-hint" hidden>🔗 已随挂机模式联动为「死磕挂机」</div>
           </div>
+
           <div id="proGpuBox" hidden>
-            <label for="gpuSelect" class="visually-hidden">选择 Pro GPU 型号</label>
-            <select id="gpuSelect" name="gpu">
-              <option value="L4">L4 GPU（24GB · 推荐性价比高）</option>
-              <option value="T4">T4 GPU（15GB · 低消费）</option>
-              <option value="A100">A100 GPU（40GB+ · 极速）</option>
-              <option value="G4">G4 GPU（Pro 可选）</option>
-              <option value="H100">H100 GPU（旗舰加速）</option>
-            </select>
-            <label class="inline-check" for="highMemCheck">
-              <input type="checkbox" id="highMemCheck" name="high_mem">
-              <span>启用高系统内存（High-RAM，Pro GPU 加速模型常驻）</span>
-            </label>
+            <div class="pro-gpu-row">
+              <label for="gpuSelect" class="visually-hidden">选择 Pro GPU 型号</label>
+              <select id="gpuSelect" name="gpu">
+                <option value="L4">L4 GPU（24GB · 推荐性价比高）</option>
+                <option value="T4">T4 GPU（15GB · 低消费）</option>
+                <option value="A100">A100 GPU（40GB+ · 极速）</option>
+                <option value="G4">G4 GPU（Pro 可选）</option>
+                <option value="H100">H100 GPU（旗舰加速）</option>
+              </select>
+              <label class="inline-check compact-check" for="highMemCheck" title="启用 High-RAM 高系统内存，Pro GPU 加速模型常驻">
+                <input type="checkbox" id="highMemCheck" name="high_mem">
+                <span>高内存</span>
+              </label>
+            </div>
           </div>
         </div>
       </section>
 
-      <section class="card" aria-labelledby="spec-heading">
-        <div class="card-header">
-          <h2 id="spec-heading" class="card-title">2. 时长与画质档位</h2>
+      <section class="card compact-card" aria-labelledby="spec-heading">
+        <div class="card-header compact-header">
+          <h2 id="spec-heading" class="card-title">2. 时长、画质与挂机</h2>
+          <span id="specSyncHint" class="spec-sync-pill" hidden></span>
         </div>
-        <div id="specSyncHint" class="hint" hidden style="margin:0 0 8px;color:var(--accent);font-weight:600;"></div>
 
         <fieldset class="clean-fieldset">
-          <legend class="field-label">成片目标时长</legend>
-          <div class="radio-pills" style="margin-top: 6px;">
+          <legend class="visually-hidden">成片目标时长</legend>
+          <div class="radio-pills">
             <div class="radio-pill">
               <input type="radio" id="dur5" name="duration_sec" value="5" class="visually-hidden">
-              <label for="dur5">5 秒 (1幕)</label>
+              <label for="dur5">5s</label>
             </div>
             <div class="radio-pill">
               <input type="radio" id="dur15" name="duration_sec" value="15" class="visually-hidden" checked>
-              <label for="dur15">15 秒 (1幕)</label>
+              <label for="dur15">15s</label>
             </div>
             <div class="radio-pill">
               <input type="radio" id="dur30" name="duration_sec" value="30" class="visually-hidden">
-              <label for="dur30">30 秒 (2幕)</label>
+              <label for="dur30">30s</label>
             </div>
             <div class="radio-pill">
               <input type="radio" id="dur60" name="duration_sec" value="60" class="visually-hidden">
-              <label for="dur60">60 秒 (4幕)</label>
+              <label for="dur60">60s</label>
             </div>
           </div>
         </fieldset>
 
-        <div class="field">
-          <label for="auditionPresetSelect">第 1 步 5 秒试镜画质（用于生成定妆锚点帧）</label>
-          <select id="auditionPresetSelect" name="audition_preset">
-            <option value="balanced" selected>清晰定妆（推荐 · 480p 6步 · 防锁糊）</option>
-            <option value="speed">极速草稿（480p 4步 · 仅看构图动作）</option>
-          </select>
+        <div class="compact-select-grid">
+          <div class="field compact-field" id="pacingModeField">
+            <label for="pacingModeSelect">分镜节奏 <span id="pacingModeTip" class="help-tip" tabindex="0" title="15s/5s 保持单幕（15s 自动走 PW 4 拍）；30s/60s 可切换 15s 叙事、10s 高密或 5s 快切。">?</span></label>
+            <select id="pacingModeSelect" name="pacing_mode">
+              <option value="narrative" selected>电影叙事（15s/幕 · 4拍）</option>
+              <option value="film_6">高密分镜（10s/镜 · 2拍）</option>
+              <option value="fast_cut">MV 快切（5s/镜 · 独立）</option>
+            </select>
+            <span id="pacingModeHint" class="visually-hidden"></span>
+          </div>
+
+          <div class="field compact-field">
+            <label for="auditionPresetSelect">试镜画质 <span class="help-tip" tabindex="0" title="第 1 步 5 秒试镜画质（用于生成定妆锚点帧）；5 秒成片若与试镜同档将直接复用零重拍。">?</span></label>
+            <select id="auditionPresetSelect" name="audition_preset">
+              <option value="balanced" selected>清晰定妆（480p 6步）</option>
+              <option value="speed">极速草稿（480p 4步）</option>
+            </select>
+          </div>
         </div>
 
-        <div class="field">
-          <label for="presetSelect">第 2 阶段正式连拍画质</label>
+        <div class="field compact-field">
+          <label for="presetSelect">正式连拍画质 <span class="help-tip" tabindex="0" title="免费 T4 拍高清长片首推「高清快出」；5 秒成片若与第 1 步试镜档位一致，选帧后直接复用试镜 MP4 零重拍。">?</span></label>
           <select id="presetSelect" name="preset_key">
             <option value="speed">极速草稿（480p · 4步 · 最快验证）</option>
             <option value="balanced" selected>标准清晰（480p · 6步 · 均衡稳拍）</option>
             <option value="quality_480p">高清快出（推荐 · 480p 8步 + AI 2x超分至960p）</option>
             <option value="quality">原生 720p 电影级（Free T4 6+2步防超时 / Pro 6+3步）</option>
           </select>
-          <span class="hint">5 秒成片若与第 1 步试镜档位一致，确认选帧后直接复用试镜 MP4 零重拍；免费 T4 拍高清长片首推「高清快出」。</span>
         </div>
 
-        <div id="etaBadge" class="alert-box" role="status" aria-live="polite">
-          预计耗时：15 秒均衡档位在 T4 上约 22–26 分钟（不含首次安装依赖）。
+        <div id="etaBadge" class="eta-capsule" role="status" aria-live="polite">
+          预计耗时：15 秒标准清晰 · T4 约 22–26 分钟
         </div>
 
-        <div class="field" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border, #e2e8f0);">
-          <label class="inline-check" for="goalModeCheck" style="margin:0;">
-            <input type="checkbox" id="goalModeCheck" name="goal_mode">
-            <span><strong>🎯 挂机模式（Goal-Loop · 无人值守自动续传与守卡）</strong></span>
-          </label>
-          <span class="hint" style="margin-top:4px;display:block;">Free 自动多号死磕接力直到成片；Pro 遇 503 持续守望抢卡 + 中断自愈断点恢复；全程支持一键手动打断。</span>
-          <div id="goalModeOptions" hidden style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(37,99,235,0.05);border:1px solid rgba(37,99,235,0.18);">
-            <label class="inline-check" for="goalAutoAnchorCheck" style="margin:0;">
-              <input type="checkbox" id="goalAutoAnchorCheck" name="goal_auto_anchor" checked>
-              <span>试镜后自动选最清晰锚点帧直奔全片（无人值守推荐）</span>
+        <div class="sidebar-divider-block">
+          <div class="goal-head-row">
+            <label class="inline-check compact-check" for="goalModeCheck">
+              <input type="checkbox" id="goalModeCheck" name="goal_mode">
+              <span><strong>🎯 挂机模式</strong></span>
             </label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
-              <div>
-                <label for="goalMaxHoursSelect">最长守望时长</label>
+            <span class="help-tip" tabindex="0" title="无人值守 Goal-Loop：勾选后自动联动 T4 策略为「死磕挂机」；Free 自动多号接力直到成片，Pro 遇 503 持续守望 + 断点自愈，随时可手停。">?</span>
+          </div>
+          <div id="goalModeOptions" class="goal-options-compact" hidden>
+            <label class="inline-check compact-check" for="goalAutoAnchorCheck">
+              <input type="checkbox" id="goalAutoAnchorCheck" name="goal_auto_anchor" checked>
+              <span>自动选最清晰锚点帧直奔全片</span>
+            </label>
+            <div class="goal-two-col">
+              <div class="compact-mini-field">
+                <label for="goalMaxHoursSelect">守望上限</label>
                 <select id="goalMaxHoursSelect" name="goal_max_hours">
                   <option value="2">2 小时</option>
-                  <option value="6" selected>6 小时（推荐）</option>
+                  <option value="6" selected>6 小时</option>
                   <option value="12">12 小时</option>
-                  <option value="0">不限（直到完成或手停）</option>
+                  <option value="0">不限</option>
                 </select>
               </div>
-              <div>
-                <label for="goalMinCcuInput">Pro 止损余额下限 (CCU)</label>
+              <div class="compact-mini-field">
+                <label for="goalMinCcuInput">Pro 止损(CCU)</label>
                 <input type="number" id="goalMinCcuInput" name="goal_min_ccu_guard" value="15" min="0" max="500" step="1">
               </div>
             </div>
           </div>
         </div>
 
-        <div class="field" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border, #e2e8f0);">
-          <label class="inline-check" for="driveCacheCheck" style="margin:0;">
-            <input type="checkbox" id="driveCacheCheck" name="drive_cache" checked>
-            <span><strong>Google Drive 模型缓存与断点续传</strong>（换机免重下 + 分幕云端断点恢复）</span>
-          </label>
-          <div id="driveCacheOptions" style="margin-top:8px;">
-            <label for="driveCacheAccountSelect">共享缓存网盘账号（1 份缓存全账号共用）</label>
-            <select id="driveCacheAccountSelect" name="drive_cache_account">
-              <option value="auto" selected>自动选择已就绪的大空间网盘账号</option>
-            </select>
-            <label class="inline-check" for="driveCheckUpdatesCheck" style="margin-top:6px;">
-              <input type="checkbox" id="driveCheckUpdatesCheck" name="drive_check_updates" checked>
-              <span>启动前核验 HuggingFace 版本（仅更新时重下并覆写缓存）</span>
+        <div class="sidebar-divider-block">
+          <div class="drive-status-bar">
+            <label class="inline-check compact-check drive-toggle-label" for="driveCacheCheck" title="Google Drive 模型缓存与断点续传（换机免重下 + 分幕云端断点恢复）">
+              <input type="checkbox" id="driveCacheCheck" name="drive_cache" checked>
+              <span id="driveCacheStatusHint" class="drive-status-summary">☁️ 检测网盘缓存...</span>
             </label>
-            <div id="driveCacheStatusHint" class="hint" style="margin-top:4px;">正在检测可用网盘缓存账号...</div>
-            <div id="driveActionBox" class="alert-box warn" hidden style="margin-top:8px;">
-              <div id="driveActionText" style="margin-bottom:8px;"></div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" id="btnDriveOpenUrl" class="btn small primary">打开浏览器同意条款</button>
-                <button type="button" id="btnDriveEnableUrl" class="btn small" hidden>前往 API 启用页</button>
-                <button type="button" id="btnDriveRecheck" class="btn small">我已点完，立即启用并检测</button>
-              </div>
+            <div class="drive-bar-actions">
+              <button type="button" id="btnDrivePrewarm" class="btn xs" title="用空闲 Free CPU 0-CCU 提前拉取当前档位权重至网盘">⚡ 0-CCU 预热</button>
+              <button type="button" id="btnDriveSettingsToggle" class="btn xs" aria-expanded="false" aria-controls="driveCacheOptions" title="展开或收起网盘缓存高级设置">⚙️ 网盘设置</button>
+            </div>
+          </div>
+          <div id="drivePrewarmStatus" class="hint drive-prewarm-line" hidden></div>
+
+          <div id="driveCacheOptions" class="drive-options-drawer" hidden>
+            <div class="field compact-field" style="margin-top:0;">
+              <label for="driveCacheAccountSelect">共享缓存网盘账号</label>
+              <select id="driveCacheAccountSelect" name="drive_cache_account">
+                <option value="auto" selected>自动选择已就绪的大空间网盘账号</option>
+              </select>
+            </div>
+            <label class="inline-check compact-check" for="driveCheckUpdatesCheck">
+              <input type="checkbox" id="driveCheckUpdatesCheck" name="drive_check_updates" checked>
+              <span>启动前核验 HuggingFace 版本（仅更新时覆写缓存）</span>
+            </label>
+          </div>
+
+          <div id="driveActionBox" class="alert-box warn" hidden>
+            <div id="driveActionText" style="margin-bottom:6px;"></div>
+            <div class="banner-actions">
+              <button type="button" id="btnDriveOpenUrl" class="btn xs primary">打开浏览器同意条款</button>
+              <button type="button" id="btnDriveEnableUrl" class="btn xs" hidden>前往 API 启用页</button>
+              <button type="button" id="btnDriveRecheck" class="btn xs">我已点完，立即检测</button>
             </div>
           </div>
         </div>
@@ -224,7 +254,7 @@
 
     <section class="main-stage">
       <div id="resumeBanner" class="card alert-box warn" hidden>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div class="banner-row">
           <div>
             <strong>发现未完成断点任务：</strong>
             <span id="resumeBannerText"></span>
@@ -233,94 +263,210 @@
         </div>
       </div>
 
-      <section class="card" aria-labelledby="script-heading">
-        <div class="card-header">
+      <section class="card workbench-card" aria-labelledby="script-heading">
+        <div class="workbench-header">
           <h2 id="script-heading" class="card-title">3. 剧本描述与素材上传</h2>
-          <div class="template-bar">
-            <button type="button" class="btn small tpl-btn" data-tpl="dance">舞台热舞</button>
-            <button type="button" class="btn small tpl-btn" data-tpl="cafe">治愈日常</button>
-            <button type="button" class="btn small tpl-btn" data-tpl="scifi">科幻空镜</button>
-            <button type="button" class="btn small tpl-btn" data-tpl="custom">空白清空</button>
+          <div class="workbench-tabs" role="tablist" aria-label="剧本与创作工作台">
+            <button type="button" id="tabBtnScript" class="workbench-tab active" role="tab" aria-selected="true" aria-controls="tabPanelScript" data-tab="script">📝 剧本与微调</button>
+            <button type="button" id="tabBtnDirector" class="workbench-tab" role="tab" aria-selected="false" aria-controls="tabPanelDirector" data-tab="director">🎬 0-CCU AI 导演</button>
+            <button type="button" id="tabBtnRemix" class="workbench-tab" role="tab" aria-selected="false" aria-controls="tabPanelRemix" data-tab="remix">🎞️ 二创换主角 (Remix)</button>
           </div>
         </div>
 
         <form id="jobForm" method="POST" action="/api/jobs">
-          <div class="field" style="margin-top:0;">
-            <label for="sceneLockInput">主角外观与固定场景描述（全程锁死防漂移）</label>
-            <textarea id="sceneLockInput" name="scene_lock" rows="3" required placeholder="描述主角发型、服装、画风、镜头景别与场景背景（例如：现代动漫赛璐璐风格，固定平视中景全身镜头...）"></textarea>
-            <span class="hint">建议明确人物穿着、光线与景别；不要把跨幕剧烈变化的动作写在这里。</span>
-          </div>
+          <div id="tabPanelScript" class="workbench-panel" role="tabpanel" aria-labelledby="tabBtnScript">
+            <div class="script-toolbar">
+              <div class="template-bar" aria-label="示例剧本模板">
+                <span class="toolbar-label">模板：</span>
+                <button type="button" class="btn small tpl-btn" data-tpl="dance">舞台热舞</button>
+                <button type="button" class="btn small tpl-btn" data-tpl="cafe">治愈日常</button>
+                <button type="button" class="btn small tpl-btn" data-tpl="scifi">科幻空镜</button>
+                <button type="button" class="btn small tpl-btn" data-tpl="custom">空白清空</button>
+              </div>
+              <div class="toolbar-right">
+                <button type="button" id="btnSplitBeats" class="btn small primary">✨ 一键按节拍拆拍</button>
+              </div>
+            </div>
 
-          <div id="hallucinationWarn" class="alert-box warn" hidden role="status" aria-live="polite">
-            检测到包含「骑马 / horse」等易产生高脚长腿幻觉词汇，后端已自动触发防崩坏保护后缀。
-          </div>
+            <div class="field" style="margin-top:10px;">
+              <label for="sceneLockInput">主角外观与固定场景描述（全程锁死防漂移） <span class="help-tip" tabindex="0" title="建议明确人物发型、服装、光线与景别（150~300 字最佳）；不要把跨幕剧烈变化的动作写在这里。">?</span></label>
+              <textarea id="sceneLockInput" name="scene_lock" class="auto-resize-ta" rows="3" required placeholder="描述主角发型、服装、画风、镜头景别与场景背景（例如：现代动漫赛璐璐风格，固定平视中景全身镜头...）"></textarea>
+            </div>
 
-          <div class="acts-grid" id="actsGrid">
-            <div class="act-field" data-act="1">
-              <label for="act1Input">第 1 幕动作与表情</label>
-              <textarea id="act1Input" name="act_1" rows="2" placeholder="描述第 1 幕的核心动作..."></textarea>
+            <div id="hallucinationWarn" class="alert-box warn" hidden role="status" aria-live="polite">
+              检测到包含「骑马 / horse」等易产生高脚长腿幻觉词汇，后端已自动触发防崩坏保护后缀。
             </div>
-            <div class="act-field" data-act="2" hidden>
-              <label for="act2Input">第 2 幕动作与镜头互动</label>
-              <textarea id="act2Input" name="act_2" rows="2" placeholder="承接第 1 幕结尾继续动作..."></textarea>
-            </div>
-            <div class="act-field" data-act="3" hidden>
-              <label for="act3Input">第 3 幕动作变化</label>
-              <textarea id="act3Input" name="act_3" rows="2" placeholder="第 3 幕动作推进..."></textarea>
-            </div>
-            <div class="act-field" data-act="4" hidden>
-              <label for="act4Input">第 4 幕收尾定格动作</label>
-              <textarea id="act4Input" name="act_4" rows="2" placeholder="最终收尾定格动作..."></textarea>
-            </div>
-          </div>
+            <div id="promptLintWarn" class="alert-box warn" hidden role="status" aria-live="polite"></div>
 
-          <details class="advanced-box">
-            <summary>可选增强素材（上传主角定妆照跳过试镜 / 外挂 BGM / 音效词 / 标题与种子）</summary>
-            <div class="upload-grid">
-              <div class="field" style="margin-top:0;">
-                <label for="refImageInput">主角定妆参考图（PNG/JPG，上传后可跳过 5 秒试镜）</label>
-                <input type="file" id="refImageInput" name="ref_image" accept="image/png,image/jpeg,image/webp">
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <span id="refImageName" class="hint">未选择定妆图</span>
-                  <button type="button" id="btnClearRef" class="btn small" hidden>清除</button>
+            <div class="acts-grid" id="actsGrid">
+              <div class="act-field" data-act="1">
+                <div class="act-card-head">
+                  <label for="act1Input">第 1 幕动作与表情</label>
+                  <button type="button" class="btn xs act-raw-toggle" data-act="1" hidden>单框源码</button>
                 </div>
+                <textarea id="act1Input" name="act_1" class="act-raw-ta auto-resize-ta" rows="2" placeholder="描述第 1 幕的核心动作..."></textarea>
+                <div class="beat-timeline" data-act="1" hidden></div>
               </div>
-              <div class="field" style="margin-top:0;">
-                <label for="bgmAudioInput">背景音乐 BGM（MP3/WAV，自动 32kHz 分幕驱动口型/节拍）</label>
-                <input type="file" id="bgmAudioInput" name="bgm_audio" accept="audio/*">
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <span id="bgmAudioName" class="hint">不上传则由模型自动生成背景音</span>
-                  <button type="button" id="btnClearBgm" class="btn small" hidden>清除</button>
+              <div class="act-field" data-act="2" hidden>
+                <div class="act-card-head">
+                  <label for="act2Input">第 2 幕动作与镜头互动</label>
+                  <button type="button" class="btn xs act-raw-toggle" data-act="2" hidden>单框源码</button>
                 </div>
+                <textarea id="act2Input" name="act_2" class="act-raw-ta auto-resize-ta" rows="2" placeholder="承接第 1 幕结尾继续动作..."></textarea>
+                <div class="beat-timeline" data-act="2" hidden></div>
               </div>
-              <div class="field" style="margin-top:0;">
-                <label for="soundscapeInput">原生音效与氛围描述（英文效果更佳）</label>
-                <input type="text" id="soundscapeInput" name="soundscape" placeholder="Clean natural ambient sound matching the scene.">
+              <div class="act-field" data-act="3" hidden>
+                <div class="act-card-head">
+                  <label for="act3Input">第 3 幕动作变化</label>
+                  <button type="button" class="btn xs act-raw-toggle" data-act="3" hidden>单框源码</button>
+                </div>
+                <textarea id="act3Input" name="act_3" class="act-raw-ta auto-resize-ta" rows="2" placeholder="第 3 幕动作推进..."></textarea>
+                <div class="beat-timeline" data-act="3" hidden></div>
               </div>
-              <div style="display:grid;grid-template-columns:1fr 120px;gap:8px;">
+              <div class="act-field" data-act="4" hidden>
+                <div class="act-card-head">
+                  <label for="act4Input">第 4 幕收尾定格动作</label>
+                  <button type="button" class="btn xs act-raw-toggle" data-act="4" hidden>单框源码</button>
+                </div>
+                <textarea id="act4Input" name="act_4" class="act-raw-ta auto-resize-ta" rows="2" placeholder="最终收尾定格动作..."></textarea>
+                <div class="beat-timeline" data-act="4" hidden></div>
+              </div>
+            </div>
+
+            <details id="advancedAssetsBox" class="advanced-box">
+              <summary>可选增强素材（上传主角定妆照跳过试镜 / 外挂 BGM / 音效词 / 标题与种子）</summary>
+              <div class="upload-grid">
                 <div class="field" style="margin-top:0;">
-                  <label for="titleInput">任务名称（用于输出文件命名）</label>
-                  <input type="text" id="titleInput" name="title" placeholder="例如：dance_01">
+                  <label for="refImageInput">主角定妆参考图（PNG/JPG，上传后可跳过 5 秒试镜）</label>
+                  <input type="file" id="refImageInput" name="ref_image" accept="image/png,image/jpeg,image/webp">
+                  <div class="file-status-row">
+                    <span id="refImageName" class="hint">未选择定妆图</span>
+                    <button type="button" id="btnClearRef" class="btn xs" hidden>清除</button>
+                  </div>
                 </div>
                 <div class="field" style="margin-top:0;">
-                  <label for="seedInput">随机种子</label>
-                  <input type="number" id="seedInput" name="seed" value="2028" min="1" max="2147483647">
+                  <label for="bgmAudioInput">背景音乐 BGM（MP3/WAV，自动 32kHz 分幕驱动口型/节拍）</label>
+                  <input type="file" id="bgmAudioInput" name="bgm_audio" accept="audio/*">
+                  <div class="file-status-row">
+                    <span id="bgmAudioName" class="hint">不上传则由模型自动生成背景音</span>
+                    <button type="button" id="btnClearBgm" class="btn xs" hidden>清除</button>
+                  </div>
+                </div>
+                <div class="field" style="margin-top:0;">
+                  <label for="soundscapeInput">原生音效与氛围描述（英文效果更佳）</label>
+                  <input type="text" id="soundscapeInput" name="soundscape" placeholder="Clean natural ambient sound matching the scene.">
+                </div>
+                <div class="title-seed-grid">
+                  <div class="field" style="margin-top:0;">
+                    <label for="titleInput">任务名称（输出文件命名）</label>
+                    <input type="text" id="titleInput" name="title" placeholder="例如：dance_01">
+                  </div>
+                  <div class="field" style="margin-top:0;">
+                    <label for="seedInput">随机种子</label>
+                    <input type="number" id="seedInput" name="seed" value="2028" min="1" max="2147483647">
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <div class="form-actions">
+              <button type="submit" id="btnStartAudition" class="btn primary">
+                第 1 步：5 秒快速试镜（先看主角与画风）
+              </button>
+              <button type="button" id="btnSkipAudition" class="btn" disabled>
+                跳过试镜：直接按定妆图连拍全片
+              </button>
+            </div>
+          </div>
+
+          <div id="tabPanelDirector" class="workbench-panel" role="tabpanel" aria-labelledby="tabBtnDirector" hidden>
+            <div id="directorPanel" class="director-workspace">
+              <div class="director-top-row">
+                <div>
+                  <h3 class="panel-subtitle">🎬 Colab 0-CCU AI 导演编排（免费 CPU · 无审查 4B）</h3>
+                  <p class="hint" style="margin:2px 0 0;">自动对齐左侧当前时长与分镜节奏，仅调度闲置 Free 账号 0-CCU 纯 CPU 推理，完成后自动释放实例。</p>
+                </div>
+                <div class="aspect-toggle-group" role="group" aria-label="画幅方向快捷切换">
+                  <span class="toolbar-label">画幅：</span>
+                  <button type="button" class="btn xs aspect-btn active" data-aspect="auto">默认</button>
+                  <button type="button" class="btn xs aspect-btn" data-aspect="9:16">9:16 竖屏</button>
+                  <button type="button" class="btn xs aspect-btn" data-aspect="16:9">16:9 横屏</button>
+                </div>
+              </div>
+
+              <div class="field" style="margin-top:10px;">
+                <label for="directorIdeaInput">创意梗概 / 剧情想法</label>
+                <textarea id="directorIdeaInput" class="auto-resize-ta" rows="4" placeholder="输入一句创意、角色设定或分镜方向（例如：雨夜霓虹天台，机甲少女拔刀迎击无人机并纵身跃下）..."></textarea>
+              </div>
+
+              <div class="director-controls-row">
+                <select id="directorModelSelect" aria-label="AI 导演模型">
+                  <option value="qwen3_4b_abliterated" selected>Qwen3-4B-Instruct-2507 无审查版（默认 · 4B CPU）</option>
+                  <option value="qwen25_3b_abliterated">Josiefied-Qwen2.5-3B 无审查极速版</option>
+                </select>
+                <button type="button" id="btnDirectorSuggest" class="btn primary">🎬 0-CCU CPU 生成分镜剧本</button>
+                <button type="button" id="btnCancelDirector" class="btn danger" hidden>停止导演任务</button>
+                <button type="button" id="btnApplyDirectorResult" class="btn" hidden>采纳 AI 分镜结果</button>
+              </div>
+
+              <div id="directorHint" class="alert-box free" role="status" aria-live="polite">
+                仅调度闲置 Free 账号 0-CCU 纯 CPU 推理，完成后自动释放实例（绝不消耗 Pro 算力）。
+              </div>
+
+              <div id="directorPreviewCard" class="director-preview-card" hidden>
+                <div class="director-preview-head">
+                  <strong id="directorPreviewTitle">✨ AI 分镜生成结果预览</strong>
+                  <button type="button" id="btnDirectorApplyAndEdit" class="btn small primary">回填剧本并切到编辑页</button>
+                </div>
+                <div id="directorPreviewBody" class="director-preview-body"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="tabPanelRemix" class="workbench-panel" role="tabpanel" aria-labelledby="tabBtnRemix" hidden>
+            <div id="remixPanel" class="remix-workspace">
+              <div class="remix-step-card">
+                <div class="remix-step-title">第 1 步：上传源视频并提取 3 张原始关键帧</div>
+                <div class="remix-upload-row">
+                  <input type="file" id="remixVideoInput" accept="video/mp4,video/webm,video/quicktime">
+                  <button type="button" id="btnRemixExtract" class="btn small primary">提取 3 张原始关键帧</button>
+                </div>
+                <div id="remixExtractStatus" class="hint" style="margin-top:6px;">上传原视频后自动抽取 10% / 50% / 90% 关键帧</div>
+              </div>
+
+              <div class="remix-step-card">
+                <div class="remix-step-title">第 2 步：按需替换 1~3 张新主角关键帧（未替换的帧自动保留原帧）</div>
+                <div id="remixFramesEmpty" class="hint">完成第 1 步提取后，将在此展示 3 张关键帧与独立替换上传槽。</div>
+                <div id="remixFramesGrid" class="remix-frames-grid" hidden></div>
+              </div>
+
+              <div class="remix-step-card">
+                <div class="remix-step-title">第 3 步：填写两段桥接动作与音效，发起 FL2VA 二创</div>
+                <div class="remix-bridge-grid">
+                  <div class="field" style="margin-top:0;">
+                    <label for="remixAct1Input">第 1 段桥接动作（关键帧 1 → 2，留空则沿用剧本第 1 幕）</label>
+                    <textarea id="remixAct1Input" class="auto-resize-ta" rows="2" placeholder="Smoothly bridge from keyframe 1 to keyframe 2 with natural motion."></textarea>
+                  </div>
+                  <div class="field" style="margin-top:0;">
+                    <label for="remixAct2Input">第 2 段桥接动作（关键帧 2 → 3，留空则沿用剧本第 2 幕）</label>
+                    <textarea id="remixAct2Input" class="auto-resize-ta" rows="2" placeholder="Smoothly bridge from keyframe 2 to keyframe 3 with coherent staging."></textarea>
+                  </div>
+                </div>
+                <div class="field" style="margin-top:8px;">
+                  <label for="remixSoundscapeInput">二创音效描述（留空则沿用「可选增强素材」中的音效词）</label>
+                  <input type="text" id="remixSoundscapeInput" placeholder="Clean natural ambient stereo sound matching the remixed character.">
+                </div>
+                <div id="remixSubmitRow" class="remix-submit-row" hidden>
+                  <button type="button" id="btnStartRemix" class="btn primary">启动三关键帧桥接二创（2 段 FL2VA + 重生立体声）</button>
+                  <span class="hint" style="margin:0;">自动复用左侧算力/画质与可选 BGM 设置。</span>
                 </div>
               </div>
             </div>
-          </details>
+          </div>
 
+          <div id="warmReuseHintBanner" class="alert-box free" hidden role="status" aria-live="polite" style="margin-top:10px;"></div>
           <div id="activeJobGuardBanner" class="alert-box warn" hidden role="status" aria-live="polite" style="margin-top:10px;"></div>
           <div id="formError" class="alert-box pro" hidden role="alert"></div>
-
-          <div class="form-actions">
-            <button type="submit" id="btnStartAudition" class="btn primary">
-              第 1 步：5 秒快速试镜（先看主角与画风）
-            </button>
-            <button type="button" id="btnSkipAudition" class="btn" disabled>
-              跳过试镜：直接按定妆图连拍全片
-            </button>
-          </div>
         </form>
       </section>
 
@@ -330,7 +476,7 @@
             <h2 id="active-job-heading" class="card-title">当前任务：<span id="jobTitleText">-</span></h2>
             <p class="brand-sub" id="jobMetaText">-</p>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <div class="banner-actions">
             <span id="jobStatePill" class="pill">-</span>
             <button type="button" id="btnReleaseRuntime" class="btn small" hidden>立即释放运行时</button>
             <button type="button" id="btnCancelJob" class="btn small danger" hidden>停止任务</button>
@@ -351,16 +497,16 @@
         <div id="jobStatusText" class="status-human" role="status" aria-live="polite">准备中...</div>
 
         <div id="goalStatusBar" class="alert-box free" hidden role="status" aria-live="polite" style="margin-top:8px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div class="banner-row">
             <span id="goalStatusText">🎯 挂机模式运行中...</span>
             <button type="button" id="btnGoalManualStop" class="btn small danger">手动打断挂机</button>
           </div>
         </div>
 
         <div id="gpuWaitBar" class="alert-box warn" hidden role="status" aria-live="polite">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div class="banner-row">
             <span id="gpuWaitText">正在排队抢占 T4 显卡...</span>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <div class="banner-actions">
               <button type="button" id="btnInterrupt412Retry" class="btn small danger" hidden>打断已有实例并重试</button>
               <button type="button" id="btnRetryGpuNow" class="btn small primary">立即再抢一轮</button>
             </div>
@@ -369,8 +515,18 @@
 
         <div id="keepaliveBar" class="alert-box free" hidden role="status" aria-live="polite"></div>
 
+        <div id="warmLeaseBanner" class="alert-box free" hidden role="status" aria-live="polite" style="margin-top:10px;">
+          <div class="banner-row">
+            <span id="warmLeaseText">🔥 Pro 热机宽限期保活中...</span>
+            <div class="banner-actions">
+              <button type="button" id="btnReuseWarmLease" class="btn small primary">继续用此热机拍下一条</button>
+              <button type="button" id="btnReleaseWarmLease" class="btn small danger">立即释放热机止损</button>
+            </div>
+          </div>
+        </div>
+
         <div id="livePreviewBox" class="alert-box" hidden style="margin-top:12px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div class="banner-row">
             <label class="inline-check" for="autoPreviewCheck" style="margin:0;">
               <input type="checkbox" id="autoPreviewCheck" checked>
               <span>自动随心跳预览（25s 顺带回传 · 0 额外请求）</span>
@@ -413,7 +569,7 @@
         <details class="logs-box">
           <summary>实时执行日志（支持自由选中复制 · 自动大白话解读）</summary>
           <div class="logs-toolbar">
-            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <div class="banner-actions">
               <button type="button" id="btnToggleLogMode" class="btn small">当前：大白话（切原始日志）</button>
               <button type="button" id="btnToggleLogScroll" class="btn small">暂停自动滚底</button>
               <span id="logScrollHint" class="hint" style="margin:0;"></span>
@@ -477,6 +633,7 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=26"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>
+

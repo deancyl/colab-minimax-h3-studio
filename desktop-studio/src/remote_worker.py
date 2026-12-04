@@ -10,10 +10,12 @@ This file is BOTH:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import runpy
@@ -154,46 +156,137 @@ DURATION_MAP: Dict[str, Dict[str, int]] = {
     "60": {"seconds": 60, "acts": 4, "frames_per_act": 360},
 }
 
+PACING_MODES: Dict[str, Dict[str, Any]] = {
+    "narrative": {
+        "key": "narrative",
+        "label": "电影叙事（15s/幕 · PW 4拍递进）",
+        "desc": "60s=4幕×15s(16拍) / 30s=2幕×15s(8拍)，长镜头连贯叙事",
+        "plans": {
+            "5": {"acts": 1, "frames_per_act": 124, "beats_per_act": 1},
+            "15": {"acts": 1, "frames_per_act": 360, "beats_per_act": 4},
+            "30": {"acts": 2, "frames_per_act": 360, "beats_per_act": 4},
+            "60": {"acts": 4, "frames_per_act": 360, "beats_per_act": 4},
+        },
+    },
+    "film_6": {
+        "key": "film_6",
+        "label": "高密电影分镜（10s/镜 · PW 2拍）",
+        "desc": "60s=6镜×10s(12拍) / 30s=3镜×10s(6拍)，信息密度更高",
+        "plans": {
+            "5": {"acts": 1, "frames_per_act": 124, "beats_per_act": 1},
+            "15": {"acts": 1, "frames_per_act": 360, "beats_per_act": 4},
+            "30": {"acts": 3, "frames_per_act": 240, "beats_per_act": 2},
+            "60": {"acts": 6, "frames_per_act": 240, "beats_per_act": 2},
+        },
+    },
+    "fast_cut": {
+        "key": "fast_cut",
+        "label": "MV 快切（5s/镜 · FG 独立动作）",
+        "desc": "60s=12镜×5s / 30s=6镜×5s，每5秒独立单窗零动作重复",
+        "plans": {
+            "5": {"acts": 1, "frames_per_act": 124, "beats_per_act": 1},
+            "15": {"acts": 1, "frames_per_act": 360, "beats_per_act": 4},
+            "30": {"acts": 6, "frames_per_act": 124, "beats_per_act": 1},
+            "60": {"acts": 12, "frames_per_act": 124, "beats_per_act": 1},
+        },
+    },
+}
+
+DIRECTOR_MODELS: Dict[str, Dict[str, Any]] = {
+    "qwen3_4b_abliterated": {
+        "key": "qwen3_4b_abliterated",
+        "label": "Qwen3-4B-Instruct-2507 无审查版（默认 · 4B CPU）",
+        "repo": "mradermacher/Qwen3-4B-Instruct-2507-abliterated-GGUF",
+        "filename": "Qwen3-4B-Instruct-2507-abliterated.Q4_K_M.gguf",
+        "hf_url": "https://huggingface.co/mradermacher/Qwen3-4B-Instruct-2507-abliterated-GGUF/resolve/main/Qwen3-4B-Instruct-2507-abliterated.Q4_K_M.gguf",
+        "default": True,
+    },
+    "qwen25_3b_abliterated": {
+        "key": "qwen25_3b_abliterated",
+        "label": "Josiefied-Qwen2.5-3B 无审查极速版",
+        "repo": "mradermacher/Josiefied-Qwen2.5-3B-Instruct-abliterated-v1-i1-GGUF",
+        "filename": "Josiefied-Qwen2.5-3B-Instruct-abliterated-v1.i1-Q4_K_M.gguf",
+        "hf_url": "https://huggingface.co/mradermacher/Josiefied-Qwen2.5-3B-Instruct-abliterated-v1-i1-GGUF/resolve/main/Josiefied-Qwen2.5-3B-Instruct-abliterated-v1.i1-Q4_K_M.gguf",
+        "default": False,
+    },
+}
+
 TEMPLATES: Dict[str, Dict[str, Any]] = {
     "dance": {
-        "name": "舞台热舞（动漫风）",
+        "name": "舞台热舞（动漫风 · 多拍分镜）",
         "scene_lock": (
-            "现代动漫赛璐璐风格，固定平视中景全身镜头。橙色双马尾、黑色发卡、红色战斗服少女"
+            "现代动漫赛璐璐风格，平视中景全身镜头。橙色双马尾、黑色发卡、红色战斗服少女"
             "站在金属桁架与暖色聚光灯舞台中央，单人独舞，干净空舞台，画面锐利清晰。"
         ),
         "acts": [
-            "她跟着轻快电子节拍在舞台中央左右摇摆热身，双膝微蹲，双手交叉在胸前随鼓点有节奏地上下摆动，笑容自信",
-            "她高举右手在头顶画圈挥舞，双脚随节拍左右轻快跨步律动，橙色双马尾在聚光灯下飞扬",
-            "她双手叉腰随节拍摆动肩膀和脚步，随后热情地向镜头挥手互动，保持干净稳定的舞台中景",
-            "她完成一个充满活力的原地旋转，稳稳停在舞台中央张开双臂自信定格谢幕微笑",
+            "[0-4s] 她在舞台中央由静止起手，右脚轻点地面起拍，双手从身侧抬至胸前交叉 || "
+            "[4-8s] 双膝微蹲随鼓点向左侧滑步，肩部俐落律动，橙色双马尾随节奏甩起 || "
+            "[8-12s] 镜头略微推近至中近景，她右手高举划过头顶，左手叉腰展现自信眨眼笑容 || "
+            "[12-15s] 镜头微拉回全身，她顺势向右跨步稳住重心，双臂展开完成第1幕收束定格",
+            "[0-4s] 承接展开姿态，她左脚前踏切入快节奏跨步，双臂交替前后挥摆带动衣角 || "
+            "[4-8s] 她以脚尖为轴完成半圈转身回眸，发梢在暖色追光下划出清晰弧线 || "
+            "[8-12s] 镜头跟移至微仰拍，她连续两次高抬膝跳跃击掌，舞台地面倒影同步跃动 || "
+            "[12-15s] 稳稳落地微屈膝缓冲，右手指向镜头前方向观众抛出一记利落手势",
+            "[0-4s] 她收手回到胸前随重低音做慢动作波浪律动，身体重心从左脚缓缓移向右脚 || "
+            "[4-8s] 节奏突然加快，她双手交替在身前画八字切拍，脚步敏捷交叉横移 || "
+            "[8-12s] 切入中近景特写，她侧头微笑向镜头热情挥手互动，聚光灯在她发卡上闪亮 || "
+            "[12-15s] 镜头缓拉，她收回手臂微弯腰蓄力，为最终大旋转高潮做好起势准备",
+            "[0-4s] 她猛然蹬地发力，在舞台中央展开一记干净利落的高速 360 度旋转 || "
+            "[4-8s] 旋转收尾时双臂斜向上大幅度张开，橙色双马尾与裙摆在空中飘散 || "
+            "[8-12s] 镜头推进捕捉她灿烂自信的谢幕特写表情，右手轻抚胸口微微喘息微笑 || "
+            "[12-15s] 镜头平稳拉开至完整舞台中景，她高举双臂定格在暖色聚光灯柱中央完美谢幕",
         ],
         "soundscape": "Energetic upbeat electronic dance beat, crisp rhythmic footsteps on stage floor.",
     },
     "cafe": {
-        "name": "治愈日常短剧",
+        "name": "治愈日常短剧（多拍分镜）",
         "scene_lock": (
-            "温暖电影感动漫风格，固定三脚架中景镜头。身穿米白色针织毛衣的年轻女孩"
-            "坐在阳光洒入的木质咖啡馆窗边，桌上放着陶瓷咖啡杯与小绿植。"
+            "温暖电影感动漫风格，自然窗光中景镜头。身穿米白色针织毛衣的年轻女孩"
+            "坐在阳光洒入的木质咖啡馆窗边，桌上放着陶瓷咖啡杯、笔记本与小绿植。"
         ),
         "acts": [
-            "她轻轻端起桌上的温热咖啡轻抿一口，望向窗外洒进来的金色阳光露出温柔微笑",
-            "她放下咖啡杯，翻开面前的笔记本，拿起钢笔认真写下几行字，微风吹动窗边纱帘",
-            "她抬头看着窗外飘落的金色银杏叶，手指轻点桌面感受悠闲宁静的午后时光",
-            "她合上笔记本，双手捧着温热的杯子对着镜头轻轻点头致意，光线温暖柔和",
+            "[0-4s] 午后金色阳光斜照木桌，她双手轻触陶瓷杯壁感受温度，缓缓将咖啡端至唇边 || "
+            "[4-8s] 她轻抿一口温热咖啡，睫毛微垂露出满足神情，杯口升起细腻白色热气 || "
+            "[8-12s] 镜头轻推至侧脸近景，她转头望向窗外街道，眼眸映出暖色日光的温柔笑意 || "
+            "[12-15s] 她稳稳将咖啡杯放回杯垫，指尖轻敲杯耳，镜头缓拉恢复舒缓窗边构图",
+            "[0-4s] 她伸手翻开桌面的米黄色纸质笔记本，纸页在微风中轻响并摊平在阳光下 || "
+            "[4-8s] 右手拧开复古钢笔帽，笔尖落纸流畅写下几行字迹，左手轻压书页边缘 || "
+            "[8-12s] 镜头微移特写手部与侧颜，微风吹动窗边半透明纱帘轻轻拂过她的肩头 || "
+            "[12-15s] 她停笔思索片刻，将钢笔轻轻夹在书页间，抬头望向远处露出灵光一闪的浅笑",
+            "[0-4s] 窗外一片金色银杏叶旋转飘落贴近玻璃，吸引她的视线顺势向右上方追随 || "
+            "[4-8s] 她双手托腮手肘轻撑木桌，专注欣赏窗外随风起舞的落叶与斑驳树影 || "
+            "[8-12s] 阳光角度微微移动，暖色光斑滑过她的毛衣袖口，她指尖随节拍轻点桌面 || "
+            "[12-15s] 她舒展双肩轻吐一口气，收回视线重新落回面前的笔记本与绿植盆栽",
+            "[0-4s] 她轻柔合上笔记本并理齐边角，将钢笔整齐摆放在封皮一侧 || "
+            "[4-8s] 双手重新捧起尚有余温的陶瓷咖啡杯，身体微微前倾转向镜头方向 || "
+            "[8-12s] 镜头缓推至温暖近景，她对着镜头轻轻点头致意，眼角弯起治愈微笑 || "
+            "[12-15s] 镜头平稳微拉定格，窗边纱帘轻扬，咖啡馆午后暖光与她的笑容平静收尾",
         ],
         "soundscape": "Soft cozy cafe ambience, gentle acoustic guitar, faint clink of ceramic cup and soft breeze.",
     },
     "scifi": {
-        "name": "科幻电影空镜",
+        "name": "科幻电影空镜（多拍分镜）",
         "scene_lock": (
-            "写实 35mm 科幻电影风格，平稳柔和前推镜头。一座被细雨打湿的未来玻璃天桥，"
+            "写实 35mm 科幻电影风格，宽银幕电影质感。一座被细雨打湿的未来玻璃天桥，"
             "远方是暮色薄雾与霓虹倒影交织的赛博朋克巨型都市天际线。"
         ),
         "acts": [
-            "镜头平稳掠过被细雨打湿的玻璃天桥地面，远处霓虹全息招牌在薄雾中缓缓亮起",
-            "几架流线型低空悬浮穿梭机从玻璃廊桥外侧有序滑过，尾灯在雨幕中拉出柔和光轨",
-            "天空云层透出冷蓝与暖橙交织的暮色光束，整座未来都市的立体交通灯火渐次点亮",
-            "镜头缓缓停驻在天桥尽头的观景平台，宽阔的未来天际线与雨夜倒影平静定格",
+            "[0-4s] 摄影机低角度掠过被细雨打湿的玻璃天桥表面，雨滴溅起细密水纹与冷蓝反光 || "
+            "[4-8s] 镜头平稳前推，两侧金属扶手上的导引灯带由近及远依次亮起暖橙色光芒 || "
+            "[8-12s] 远方摩天楼群的巨型全息广告在暮色薄雾中逐层显现，霓虹色彩铺满雨幕 || "
+            "[12-15s] 镜头略微抬升，展示整条悬浮玻璃天桥延伸向雾气深处的宏伟纵深构图",
+            "[0-4s] 画面左侧云雾中亮起两道锐利白光，一架流线型低空悬浮穿梭机破雾驶入 || "
+            "[4-8s] 镜头顺势微微右摇跟随，穿梭机从玻璃廊桥外侧近距离滑过，带起细雨气流 || "
+            "[8-12s] 后续两架编队穿梭机一高一低错落掠过，赤红尾灯在雨夜空气中拉出柔和光轨 || "
+            "[12-15s] 穿梭机群远去汇入高层立交光流，镜头稳住回望空旷静谧的雨中廊桥",
+            "[0-4s] 远方厚重云层裂开一道缝隙，冷蓝与暖橙交织的暮色光束斜斜穿透城市上空 || "
+            "[4-8s] 镜头缓缓向上仰移，巨型能源塔顶端的脉冲信标发出规律的青白色光环 || "
+            "[8-12s] 城市中层立体空中航道灯火渐次点亮，无数微光车流如星河在楼宇间穿梭 || "
+            "[12-15s] 细雨渐缓，玻璃天桥地面完整倒映出上下对称的赛博朋克璀璨夜景",
+            "[0-4s] 镜头沿天桥中轴继续平稳推进，前方开阔的环形玻璃观景平台逐渐清晰 || "
+            "[4-8s] 抵达观景台边缘，摄影机略微放缓速度并向左做大弧度缓摇环视天际线 || "
+            "[8-12s] 霓虹倒影与薄雾光柱在雨夜玻璃栏杆上交错折射，展现宏大静谧的未来尺度 || "
+            "[12-15s] 镜头最终稳稳停驻于宽阔天际线全景，雨幕微光与远方航道灯火平静定格",
         ],
         "soundscape": "Atmospheric sci-fi city hum, soft rainfall on glass, distant smooth hovercraft whoosh.",
     },
@@ -792,6 +885,250 @@ def resolve_runtime_plan(
     }
 
 
+def _calc_pw_window_count(num_frames: int) -> int:
+    """Calculate Wan2GP sliding window count: <=124f -> 1 (FG), 240f -> 2 (PW), 360f -> 4 (PW)."""
+    nf = int(num_frames)
+    if nf <= 124:
+        return 1
+    if nf <= 250:
+        return 2
+    return max(3, 1 + int(math.ceil((nf - 124) / 101.0)))
+
+
+def split_action_into_beats(action_text: str, num_windows: int) -> List[str]:
+    """Split an act's action prompt into `num_windows` distinct progressive beats for PW windows.
+
+    Supports explicit user delimiters:
+      - '||' separated segments
+      - '[拍1]...[拍2]...' / '【拍1】...' / '[Beat 1]...' markers
+      - '[0-4s]...[4-8s]...' / '[0~4s]...' time-range markers
+      - Multi-line paragraphs/lines
+    When the user supplies only a single general sentence, decomposes it into progressive stages
+    (opening setup -> dynamic progression -> close-up climax -> pull-back resolved end pose)
+    so every PW window has a distinct `detailed_description`.
+    """
+    n_win = max(1, int(num_windows))
+    raw = str(action_text or "").strip()
+    if not raw:
+        raw = "自然流畅地完成表演动作"
+
+    if n_win == 1:
+        cleaned_single, _ = guard_prompt_text(raw)
+        return [re.sub(r"[\r\n]+", " ", cleaned_single).strip()]
+
+    explicit_parts: List[str] = []
+    # 1. Explicit '||' delimiter
+    if "||" in raw:
+        explicit_parts = [p.strip() for p in raw.split("||") if p.strip()]
+    else:
+        # 2. Explicit [拍k] / 【拍k】 / [Beat k] / [0-4s] / [0~4s] markers
+        marker_pat = re.compile(
+            r"(?:(?<=^)|(?<=\s)|(?<=[。；;，,]))"
+            r"(?:\[\s*(?:拍\s*\d+|beat\s*\d+|window\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]"
+            r"|【\s*(?:拍\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*】)",
+            re.IGNORECASE,
+        )
+        matches = list(marker_pat.finditer(raw))
+        if len(matches) >= 2:
+            for i, m in enumerate(matches):
+                start = m.start()
+                end = matches[i + 1].start() if (i + 1) < len(matches) else len(raw)
+                seg = raw[start:end].strip()
+                if seg:
+                    explicit_parts.append(seg)
+        else:
+            # 3. Explicit multi-line input
+            lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw) if ln.strip()]
+            if len(lines) >= 2:
+                explicit_parts = lines
+
+    # Normalize explicit parts to single-line guarded strings
+    def _clean_seg(seg: str) -> str:
+        c, _ = guard_prompt_text(seg)
+        return re.sub(r"[\r\n]+", " ", c).strip()
+
+    if len(explicit_parts) >= 2:
+        cleaned_parts = [_clean_seg(p) for p in explicit_parts if _clean_seg(p)]
+        if len(cleaned_parts) >= n_win:
+            if len(cleaned_parts) == n_win:
+                result = cleaned_parts
+            else:
+                result = cleaned_parts[: n_win - 1] + ["；".join(cleaned_parts[n_win - 1 :])]
+        else:
+            # Fewer explicit beats than windows: expand proportionally with distinct continuation cues
+            result = []
+            for wi in range(n_win):
+                src_idx = min(len(cleaned_parts) - 1, (wi * len(cleaned_parts)) // n_win)
+                base_seg = cleaned_parts[src_idx]
+                if base_seg in result:
+                    result.append(f"[Beat {wi + 1}/{n_win} continuation] Smoothly advance and vary motion from prior beat: {base_seg}")
+                else:
+                    result.append(base_seg)
+        # Guarantee strict uniqueness across all windows
+        deduped: List[str] = []
+        seen: set[str] = set()
+        for wi, seg in enumerate(result):
+            cand = seg
+            if cand in seen:
+                cand = f"[Beat {wi + 1}/{n_win}] {cand}"
+            seen.add(cand)
+            deduped.append(cand)
+        return deduped
+
+    # 4. Single general sentence -> automatic cinematic 4-beat (or N-beat) arc decomposition
+    base_clean = _clean_seg(raw)
+    if n_win == 2:
+        templates = [
+            f"[Beat 1/2 - Setup & Initiation] Smoothly establish framing and initiate the movement with clear starting posture and forward momentum: {base_clean}",
+            f"[Beat 2/2 - Climax & Resolved Pull-Back] Push the motion into its expressive peak, then gently pull back camera to settle into a clean resolved end pose: {base_clean}",
+        ]
+    elif n_win == 3:
+        templates = [
+            f"[Beat 1/3 - Opening Setup] Establish the scene and initiate the opening gesture smoothly from the starting stance: {base_clean}",
+            f"[Beat 2/3 - Dynamic Climax] Accelerate movement amplitude with an engaging medium close-up accent and vivid expression: {base_clean}",
+            f"[Beat 3/3 - Pull-Back Finale] Ease camera back to wide framing and finish in a poised, stable final pose: {base_clean}",
+        ]
+    elif n_win == 4:
+        templates = [
+            f"[Beat 1/4 - Opening Setup] Establish full staging and smoothly initiate the opening motion from a clear starting pose: {base_clean}",
+            f"[Beat 2/4 - Action Progression] Build kinetic momentum with wider posture shift, flowing limb motion, and gentle camera tracking: {base_clean}",
+            f"[Beat 3/4 - Close-Up Climax] Subtle push-in toward expressive medium close-up at the peak dramatic beat with heightened energy: {base_clean}",
+            f"[Beat 4/4 - Pull-Back Resolved Finale] Smoothly pull camera back to balanced framing and land cleanly in a confident held end pose: {base_clean}",
+        ]
+    else:
+        stage_names = [
+            "Opening Setup",
+            "Action Progression",
+            "Dynamic Escalation",
+            "Close-Up Climax",
+            "Pull-Back Resolved Finale",
+        ]
+        templates = []
+        for wi in range(n_win):
+            if wi == 0:
+                sname = stage_names[0]
+                cue = "Establish staging and smoothly initiate the opening motion"
+            elif wi == n_win - 1:
+                sname = stage_names[-1]
+                cue = "Pull camera back to balanced framing and settle into a clean final end pose"
+            elif wi == n_win - 2:
+                sname = stage_names[3]
+                cue = "Subtle push-in to highlight peak dramatic expression and motion climax"
+            else:
+                sname = stage_names[1 + ((wi - 1) % 2)]
+                cue = f"Progress motion dynamically in phase {wi + 1} with varied posture and subtle camera motion"
+            templates.append(f"[Beat {wi + 1}/{n_win} - {sname}] {cue}: {base_clean}")
+    return templates
+
+
+def _format_ref2va_window_prompt(
+    *,
+    cleaned_lock: str,
+    beat_action: str,
+    cleaned_soundscape: str,
+    num_refs: int,
+    has_leading_frame: bool,
+    is_continued_window: bool,
+    window_index: Optional[int] = None,
+) -> str:
+    """Build a single Ref2VA prompt block with exact Wan2GP Picture N numbering and zero blank lines.
+
+    Per Wan2GP (`minimax_h3_handler.py` & `prompt_enhancer.py`):
+      - Per window, pictures are numbered:
+          1. start frame or PW continued frame (<Picture 1>) if present
+          2. end image (not used in ref2va)
+          3. injected frames (none)
+          4. image_refs in order
+      - Therefore:
+          * When `has_leading_frame` is True (either `image_start` on Window 1/FG OR any PW Window 2+):
+              <Picture 1> = start/continued frame
+              <Picture 2> = image_refs[0] (anchor_ref)
+              <Picture 3> = image_refs[1] (prev_mid_ref, if len(refs) >= 2)
+          * Only when `has_leading_frame` is False (no `image_start` AND Window 1 / FG):
+              <Picture 1> = image_refs[0] (anchor_ref)
+              <Picture 2> = image_refs[1] (prev_mid_ref, if len(refs) >= 2)
+    """
+    ref_offset = 2 if has_leading_frame else 1
+    anchor_pic = f"<Picture {ref_offset}>"
+    prev_mid_pic = f"<Picture {ref_offset + 1}>" if num_refs >= 2 else ""
+
+    if has_leading_frame:
+        lead_desc = (
+            "<Picture 1> is the continued frame from the previous sliding window providing seamless motion and pose continuity. "
+            if is_continued_window
+            else "<Picture 1> is the exact opening continuity frame anchoring starting pose and framing. "
+        )
+        if prev_mid_pic:
+            subj_line = (
+                f"{lead_desc}"
+                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, outfit design, and lighting environment. "
+                f"{prev_mid_pic} is the immediate previous-act continuity frame providing visual tone and costume continuity."
+            )
+            summary_line = (
+                f"[reference generation] Continuing seamlessly from <Picture 1>, <Subject 1> performs dynamically "
+                f"with consistent identity from {anchor_pic} and visual tone continuity from {prev_mid_pic}."
+            )
+        else:
+            subj_line = (
+                f"{lead_desc}"
+                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, outfit design, and lighting environment."
+            )
+            summary_line = (
+                f"[reference generation] Continuing seamlessly from <Picture 1>, <Subject 1> performs dynamically "
+                f"with consistent identity from {anchor_pic}."
+            )
+        retention_line = (
+            f"<Subject 1> (appears in [Shot 1]): identity_preserved - exact face, hair, outfit design, and lighting "
+            f"atmosphere from {anchor_pic} stay consistent while continuing fluidly from <Picture 1> and evolving "
+            f"body posture, gestures, movement amplitude, and camera motion following [Shot 1]."
+        )
+    else:
+        if prev_mid_pic:
+            subj_line = (
+                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, outfit design, and lighting environment. "
+                f"{prev_mid_pic} is the immediate previous-act continuity frame providing visual tone and costume continuity."
+            )
+            summary_line = (
+                f"[reference generation] <Subject 1> performs dynamically inside the scene from {anchor_pic} "
+                f"while smoothly evolving motion and staging from {prev_mid_pic}."
+            )
+        else:
+            subj_line = (
+                f"<Subject 1> is the main character and setting in {anchor_pic}, preserving consistent identity, "
+                f"facial features, hairstyle, outfit design, and lighting environment."
+            )
+            summary_line = (
+                f"[reference generation] <Subject 1> performs dynamically inside the scene from {anchor_pic}."
+            )
+        retention_line = (
+            f"<Subject 1> (appears in [Shot 1]): identity_preserved - exact face, hair, outfit design, and lighting "
+            f"atmosphere from {anchor_pic} stay consistent, while body posture, gestures, movement amplitude, and "
+            f"subtle camera motion evolve naturally and dynamically following [Shot 1]."
+        )
+
+    lines: List[str] = []
+    if window_index is not None:
+        lines.append(f"# WINDOW {window_index:02d}")
+        lines.append("[/duration=4s,/overlap=18]")
+    lines.extend([
+        "subject_definitions:",
+        subj_line,
+        "summary:",
+        summary_line,
+        "retention_analysis:",
+        retention_line,
+        "detailed_description:",
+        f"[Shot 1] <Subject 1> {cleaned_lock}. {beat_action}",
+        f"overall_soundscape: {cleaned_soundscape}",
+        "non_diegetic_music: N/A",
+    ])
+    # Sanitize every line to guarantee zero internal newlines/blank lines inside a window
+    return "\n".join(re.sub(r"[\r\n]+", " ", ln).strip() for ln in lines if str(ln).strip())
+
+
 def build_wan2gp_task(
     *,
     scene_lock: str,
@@ -801,6 +1138,7 @@ def build_wan2gp_task(
     seed: int,
     soundscape: str = "Clean natural ambient sound matching the action.",
     image_start: str = "",
+    image_end: str = "",
     image_refs: Optional[List[str]] = None,
     audio_guide: str = "",
     compute_mode: str = "free",
@@ -810,12 +1148,16 @@ def build_wan2gp_task(
     triton_available: Optional[bool] = None,
 ) -> Dict[str, Any]:
     cleaned_lock, _ = guard_prompt_text(scene_lock)
-    cleaned_action, _ = guard_prompt_text(action_text)
     cleaned_lock = re.sub(r"[\r\n]+", " ", cleaned_lock).strip()
-    cleaned_action = re.sub(r"[\r\n]+", " ", cleaned_action).strip()
     cleaned_soundscape = re.sub(r"[\r\n]+", " ", str(soundscape or "")).strip() or "Clean natural ambient sound matching the action."
     refs = [r for r in (image_refs or []) if r]
-    use_ref2va = bool(refs)
+    has_image_start = bool(str(image_start or "").strip())
+    has_image_end = bool(str(image_end or "").strip())
+    use_ref2va = bool(refs) and not has_image_end
+    nf = int(num_frames)
+    is_pw = nf > 124
+    num_windows = _calc_pw_window_count(nf) if is_pw else 1
+
     plan = resolve_runtime_plan(
         hw,
         preset_key,
@@ -826,51 +1168,59 @@ def build_wan2gp_task(
         triton_available=triton_available,
     )
 
-    if use_ref2va:
-        if len(refs) >= 2:
-            prompt = (
-                "subject_definitions:\n"
-                "<Subject 1> is the main character and fixed background setting in <Picture 1>, preserving exact identity, "
-                "face, hair, outfit details, proportions, lighting, and stage architecture. "
-                "<Picture 2> is the immediate previous-act continuity frame showing the exact ongoing pose, lighting tone, and costume fold continuity.\n"
-                "summary:\n"
-                "[reference generation] <Subject 1> performs continuously inside the exact scene from <Picture 1> while maintaining seamless motion and visual continuity from <Picture 2>.\n"
-                "retention_analysis:\n"
-                "<Subject 1> (appears in [Shot 1]): fully_preserved - exact appearance, clothing, camera angle, "
-                "and background structure from <Picture 1> stay locked, seamlessly continuing the exact atmosphere of <Picture 2>.\n"
-                "detailed_description:\n"
-                f"[Shot 1] <Subject 1> {cleaned_lock}. {cleaned_action}\n"
-                f"overall_soundscape: {cleaned_soundscape}\n"
-                "non_diegetic_music: N/A"
+    if is_pw:
+        beats = split_action_into_beats(action_text, num_windows)
+        window_blocks: List[str] = []
+        for w_idx, beat_text in enumerate(beats, start=1):
+            is_continued = w_idx >= 2
+            has_leading = has_image_start or is_continued
+            if use_ref2va:
+                blk = _format_ref2va_window_prompt(
+                    cleaned_lock=cleaned_lock,
+                    beat_action=beat_text,
+                    cleaned_soundscape=cleaned_soundscape,
+                    num_refs=len(refs),
+                    has_leading_frame=has_leading,
+                    is_continued_window=is_continued,
+                    window_index=w_idx,
+                )
+            else:
+                blk_lines = [
+                    f"# WINDOW {w_idx:02d}",
+                    "[/duration=4s,/overlap=18]",
+                    f"integrated_multimodal_description: [Shot 1] {cleaned_lock}. {beat_text}",
+                    f"overall_soundscape: {cleaned_soundscape}",
+                    "non_diegetic_music: N/A",
+                ]
+                blk = "\n".join(re.sub(r"[\r\n]+", " ", ln).strip() for ln in blk_lines if ln.strip())
+            window_blocks.append(blk)
+        prompt = "\n\n".join(window_blocks)
+    else:
+        cleaned_action, _ = guard_prompt_text(action_text)
+        cleaned_action = re.sub(r"[\r\n]+", " ", cleaned_action).strip()
+        if use_ref2va:
+            prompt = _format_ref2va_window_prompt(
+                cleaned_lock=cleaned_lock,
+                beat_action=cleaned_action,
+                cleaned_soundscape=cleaned_soundscape,
+                num_refs=len(refs),
+                has_leading_frame=has_image_start,
+                is_continued_window=False,
+                window_index=None,
             )
         else:
             prompt = (
-                "subject_definitions:\n"
-                "<Subject 1> is the main character and fixed background setting in <Picture 1>, preserving exact identity, "
-                "face, hair, outfit details, proportions, lighting, and stage architecture.\n"
-                "summary:\n"
-                "[reference generation] <Subject 1> performs continuously inside the exact scene from <Picture 1>.\n"
-                "retention_analysis:\n"
-                "<Subject 1> (appears in [Shot 1]): fully_preserved - exact appearance, clothing, camera angle, "
-                "and background structure from <Picture 1> stay locked.\n"
-                "detailed_description:\n"
-                f"[Shot 1] <Subject 1> {cleaned_lock}. {cleaned_action}\n"
+                f"integrated_multimodal_description: [Shot 1] {cleaned_lock}. {cleaned_action}\n"
                 f"overall_soundscape: {cleaned_soundscape}\n"
                 "non_diegetic_music: N/A"
             )
-    else:
-        prompt = (
-            f"integrated_multimodal_description: [Shot 1] {cleaned_lock}. {cleaned_action}\n"
-            f"overall_soundscape: {cleaned_soundscape}\n"
-            "non_diegetic_music: N/A"
-        )
 
     task: Dict[str, Any] = {
         "model_type": str(plan["model_type"]),
         "prompt": prompt,
-        "multi_prompts_gen_type": "FG",
+        "multi_prompts_gen_type": "PW" if is_pw else "FG",
         "resolution": str(plan["resolution"]),
-        "video_length": int(num_frames),
+        "video_length": nf,
         "num_inference_steps": int(plan["steps"]),
         "seed": int(seed),
         "config": str(plan["config"]),
@@ -901,18 +1251,21 @@ def build_wan2gp_task(
         if plan.get("attention_sparsity") is not None:
             task["attention_sparsity"] = float(plan["attention_sparsity"])
 
-    if int(num_frames) > 124:
+    if is_pw:
         task["sliding_window_size"] = 124
         task["sliding_window_overlap"] = 18
         task["sliding_window_discard_last_frames"] = 5
-        task["multi_prompts_gen_type"] = "FG"
+        task["multi_prompts_gen_type"] = "PW"
 
     if image_start:
         task["image_start"] = image_start
+    if has_image_end:
+        task["image_end"] = str(image_end).strip()
+        task["image_prompt_type"] = "SE" if image_start else "E"
     if refs:
         task["video_prompt_type"] = "I"
         task["image_refs"] = refs
-        if image_start:
+        if image_start and not has_image_end:
             task["image_prompt_type"] = "S"
     if audio_guide:
         task["audio_guide"] = audio_guide
@@ -1091,7 +1444,7 @@ def _infer_hf_url_for_ckpt(rel_path: str) -> str:
         return ""
     if norm.startswith("P-H3-Qwen3/"):
         return f"https://huggingface.co/DeepBeepMeep/P-H3-Image/resolve/main/{norm}"
-    if "minimax" in norm.lower() or "qwen3-vl" in norm.lower() or "h3" in norm.lower():
+    if any(k in norm.lower() for k in ("minimax", "qwen3", "h3", "loras/", "p-h3-image-qwen3-vl-4b/")):
         return f"https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/{norm}"
     return ""
 
@@ -1181,10 +1534,10 @@ def _should_restore_for_task(rel_path: str, task: Optional[Dict[str, Any]]) -> b
         return False
 
     # 3. Text encoder isolation (distilled 4B vs Qwen3-VL 32B Q4/INT8/BF16)
-    if wants_distilled_4b and ("qwen3-vl" in low or "qwen3vl-32b" in low):
+    if wants_distilled_4b and ("qwen3-vl-32b" in low or "qwen3vl-32b" in low):
         return False
     if wants_q4_te:
-        if "p-h3-qwen3/" in low:
+        if "p-h3-qwen3/" in low or "p-h3-image-qwen3-vl-4b" in low:
             return False
         if ("qwen3-vl" in low or "qwen3vl-32b" in low) and "q4_k_m" not in low:
             return False
@@ -2268,13 +2621,14 @@ def run_remote_spec(
     preset_key = str(spec.get("preset_key", "balanced"))
     compute_mode = str(spec.get("compute_mode") or "free")
     image_refs_list = list(spec.get("image_refs") or [])
+    image_end_val = str(spec.get("image_end", "") or "").strip()
     is_audition = bool(spec.get("is_audition", False))
     target_preset_key = str(spec.get("target_preset_key") or "")
     plan = resolve_runtime_plan(
         hw,
         preset_key,
         compute_mode=compute_mode,
-        use_ref2va=bool(image_refs_list),
+        use_ref2va=bool(image_refs_list) and not bool(image_end_val),
         is_audition=is_audition,
         target_preset_key=target_preset_key,
     )
@@ -2295,6 +2649,7 @@ def run_remote_spec(
         seed=int(spec.get("seed", 42)),
         soundscape=str(spec.get("soundscape", "")),
         image_start=str(spec.get("image_start", "")),
+        image_end=image_end_val,
         image_refs=image_refs_list,
         audio_guide=str(spec.get("audio_guide", "")),
         compute_mode=compute_mode,
@@ -2566,7 +2921,663 @@ def run_remote_spec(
     )
 
 
+def resolve_prewarm_ckpt_targets(
+    preset_key: str,
+    target_gpu: str = "A100",
+    *,
+    high_mem: bool = False,
+    audition_preset: str = "balanced",
+) -> Dict[str, Any]:
+    """Resolve full HF checkpoint union needed across audition (FL2VA) and production (Ref2VA) for a target GPU/preset."""
+    gpu_up = str(target_gpu or "A100").strip().upper()
+    p_key = preset_key if preset_key in PRESET_MAP else "quality_480p"
+    aud_key = str(audition_preset or "balanced").strip().lower()
+    if aud_key not in PRESET_MAP:
+        aud_key = "balanced"
+    sim_vram_map = {"T4": 15360, "L4": 23034, "A100": 81920 if high_mem else 40960, "G4": 96000, "H100": 81920}
+    sim_ram_map = {"T4": 13.0, "L4": 53.0 if high_mem else 24.0, "A100": 167.0 if high_mem else 83.0, "G4": 96.0, "H100": 167.0}
+    sim_hw = resolve_hardware_profile(
+        gpu_name=f"NVIDIA {gpu_up}",
+        vram_mb=sim_vram_map.get(gpu_up, 40960),
+        ram_gb=sim_ram_map.get(gpu_up, 83.0),
+    )
+    compute_mode = "free" if gpu_up == "T4" else "pro"
+    plan_ref = resolve_runtime_plan(sim_hw, p_key, compute_mode=compute_mode, use_ref2va=True)
+    plan_fl = resolve_runtime_plan(sim_hw, p_key, compute_mode=compute_mode, use_ref2va=False)
+    plan_aud = resolve_runtime_plan(
+        sim_hw,
+        aud_key,
+        compute_mode=compute_mode,
+        use_ref2va=False,
+        is_audition=True,
+        target_preset_key=p_key,
+    )
+
+    rel_paths: List[str] = []
+
+    def _add(rel: str) -> None:
+        if rel and rel not in rel_paths:
+            rel_paths.append(rel)
+
+    for pl in (plan_ref, plan_fl, plan_aud):
+        backbone = str(pl.get("backbone_family") or "14b")
+        mtype = str(pl.get("model_type") or "")
+        cfg_tokens = {tok.strip().lower() for tok in str(pl.get("config") or "").split(",") if tok.strip()}
+        spatial_up = str(pl.get("spatial_upsampling") or "").lower()
+
+        # 1. Transformer backbone (14B HyperFlow vs 20B Pruned / PDD, covering both Ref2VA and FL2VA)
+        if backbone == "20b":
+            if "ref2va" in mtype:
+                _add("MiniMax-H3-Ref2VA-pruned_rank8_int8_convrot.safetensors")
+                if "pdd" in mtype:
+                    _add("loras/minimax_h3_ref2va_pdd_8step_lora_bf16.safetensors")
+            else:
+                _add("MiniMax-H3-FL2VA-pruned_rank8_int8_convrot.safetensors")
+                if "pdd" in mtype:
+                    _add("loras/minimax_h3_fl2va_pdd_8step_lora_bf16.safetensors")
+        else:
+            if "ref2va" in mtype:
+                _add("MiniMax-H3-Ref2VA-HyperFlow-Flash-14B_int8_convrot.safetensors")
+            else:
+                _add("MiniMax-H3-FL2VA-HyperFlow-Flash-14B_int8_convrot.safetensors")
+
+        # 2. Text encoder (32B Q4 vs distilled 4B)
+        if "gguf_q4_k_m" in cfg_tokens:
+            _add("Qwen3-VL-32B-Instruct/qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf")
+        else:
+            _add("P-H3-Image-Qwen3-VL-4B/P-H3-Image-Qwen3-VL-4B_int8_convrot.safetensors")
+
+        # 3. Video VAE (X2-Detail BF16/INT8 vs Sol/LightVAE/INT8)
+        if spatial_up.startswith("h3_vae"):
+            if "bf16" in cfg_tokens:
+                _add("minimax_h3/MiniMax-H3-X2-Detail-v1.safetensors")
+            else:
+                _add("minimax_h3/MiniMax-H3-X2-Detail-v1_int8_convrot.safetensors")
+        elif "sol_int8" in cfg_tokens:
+            _add("minimax_h3/minimax_h3_sol_vae_int8_convrot.safetensors")
+        elif "lightvae_int8" in cfg_tokens:
+            _add("minimax_h3/minimax_h3_lightvae_lite_int8_convrot.safetensors")
+        else:
+            _add("minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors")
+
+        # 4. Activated LoRAs
+        for lora_url in (pl.get("activated_loras") or []):
+            u = str(lora_url or "").strip()
+            if u:
+                fname = u.rsplit("/", 1)[-1]
+                _add(f"loras/{fname}")
+
+    # 5. Audio VAE (shared)
+    _add("MiniMax-H3-audio_vae_fp32.safetensors")
+
+    items: List[Dict[str, str]] = [
+        {"rel_path": rel, "hf_url": _infer_hf_url_for_ckpt(rel)}
+        for rel in rel_paths
+    ]
+
+    return {
+        "preset_key": p_key,
+        "audition_preset": aud_key,
+        "target_gpu": gpu_up,
+        "high_mem": bool(high_mem),
+        "strategy_summary": str(plan_ref.get("strategy_summary") or ""),
+        "items": items,
+    }
+
+
+def _download_hf_file_to_ckpt(hf_url: str, dst_path: Path, progress_cb: Optional[Callable[[int, int], None]] = None) -> int:
+    """Download a single HF weight to dst_path using huggingface_hub (hf_xet) when available, else streaming urllib."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    m = re.match(r"^https://huggingface\.co/([^/]+/[^/]+)/resolve/main/(.+)$", hf_url)
+    if m:
+        repo_id, filename = m.group(1), m.group(2)
+        try:
+            from huggingface_hub import hf_hub_download  # type: ignore
+            downloaded = hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                local_dir=str(dst_path.parent if "/" not in filename else dst_path.parents[filename.count("/")]),
+            )
+            p_dl = Path(downloaded)
+            if p_dl.is_file():
+                if p_dl.resolve() != dst_path.resolve():
+                    shutil.copy2(p_dl, dst_path)
+                return dst_path.stat().st_size
+        except Exception:
+            pass
+
+    tmp_p = dst_path.with_suffix(dst_path.suffix + ".hfpart")
+    req = urllib.request.Request(hf_url, headers={"User-Agent": "ColabMiniMaxH3Studio/2.0"})
+    written = 0
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_p, "wb") as out_f:
+            total = int(resp.headers.get("Content-Length") or 0)
+            while True:
+                buf = resp.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                out_f.write(buf)
+                written += len(buf)
+                if progress_cb:
+                    progress_cb(written, total)
+        os.replace(tmp_p, dst_path)
+        return written
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp_p.exists():
+                tmp_p.unlink()
+
+
+def run_drive_prewarm(
+    *,
+    target_preset: str,
+    target_gpu: str,
+    high_mem: bool,
+    drive_auth_path: Path,
+    ckpts_dir: Path,
+    status_path: Path,
+    check_updates: bool = True,
+    audition_preset: str = "balanced",
+) -> Dict[str, Any]:
+    """0-CCU Free CPU pre-warming: download only missing/outdated HF weights for target preset/GPU into ckpts_dir."""
+    t0 = time.time()
+    auth_obj = _consume_drive_auth(drive_auth_path)
+    if not auth_obj:
+        res = {"ok": False, "error": "missing drive auth"}
+        _atomic_write_json(status_path, {"stage": "failed", "error": res["error"], "elapsed_sec": round(time.time() - t0, 1)})
+        return res
+    if not bool(auth_obj.get("allow_ckpt_cache", True)):
+        res = {"ok": False, "error": "所选网盘处于轻量断点模式（剩余空间 <60GB），不支持 5TB 模型权重预热"}
+        _atomic_write_json(status_path, {"stage": "failed", "error": res["error"], "elapsed_sec": round(time.time() - t0, 1)})
+        return res
+
+    plan_info = resolve_prewarm_ckpt_targets(target_preset, target_gpu, high_mem=high_mem, audition_preset=audition_preset)
+    items = plan_info["items"]
+    helper = _DriveRestHelper(auth_obj)
+    manifest, _ = helper.load_manifest()
+    files_meta = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+
+    missing: List[Dict[str, str]] = []
+    skipped: List[str] = []
+    for it in items:
+        rel = it["rel_path"]
+        url = it["hf_url"]
+        entry = files_meta.get(rel) if isinstance(files_meta.get(rel), dict) else None
+        if entry and entry.get("file_id") and int(entry.get("size") or 0) > 0:
+            if check_updates and url:
+                remote_etag, remote_size = _probe_hf_head(url)
+                cached_etag = str(entry.get("hf_etag") or "")
+                cached_size = int(entry.get("size") or 0)
+                if (remote_etag and cached_etag and remote_etag != cached_etag) or (remote_size > 0 and remote_size != cached_size):
+                    missing.append(it)
+                    continue
+            skipped.append(rel)
+        else:
+            missing.append(it)
+
+    ckpts_dir.mkdir(parents=True, exist_ok=True)
+    downloaded: List[str] = []
+    failed: List[Dict[str, str]] = []
+    total_missing = len(missing)
+
+    _atomic_write_json(
+        status_path,
+        {
+            "stage": "running",
+            "step_pct": 10.0,
+            "message": f"🔍 0-CCU 预热扫描完成（含试镜 FL2VA + 正片 Ref2VA 与全部所需 VAE）：已缓存 {len(skipped)} 个，待拉取 {total_missing} 个（{target_gpu} / {target_preset}）",
+            "skipped_count": len(skipped),
+            "missing_count": total_missing,
+            "elapsed_sec": round(time.time() - t0, 1),
+        },
+    )
+
+    for idx, it in enumerate(missing, 1):
+        rel = it["rel_path"]
+        url = it["hf_url"]
+        dst = (ckpts_dir / rel).resolve()
+        if not dst.is_relative_to(ckpts_dir.resolve()):
+            continue
+        base_pct = 10.0 + 70.0 * ((idx - 1) / max(1, total_missing))
+        _atomic_write_json(
+            status_path,
+            {
+                "stage": "running",
+                "step_pct": round(base_pct, 1),
+                "message": f"⬇️ [{idx}/{total_missing}] 0-CCU CPU 拉取 {Path(rel).name}...",
+                "elapsed_sec": round(time.time() - t0, 1),
+            },
+        )
+        try:
+            _download_hf_file_to_ckpt(url, dst)
+            downloaded.append(rel)
+        except Exception as exc:
+            failed.append({"rel_path": rel, "error": str(exc)[:160]})
+
+    result = {
+        "ok": len(failed) == 0 or len(downloaded) > 0,
+        "preset_key": plan_info["preset_key"],
+        "target_gpu": plan_info["target_gpu"],
+        "downloaded": downloaded,
+        "skipped": skipped,
+        "failed": failed,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    if not result["ok"]:
+        err_summary = "; ".join(f"{Path(it['rel_path']).name}: {it['error']}" for it in failed[:3])
+        _atomic_write_json(
+            status_path,
+            {
+                "stage": "failed",
+                "error": f"CPU 模型拉取全部失败：{err_summary}" if err_summary else "CPU 模型拉取失败",
+                "result": result,
+                "elapsed_sec": round(time.time() - t0, 1),
+            },
+        )
+        return result
+
+    _atomic_write_json(
+        status_path,
+        {
+            "stage": "done",
+            "step_pct": 85.0,
+            "message": f"✅ CPU 拉取完成：新增 {len(downloaded)} 个，跳过已缓存 {len(skipped)} 个，准备同步至 5TB 网盘...",
+            "result": result,
+            "elapsed_sec": round(time.time() - t0, 1),
+        },
+    )
+    return result
+
+
+_DIRECTOR_BEAT_MARKER_RE = re.compile(
+    r"(?:\[\s*(?:拍\s*\d+|beat\s*\d+|window\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*\]"
+    r"|【\s*(?:拍\s*\d+|\d+(?:\.\d+)?\s*[-~～至]\s*\d+(?:\.\d+)?\s*s?)\s*】)",
+    re.IGNORECASE,
+)
+
+
+def build_director_messages(
+    idea: str,
+    duration_sec: int,
+    pacing_mode: str,
+    num_acts: int,
+    beats_per_act: int,
+    existing_scene_lock: str = "",
+) -> List[Dict[str, str]]:
+    """Build chat messages for the 0-CCU CPU uncensored AI director storyboard advisor."""
+    n_acts = max(1, int(num_acts))
+    n_beats = max(1, int(beats_per_act))
+    dur_s = max(5, int(duration_sec or 15))
+    pm_key = str(pacing_mode or "narrative").strip().lower()
+    act_sec = max(5, round(dur_s / n_acts))
+
+    if n_beats > 1:
+        step = max(1, round(act_sec / n_beats))
+        example_tags = []
+        for bi in range(n_beats):
+            s0 = bi * step
+            s1 = act_sec if bi == n_beats - 1 else (bi + 1) * step
+            example_tags.append(f"[{s0}-{s1}s] 景别+明确动作终态")
+        acts_rule = (
+            f"2. acts：JSON 字符串数组，长度必须严格等于 {n_acts}。"
+            f"当前每幕包含 {n_beats} 个不重复镜头节拍，每条必须使用 ` || ` 分隔并带时间拍标记，"
+            f"格式如：`{' || '.join(example_tags)}`。"
+            "每一拍必须写出具体景别/运镜与清晰的动作终态，拍与拍之间承接推进、绝不重复。"
+        )
+    else:
+        acts_rule = (
+            f"2. acts：JSON 字符串数组，长度必须严格等于 {n_acts}（当前为 fast_cut {act_sec}s/镜 快切模式）。"
+            "数组每一项对应一个独立高密单镜动作，包含明确景别、运镜方向与动作终态，镜头之间彼此独立不重复。"
+        )
+
+    system_prompt = (
+        "你是专业 AI 视频导演与分镜编剧，专为 MiniMax-H3 视频生成模型输出可直接执行的 JSON 分镜剧本。\n"
+        "严格遵守以下输出契约，只输出一个合法 JSON 对象，不要附加任何解释或多余前后缀：\n"
+        '{"scene_lock": "...", "acts": ["..."], "soundscape": "..."}\n\n'
+        "字段规范：\n"
+        "1. scene_lock：120~250 字中文，仅描述主角外观特征、发型穿搭、画风、画幅比例（明确写 9:16 或 16:9）、光线氛围与固定场景环境；"
+        "严禁出现跨幕剧烈变化动作，严禁出现静止生图词（如「静止画面」「静态海报」「照片定格」「still photo」「static image」）。\n"
+        f"{acts_rule}\n"
+        "3. 严禁循环原地词：所有 acts 中严格杜绝「一直」「反复」「缓缓」「原地」等循环或滞缓词汇，每个动作都必须有明确起势、推进与终态。\n"
+        "4. soundscape：纯英文（ASCII English only）环境音、人声质感与音乐节奏描述，1~2 句。"
+    )
+
+    user_lines = [
+        f"创意需求：{str(idea or '').strip()}",
+        f"目标总时长：{dur_s} 秒",
+        f"分镜节奏模式：{pm_key}（共 {n_acts} 幕/镜，每幕 {n_beats} 拍）",
+    ]
+    clean_lock = str(existing_scene_lock or "").strip()
+    if clean_lock:
+        user_lines.append(f"已有场景锁定参考（可沿用并优化至 120~250 字）：{clean_lock}")
+    user_lines.append("请严格按 JSON 格式返回 scene_lock、acts（长度严格匹配）与纯英文 soundscape。")
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "\n".join(user_lines)},
+    ]
+
+
+def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    """Tolerantly extract a JSON object from markdown ```json fences or outermost {...}."""
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("导演模型返回内容为空")
+
+    candidates: List[str] = []
+    for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE):
+        blk = m.group(1).strip()
+        if blk:
+            candidates.append(blk)
+
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(text[first_brace : last_brace + 1].strip())
+    candidates.append(text)
+
+    last_err: Optional[Exception] = None
+    for cand in candidates:
+        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                obj = json.loads(attempt)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception as exc:
+                last_err = exc
+    raise ValueError(f"无法解析导演模型 JSON 输出：{last_err or 'invalid json'}")
+
+
+def parse_director_json(raw_text: str, num_acts: int, beats_per_act: int) -> Dict[str, Any]:
+    """Parse and normalize director JSON output to {scene_lock, acts, soundscape}."""
+    n_acts = max(1, int(num_acts))
+    n_beats = max(1, int(beats_per_act))
+    obj = _extract_json_object(raw_text)
+
+    scene_lock = str(obj.get("scene_lock") or "").strip()
+    raw_acts = obj.get("acts")
+    parsed_acts: List[str] = []
+    if isinstance(raw_acts, list):
+        for item in raw_acts:
+            if isinstance(item, dict):
+                s = str(item.get("action") or item.get("text") or item.get("description") or "").strip()
+                if not s:
+                    s = " ".join(str(v).strip() for v in item.values() if str(v).strip())
+            else:
+                s = str(item or "").strip()
+            if s:
+                parsed_acts.append(re.sub(r"[\r\n]+", " ", s).strip())
+    elif isinstance(raw_acts, str) and raw_acts.strip():
+        parsed_acts = [ln.strip() for ln in re.split(r"[\r\n]+", raw_acts) if ln.strip()]
+
+    if len(parsed_acts) > n_acts:
+        parsed_acts = parsed_acts[:n_acts]
+    while len(parsed_acts) < n_acts:
+        idx = len(parsed_acts) + 1
+        if parsed_acts:
+            base = parsed_acts[-1].split("||")[-1].strip()
+            base = _DIRECTOR_BEAT_MARKER_RE.sub("", base).strip()
+            parsed_acts.append(f"承接上一镜动作推进至第 {idx} 镜新景别与终态：{base[:80] or '主体转向镜头完成收尾动作'}")
+        else:
+            parsed_acts.append(f"中景跟拍主体完成第 {idx} 镜核心动作并定格在清晰终态")
+
+    normalized_acts: List[str] = []
+    for item in parsed_acts:
+        text_item = re.sub(r"[\r\n]+", " ", str(item or "").strip()).strip()
+        if n_beats > 1:
+            has_explicit = ("||" in text_item) or (len(_DIRECTOR_BEAT_MARKER_RE.findall(text_item)) >= 2)
+            if not has_explicit:
+                beats = split_action_into_beats(text_item, n_beats)
+                text_item = " || ".join(beats)
+        normalized_acts.append(text_item)
+
+    soundscape = str(obj.get("soundscape") or "").strip() or "Clean natural ambient sound matching the scene."
+    return {
+        "scene_lock": scene_lock,
+        "acts": normalized_acts,
+        "soundscape": soundscape,
+    }
+
+
+def run_director_suggest(
+    *,
+    idea: str,
+    duration_sec: int = 15,
+    pacing_mode: str = "narrative",
+    num_acts: int = 1,
+    beats_per_act: int = 4,
+    model_key: str = "qwen3_4b_abliterated",
+    existing_scene_lock: str = "",
+    drive_auth_path: Optional[Path] = None,
+    director_dir: Optional[Path] = None,
+    status_path: Optional[Path] = None,
+    output_path: Optional[Path] = None,
+    check_updates: bool = True,
+) -> Dict[str, Any]:
+    """Run 0-CCU Free CPU uncensored 4B/3B GGUF director storyboard generation with optional 5TB Drive cache."""
+    t0 = time.time()
+    m_key = model_key if model_key in DIRECTOR_MODELS else "qwen3_4b_abliterated"
+    m_cfg = DIRECTOR_MODELS[m_key]
+    filename = str(m_cfg["filename"])
+    hf_url = str(m_cfg["hf_url"])
+    d_dir = Path(director_dir) if director_dir is not None else Path("/content/h3_director")
+    d_dir.mkdir(parents=True, exist_ok=True)
+    model_path = d_dir / filename
+
+    def _write_st(stage: str, pct: float, message: str, extra: Optional[Dict[str, Any]] = None) -> None:
+        if status_path is None:
+            return
+        payload: Dict[str, Any] = {
+            "stage": stage,
+            "step_pct": round(float(pct), 1),
+            "message": message,
+            "elapsed_sec": round(time.time() - t0, 1),
+        }
+        if extra:
+            payload.update(extra)
+        with contextlib.suppress(OSError):
+            _atomic_write_json(status_path, payload)
+
+    try:
+        _write_st("running", 5.0, f"🎬 初始化 0-CCU CPU 导演环境（{m_cfg['label']}）...")
+        try:
+            from llama_cpp import Llama  # type: ignore
+        except ImportError:
+            _write_st("running", 12.0, "📦 首次运行：安装 llama-cpp-python 预编译 CPU wheel...")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "--prefer-binary",
+                    "--no-cache-dir",
+                    "--extra-index-url",
+                    "https://abetlen.github.io/llama-cpp-python/whl/cpu",
+                    "llama-cpp-python",
+                ],
+                check=True,
+            )
+            from llama_cpp import Llama  # type: ignore
+
+        auth_obj = _consume_drive_auth(drive_auth_path) if drive_auth_path is not None else None
+        use_drive = bool(auth_obj and bool(auth_obj.get("allow_ckpt_cache", True)))
+        drive_helper: Optional[_DriveRestHelper] = None
+        director_folder_id: Optional[str] = None
+        existing_drive_file_id: Optional[str] = None
+        restored_from_drive = False
+        need_drive_upload = False
+
+        if use_drive and auth_obj is not None:
+            try:
+                drive_helper = _DriveRestHelper(auth_obj)
+                director_folder_id = drive_helper.ensure_folder("director_gguf", drive_helper.root_folder_id)
+                hit = drive_helper.find_child(filename, director_folder_id)
+                hit_id = str(hit.get("id") or "") if isinstance(hit, dict) else ""
+                hit_size = int(hit.get("size") or 0) if isinstance(hit, dict) else 0
+                if hit_id:
+                    existing_drive_file_id = hit_id
+                hit_valid = bool(hit_id and hit_size > 0)
+                if hit_valid and check_updates and hf_url:
+                    _, remote_size = _probe_hf_head(hf_url)
+                    if remote_size > 0 and hit_size != remote_size:
+                        _write_st("running", 22.0, f"🔄 检测到网盘导演权重尺寸不一致或已更新（{hit_size} vs {remote_size}），改由 HF 拉取完整新版...")
+                        hit_valid = False
+                if not (model_path.is_file() and model_path.stat().st_size > 0):
+                    if hit_valid:
+                        _write_st("running", 25.0, f"☁️ 正在从 5TB 网盘恢复导演权重 director_gguf/{filename}...")
+                        drive_helper.download_file_parallel(hit_id, model_path, hit_size)
+                        restored_from_drive = True
+                    else:
+                        need_drive_upload = True
+                elif not hit_valid:
+                    need_drive_upload = True
+            except Exception as drv_exc:
+                _write_st("running", 28.0, f"⚠️ 网盘缓存检查跳过（将直连 HF）：{str(drv_exc)[:120]}")
+                drive_helper = None
+                director_folder_id = None
+                existing_drive_file_id = None
+                need_drive_upload = False
+
+        if not (model_path.is_file() and model_path.stat().st_size > 0):
+            _write_st("running", 30.0, f"⬇️ 正在从 HuggingFace 拉取导演模型 {filename}...")
+            _download_hf_file_to_ckpt(hf_url, model_path)
+            if use_drive and drive_helper is not None and director_folder_id:
+                need_drive_upload = True
+
+        _write_st("running", 58.0, f"🧠 正在使用 0-CCU CPU 加载并推理分镜剧本（{m_cfg['label']}）...")
+        messages = build_director_messages(
+            idea=idea,
+            duration_sec=duration_sec,
+            pacing_mode=pacing_mode,
+            num_acts=num_acts,
+            beats_per_act=beats_per_act,
+            existing_scene_lock=existing_scene_lock,
+        )
+        n_threads = max(1, min(8, os.cpu_count() or 2))
+        llm = Llama(
+            model_path=str(model_path),
+            n_ctx=4096,
+            n_threads=n_threads,
+            n_batch=512,
+            verbose=False,
+        )
+        completion = llm.create_chat_completion(
+            messages=messages,
+            temperature=0.72,
+            top_p=0.9,
+            max_tokens=1600,
+        )
+        choices = (completion or {}).get("choices") or []
+        raw_content = ""
+        if choices and isinstance(choices[0], dict):
+            msg_obj = choices[0].get("message") or {}
+            if isinstance(msg_obj, dict):
+                raw_content = str(msg_obj.get("content") or "")
+        parsed = parse_director_json(raw_content, num_acts=num_acts, beats_per_act=beats_per_act)
+
+        elapsed_sec = round(time.time() - t0, 1)
+        result_payload: Dict[str, Any] = {
+            "scene_lock": parsed["scene_lock"],
+            "acts": parsed["acts"],
+            "soundscape": parsed["soundscape"],
+            "model_key": m_key,
+            "model_label": str(m_cfg["label"]),
+            "elapsed_sec": elapsed_sec,
+            "restored_from_drive": restored_from_drive,
+            "drive_cache_path": f"director_gguf/{filename}" if (use_drive and director_folder_id and restored_from_drive) else "",
+        }
+        if output_path is not None:
+            _atomic_write_json(output_path, result_payload)
+
+        if use_drive and need_drive_upload and drive_helper is not None and director_folder_id and model_path.is_file():
+            _write_st("running", 88.0, f"☁️ 分镜已生成，正在回写导演权重至 5TB 网盘 director_gguf/{filename}...")
+            try:
+                drive_helper.upload_file_resumable(
+                    model_path,
+                    filename,
+                    parent_id=director_folder_id,
+                    existing_file_id=existing_drive_file_id,
+                )
+                result_payload["drive_uploaded"] = True
+                result_payload["drive_cache_path"] = f"director_gguf/{filename}"
+            except Exception:
+                result_payload["drive_uploaded"] = False
+                result_payload["drive_cache_path"] = ""
+            if output_path is not None:
+                _atomic_write_json(output_path, result_payload)
+
+        _write_st(
+            "done",
+            100.0,
+            f"✅ 0-CCU CPU 导演分镜生成完成（{len(parsed['acts'])} 段，用时 {elapsed_sec}s）",
+            extra={"result": result_payload},
+        )
+        return {"ok": True, **result_payload}
+    except Exception as exc:
+        err_msg = str(exc)
+        _write_st("failed", 100.0, f"❌ 导演分镜生成失败：{err_msg}", extra={"error": err_msg})
+        return {"ok": False, "error": err_msg, "elapsed_sec": round(time.time() - t0, 1)}
+
+
 if __name__ == "__main__":
+    if "--director-suggest" in sys.argv:
+        p_dir = argparse.ArgumentParser()
+        p_dir.add_argument("--director-suggest", action="store_true")
+        p_dir.add_argument("--idea", required=True)
+        p_dir.add_argument("--duration-sec", type=int, default=15)
+        p_dir.add_argument("--pacing-mode", default="narrative")
+        p_dir.add_argument("--num-acts", type=int, default=1)
+        p_dir.add_argument("--beats-per-act", type=int, default=4)
+        p_dir.add_argument("--model-key", default="qwen3_4b_abliterated")
+        p_dir.add_argument("--existing-scene-lock", default="")
+        p_dir.add_argument("--drive-auth", default="")
+        p_dir.add_argument("--director-dir", default="/content/h3_director")
+        p_dir.add_argument("--status", required=True)
+        p_dir.add_argument("--output", required=True)
+        p_dir.add_argument("--no-check-updates", action="store_true")
+        d_args = p_dir.parse_args()
+        res_dir = run_director_suggest(
+            idea=d_args.idea,
+            duration_sec=int(d_args.duration_sec),
+            pacing_mode=d_args.pacing_mode,
+            num_acts=int(d_args.num_acts),
+            beats_per_act=int(d_args.beats_per_act),
+            model_key=d_args.model_key,
+            existing_scene_lock=d_args.existing_scene_lock,
+            drive_auth_path=Path(d_args.drive_auth) if str(d_args.drive_auth or "").strip() else None,
+            director_dir=Path(d_args.director_dir),
+            status_path=Path(d_args.status),
+            output_path=Path(d_args.output),
+            check_updates=not bool(d_args.no_check_updates),
+        )
+        print(json.dumps(res_dir, ensure_ascii=False))
+        raise SystemExit(0 if res_dir.get("ok") else 1)
+    if "--prewarm-drive-cache" in sys.argv:
+        p_pw = argparse.ArgumentParser()
+        p_pw.add_argument("--prewarm-drive-cache", action="store_true")
+        p_pw.add_argument("--target-preset", default="quality_480p")
+        p_pw.add_argument("--target-gpu", default="A100")
+        p_pw.add_argument("--audition-preset", default="balanced")
+        p_pw.add_argument("--high-mem", action="store_true")
+        p_pw.add_argument("--drive-auth", required=True)
+        p_pw.add_argument("--ckpts-dir", default=str(WAN2GP_DIR / "ckpts"))
+        p_pw.add_argument("--status", required=True)
+        p_pw.add_argument("--no-check-updates", action="store_true")
+        pw_args = p_pw.parse_args()
+        res_pw = run_drive_prewarm(
+            target_preset=pw_args.target_preset,
+            target_gpu=pw_args.target_gpu,
+            high_mem=bool(pw_args.high_mem),
+            drive_auth_path=Path(pw_args.drive_auth),
+            ckpts_dir=Path(pw_args.ckpts_dir),
+            status_path=Path(pw_args.status),
+            check_updates=not bool(pw_args.no_check_updates),
+            audition_preset=pw_args.audition_preset,
+        )
+        print(json.dumps(res_pw, ensure_ascii=False))
+        raise SystemExit(0 if res_pw.get("ok") else 1)
     if "--run-wgp-hook" in sys.argv:
         sep = sys.argv.index("--") if "--" in sys.argv else sys.argv.index("--run-wgp-hook")
         _run_wgp_with_live_preview(sys.argv[sep + 1 :])

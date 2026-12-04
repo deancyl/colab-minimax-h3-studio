@@ -1,7 +1,7 @@
 {
   "name": "colab-minimax-h3-gui",
   "title": "Colab MiniMax-H3 Studio",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "port": 18775,
   "colab_bridge_dir": "",
   "default_session_name": "h3-studio-task",
@@ -11,6 +11,6 @@
   "max_upload_mb": 200,
   "drive_cache_enabled": true,
   "drive_cache_account": "auto",
-  "drive_cache_preferred": "",
+  "drive_cache_preferred": "auto",
   "drive_check_updates": true
 }

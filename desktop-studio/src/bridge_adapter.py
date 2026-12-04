@@ -6,10 +6,47 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_WIN_ACCESS_RETRY_DELAYS: tuple[float, ...] = (0.15, 0.35, 0.75, 1.5)
+_IDEMPOTENT_READ_ACTIONS = frozenset({
+    "list_accounts",
+    "list_runtimes",
+    "probe_account_eligibility",
+    "adopt_runtime",
+    "stop_runtime",
+    "prepare_drive_cache",
+    "download_drive_job_file",
+    "upload_drive_job_file",
+    "download_file",
+    "upload_file",
+})
+
+
+def _is_transient_windows_access_error(text: str, code: str = "") -> bool:
+    low = f"{code} {text}".lower()
+    return any(
+        tok in low
+        for tok in (
+            "winerror 5",
+            "winerror 32",
+            "permissionerror",
+            "permission denied",
+            "拒绝访问",
+            "另一个程序正在使用此文件",
+        )
+    )
+
+
+def _is_idempotent_rpc_retry_safe(action: str, params: Optional[Dict[str, Any]]) -> bool:
+    if action in _IDEMPOTENT_READ_ACTIONS:
+        return True
+    if action in {"exec_code", "exec_file"} and not bool((params or {}).get("auto_create", True)):
+        return True
+    return False
 
 
 class BridgeAdapterError(RuntimeError):
@@ -125,56 +162,91 @@ class ColabBridgeAdapter:
         env["PYTHONUNBUFFERED"] = "1"
 
         req_bytes = json.dumps({"action": action, "params": params or {}}, ensure_ascii=False).encode("utf-8")
-        try:
-            proc = subprocess.run(
-                [str(resolved["python"]), str(self.worker_cli)],
-                input=req_bytes,
-                capture_output=True,
-                env=env,
-                timeout=timeout_sec,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise BridgeAdapterError(
-                f"Colab 请求 '{action}' 超时（>{timeout_sec:.0f}s）",
-                code="RPC_TIMEOUT",
-            ) from exc
-
-        stdout_text = _safe_decode(proc.stdout).strip()
-        stderr_text = _safe_decode(proc.stderr).strip()
-
+        delays = (0.0,) + _WIN_ACCESS_RETRY_DELAYS
+        last_parsed_err: Optional[BridgeAdapterError] = None
+        proc: Optional[subprocess.CompletedProcess[bytes]] = None
         parsed: Optional[Dict[str, Any]] = None
-        if stdout_text:
-            for line in reversed(stdout_text.splitlines()):
-                line_s = line.strip()
-                if line_s.startswith("{") and line_s.endswith("}"):
+        stdout_text = ""
+        stderr_text = ""
+
+        for attempt_idx, delay in enumerate(delays):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                proc = subprocess.run(
+                    [str(resolved["python"]), str(self.worker_cli)],
+                    input=req_bytes,
+                    capture_output=True,
+                    env=env,
+                    timeout=timeout_sec,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise BridgeAdapterError(
+                    f"Colab 请求 '{action}' 超时（>{timeout_sec:.0f}s）",
+                    code="RPC_TIMEOUT",
+                ) from exc
+            except OSError as exc:
+                is_win_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32}
+                if is_win_lock and attempt_idx < len(delays) - 1:
+                    continue
+                raise
+
+            stdout_text = _safe_decode(proc.stdout).strip()
+            stderr_text = _safe_decode(proc.stderr).strip()
+
+            parsed = None
+            if stdout_text:
+                for line in reversed(stdout_text.splitlines()):
+                    line_s = line.strip()
+                    if line_s.startswith("{") and line_s.endswith("}"):
+                        try:
+                            cand = json.loads(line_s)
+                            if isinstance(cand, dict) and "ok" in cand:
+                                parsed = cand
+                                break
+                        except json.JSONDecodeError:
+                            pass
+                if parsed is None:
                     try:
-                        cand = json.loads(line_s)
-                        if isinstance(cand, dict) and "ok" in cand:
+                        cand = json.loads(stdout_text)
+                        if isinstance(cand, dict):
                             parsed = cand
-                            break
                     except json.JSONDecodeError:
-                        pass
-            if parsed is None:
-                try:
-                    cand = json.loads(stdout_text)
-                    if isinstance(cand, dict):
-                        parsed = cand
-                except json.JSONDecodeError:
-                    parsed = None
+                        parsed = None
 
-        if isinstance(parsed, dict) and parsed.get("ok"):
-            return parsed.get("data")
+            if isinstance(parsed, dict) and parsed.get("ok"):
+                return parsed.get("data")
 
-        if isinstance(parsed, dict) and not parsed.get("ok"):
-            raise BridgeAdapterError(
-                str(parsed.get("error") or stderr_text or f"RPC '{action}' failed"),
-                code=str(parsed.get("code") or "RPC_FAILED"),
-                details=parsed.get("details"),
-            )
+            if isinstance(parsed, dict) and not parsed.get("ok"):
+                err_msg = str(parsed.get("error") or stderr_text or f"RPC '{action}' failed")
+                err_code = str(parsed.get("code") or "RPC_FAILED")
+                last_parsed_err = BridgeAdapterError(
+                    err_msg,
+                    code=err_code,
+                    details=parsed.get("details"),
+                )
+                if (
+                    attempt_idx < len(delays) - 1
+                    and _is_idempotent_rpc_retry_safe(action, params)
+                    and _is_transient_windows_access_error(err_msg, err_code)
+                ):
+                    continue
+                raise last_parsed_err
 
+            if (
+                attempt_idx < len(delays) - 1
+                and _is_idempotent_rpc_retry_safe(action, params)
+                and _is_transient_windows_access_error(stderr_text or stdout_text, "")
+            ):
+                continue
+            break
+
+        if last_parsed_err is not None:
+            raise last_parsed_err
+        rc = proc.returncode if proc is not None else -1
         raise BridgeAdapterError(
-            stderr_text or stdout_text or f"colab-bridge RPC '{action}' exited with code {proc.returncode}",
+            stderr_text or stdout_text or f"colab-bridge RPC '{action}' exited with code {rc}",
             code="RPC_PROCESS_ERROR",
         )
 
@@ -239,6 +311,7 @@ class ColabBridgeAdapter:
         session_name: str,
         local_path: str,
         remote_path: str,
+        timeout_sec: float = 180.0,
     ) -> Dict[str, Any]:
         res = self._call(
             "upload_file",
@@ -248,7 +321,7 @@ class ColabBridgeAdapter:
                 "local_path": str(Path(local_path).resolve()),
                 "remote_path": remote_path.lstrip("/"),
             },
-            timeout_sec=180.0,
+            timeout_sec=timeout_sec,
         )
         return res if isinstance(res, dict) else {}
 
@@ -328,7 +401,7 @@ class ColabBridgeAdapter:
         self,
         *,
         account: str = "auto",
-        preferred_account: str = "",
+        preferred_account: str = "auto",
         cached_quota_projects: Optional[Dict[str, str]] = None,
         include_token: bool = True,
         auto_enable: bool = True,
@@ -338,7 +411,7 @@ class ColabBridgeAdapter:
             "prepare_drive_cache",
             {
                 "account": account or "auto",
-                "preferred_account": preferred_account or "",
+                "preferred_account": preferred_account or "auto",
                 "cached_quota_projects": cached_quota_projects or {},
                 "include_token": include_token,
                 "auto_enable": auto_enable,
