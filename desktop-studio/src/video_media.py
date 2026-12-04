@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -93,16 +94,43 @@ def _run_media_cmd(cmd: List[str], timeout_sec: float = 180.0) -> str:
     return _safe_decode(proc.stdout)
 
 
+def _parse_frame_rate(raw: Any) -> float:
+    """Parse ffprobe frame rate strings such as '30000/1001', '24/1', or '30.0'. Returns 0.0 on invalid input."""
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return round(val, 4) if (math.isfinite(val) and 0.0 < val <= 240.0) else 0.0
+    s = str(raw).strip()
+    if not s:
+        return 0.0
+    try:
+        if "/" in s:
+            num_s, den_s = s.split("/", 1)
+            num = float(num_s.strip())
+            den = float(den_s.strip())
+            if den == 0.0:
+                return 0.0
+            val = num / den
+        else:
+            val = float(s)
+        if not math.isfinite(val) or val <= 0.0 or val > 240.0:
+            return 0.0
+        return round(val, 4)
+    except (ValueError, TypeError, ZeroDivisionError):
+        return 0.0
+
+
 def probe_media(media_path: Path, ffprobe_bin: str = "") -> Dict[str, Any]:
     src = Path(media_path).resolve()
     if not src.is_file() or src.stat().st_size < 256:
-        return {"ok": False, "duration": 0.0, "width": 0, "height": 0, "has_audio": False, "frames": 0}
+        return {"ok": False, "duration": 0.0, "width": 0, "height": 0, "has_audio": False, "frames": 0, "fps": 0.0}
     try:
         _, fp = _require_bins(ffprobe_bin=ffprobe_bin)
         out = _run_media_cmd(
             [
                 fp, "-v", "error",
-                "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate,nb_read_frames",
+                "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_read_frames",
                 "-count_frames",
                 "-of", "json",
                 str(src),
@@ -115,6 +143,7 @@ def probe_media(media_path: Path, ffprobe_bin: str = "") -> Dict[str, Any]:
         width = 0
         height = 0
         frames = 0
+        fps = 0.0
         has_audio = False
         for s in data.get("streams") or []:
             if not isinstance(s, dict):
@@ -124,6 +153,7 @@ def probe_media(media_path: Path, ffprobe_bin: str = "") -> Dict[str, Any]:
                 height = int(s.get("height") or 0)
                 if s.get("nb_read_frames"):
                     frames = int(s["nb_read_frames"])
+                fps = _parse_frame_rate(s.get("r_frame_rate")) or _parse_frame_rate(s.get("avg_frame_rate"))
             elif s.get("codec_type") == "audio":
                 has_audio = True
         return {
@@ -133,9 +163,10 @@ def probe_media(media_path: Path, ffprobe_bin: str = "") -> Dict[str, Any]:
             "height": height,
             "has_audio": has_audio,
             "frames": frames,
+            "fps": fps,
         }
     except Exception:
-        return {"ok": False, "duration": 0.0, "width": 0, "height": 0, "has_audio": False, "frames": 0}
+        return {"ok": False, "duration": 0.0, "width": 0, "height": 0, "has_audio": False, "frames": 0, "fps": 0.0}
 
 
 def extract_last_frame(mp4_path: Path, out_png: Path, *, ffmpeg_bin: str = "", ffprobe_bin: str = "") -> Path:
