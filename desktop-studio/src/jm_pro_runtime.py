@@ -170,6 +170,17 @@ class ProRuntimeMixin:
                                     and str(rt_d.get("session_name") or "") == sess
                                 ):
                                     j_dead["active_runtime"] = None
+                                touched_d = j_dead.get("touched_pro_sessions")
+                                if isinstance(touched_d, list):
+                                    j_dead["touched_pro_sessions"] = [
+                                        p
+                                        for p in touched_d
+                                        if not (
+                                            isinstance(p, dict)
+                                            and str(p.get("account") or "") == acct
+                                            and str(p.get("session_name") or "") == sess
+                                        )
+                                    ]
                                 self._save_job_locked(j_dead)
                         self._log(job_id, f"⚠️ Pro 热机宽限期心跳失败（{acct} / {sess}: {hb_exc}），判定会话已被回收，已清除可复用状态。")
                         return
