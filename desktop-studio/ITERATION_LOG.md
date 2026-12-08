@@ -1,5 +1,32 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-05 · Free T4 单模型零切换 3 档 + Pro 三卡 9 档矩阵 + 真无缝拼接 + 混合流短熔断解耦
+
+### 变更摘要
+1. **Free T4 单模型 `FL2VA-14B` 锁死与 3 档分层 (`src/remote_worker.py`, `src/jm_pipeline.py`, `src/jm_common.py`)**：
+   - 根治 `20261205_154257_89a5c5` 实片审计暴露的 Act 2/3 自动切 `Ref2VA-14B` 问题：Free T4 全档默认 `lock_single_model=True`，视频生成阶段全程锁定 `FL2VA-14B`（消除 14.5GB 二次下载与首帧降级导致的 5.9s 剧烈甩镜），仅在 `image_mode=1` 静态分镜生图时保留参考图通道。
+   - 新增可选 `director_cut`（导演正反打档），切机位幕标记 `seam_mode="hard_cut"` 干净硬切，连续幕标记 `seam_mode="continuous"`，并修复 `fast_cut` 3 幕跳过连续性过渡词的缺陷。
+2. **Pro 三卡 ≥3 档实证矩阵 (`src/remote_worker.py`, `src/main.py`)**：
+   - 全档锁定 `guidance_scale=1`（开源 MiniMax-H3 为 CFG 蒸馏模型，禁用高 CFG），彻底剔除 33B Full。
+   - 修正 `A100 40G balanced` 显存策略为 `Profile 3 Dynamic`（防长窗挂 32B Q4 OOM）；补齐 `A100/H100 80G quality` 专属非蒸馏电影终稿分支（`20B Pruned`、`activated_loras=[]`、18 步 `res_multistep`、`BF16`、`Profile 1`）；补齐 L4 `balanced` 可选 `use_32b_te` 与 `/api/presets` `gpu_preset_matrix`。
+3. **真无缝拼接与音画对齐 (`src/video_media.py`)**：
+   - 新增 `detect_duplicate_leading_frames()`（灰度 `MAD < 1.0` 自适应剥离 1–4 帧重复首帧），根治幕间 2–3 帧 `MAD=0.00` 冻结卡顿。
+   - 真正启用 `acrossfade=d=0.06:c1=tri:c2=tri` 并在拼接前对非末段音频预延伸 `cf_d`（`seg_dur + cf_d`），抵消 `acrossfade` 重叠缩短，将连续拼接音画漂移压回 `< 0.08s`。
+4. **3 种算力模式收敛与 Free→Pro 混合流硬熔断 (`src/jm_remote_exec.py`, `src/job_manager.py`, `src/main.py`, `src/static/*`)**：
+   - 混合流 Phase 1 强制 `2 轮 / 180s` 短熔断（禁用持久死等），超时抛出 `HybridFreeTimeoutError` 并记录 `hybrid_fallback`；新增 `POST /api/jobs/{job_id}/handoff-pro` 实现两段解耦派生全新 Pro 任务（复用 `anchor_ref.png` 与 `drive_cache_account`，不污染原任务 `mode` 与 Pro 180s 热机宽限期）。
+   - 前端收敛为「纯 Free / 纯 Pro / Free→Pro 混合」3 模式 + 按显卡动态渲染的 ≥3 档卡片 + 混合流超时降级操作条（`styles.css?v=7`、`app.js?v=33`）。
+
+### 关键经验沉淀（Learn）
+- **MiniMax-H3 参数红线**：全档锁定 `guidance_scale=1`；Pro 统一以 `20B Pruned` 为上限（80G 终稿用非蒸馏 18 步 `res_multistep`）。
+- **FFmpeg `acrossfade` 音画公式**：N 幕 `acrossfade=d=cf_d` 会缩短音频 `(N-1)*cf_d`，必须先对前 `N-1` 段音频预延伸 `cf_d` 再交叉淡化。
+- **混合流状态机隔离**：严禁在单任务内动态翻转 `mode/accounts/gpu`，必须用“Free 产定妆资产 → 派生独立 Pro 任务”两段解耦。
+
+### 验证结果
+- 全量单元测试：**118/118 PASS**（含新增 `tests/test_plan_v2_matrix_and_hybrid.py` 4 项真 FFmpeg / 矩阵 / 混合流回归测试）。
+- Live 容器 E2E：`sandbox_minimax_webui` 重启健康（`build_id == disk_build_id == 59b18f52cb3c`），`/api/presets`、`/`、`POST /api/jobs/{id}/handoff-pro` 404 护栏与容器日志均 0 报错（0 Pro CCU）。
+
+---
+
 ## 2026-12-03 · Pro 热卡宽限续拍 + 0 CCU CPU 预热网盘缓存 + 三关键帧桥接换主角二创
 
 ### 变更摘要
@@ -98,3 +125,24 @@
 - 单元测试：`28/28 PASS`（含新增 `test_pro_a100_40g_vs_80g_adaptive_plan_and_drive_filter` 与更新后的 `test_resolve_hardware_profile_matrix`）。
 - 静态检查：`py_compile` 全量源码 PASS，`node --check src/static/app.js` PASS。
 - 便携包：`export-portable.ps1` 重建 `dist/Colab-MiniMax-H3-Studio-Portable.zip` PASS。
+
+---
+
+## 2026-12-06 · v0.6.0 Free T4 单模型精准修复、通用编辑提示与可观测性升级
+
+### 变更摘要
+1. **Free T4 单模型静帧与连拍链路修复 (`src/remote_worker.py`, `src/jm_pipeline.py`)**：
+   - 修复 `build_wan2gp_task()` 在 `plan["model_type"] != "minimax_h3_ref2va_hyperflow"`（含 Free T4 单模型锁定）且 `image_mode=1` 静帧模式下仍误发 Ref2VA `<Picture 1>` 提示词与 `image_refs` 的错配缺陷，同时完整保留 Pro L4/A100 多模型桥接与 Ref2VA 路径。
+   - Free 单模型连续拍摄第 2 幕起跳过未使用的 `anchor_ref` / `mid_ref` 抽帧与上传，仅传递尾帧 `act_XX_last.png`，并将状态文案精准同步为 `尾帧衔接（Free 单模型 FL2VA）`。
+   - 支持分幕自定义起止帧（`act_XX_start.png` / `act_XX_end.png`）与可选分幕环境字段 `act_envs_json` / `act_envs` / `act_env`（`src/main.py`, `src/job_manager.py`, `src/jm_pipeline.py`, `src/remote_worker.py`），缺省为空时 100% 向后兼容旧任务。
+2. **提示词软校验与 Free 通用编辑引导 (`src/prompt_engine.py`, `src/main.py`, `src/static/index.html`, `src/static/app.js`)**：
+   - `lint_prompts()` 与 `/api/prompt/lint` 新增 3 条非阻塞软告警：`W_CONT_SHOT_JUMP`（连续尾帧模式跨幕景别跳变）、`W_SHORT_VERB`（1 秒瞬时姿势词缺持续位移/运镜）、`W_AUDITION_RISK`（跳过定妆首帧选图风险），并为内置 `H3_BLUEPRINTS` 增加 `recommended_mode` 标注。
+   - WebUI 新增模式联动 `#freeWorkflowBanner` 常驻要点条、速查卡 Free T4 单模型细则（`#freeGuideDetails`）、参考图跳过定妆提醒（`#freeRefTip`）以及编辑期实时前端软校验。
+3. **幕前准备可观测性与运动质检离线标定 (`src/jm_remote_exec.py`)**：
+   - 新增单行幕前 4 步耗时打点（`worker / img(N) / spec / drive_auth / total` ms），为后续冷启动/上传瓶颈优化提供实测依据。
+   - 完成 18 幕离线运动质检标定（AB-2）：相比全画幅 `freezedetect=n=0.055:d=2.0`（14/18 准确率），中心 60% ROI + 8×8 空间网格后半段中位数（`gp50_tail < 6.0` 且 `act6_tail < 0.50`）叠加去尖峰 MAD（`roi_dsp < 9.5`）在 18 幕样本上实现零误报零漏报，为下一阶段 `src/video_media.py` 升级提供标定基线。
+
+### 验证结果
+- 单元测试：新增 `tests/test_track_a_fixes.py`，全量 `unittest discover -s tests -v` 通过（124 项，含前端契约与 A1–A5 回归）。
+- 静态检查：`.venv/bin/python -m py_compile src/*.py` PASS，`node --check src/static/app.js` PASS。
+- 实时服务：`sandbox_minimax_webui` 已以 `0.0.0.0:8788 -> 8788` 映射局域网运行，`/api/health` 与 `/api/prompt/lint` 实测通过。

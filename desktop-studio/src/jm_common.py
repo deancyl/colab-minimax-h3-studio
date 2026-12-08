@@ -52,9 +52,9 @@ except (ImportError, ValueError):
 
 VALID_PRO_GPUS = ("L4", "T4", "A100", "G4", "H100")
 WAIT_POLICY_MAP: Dict[str, Dict[str, Any]] = {
-    "balanced_15m": {"key": "balanced_15m", "label": "持续守卡（默认 · 最多等 15 分钟）", "max_wait_sec": 900.0},
-    "fast_3m": {"key": "fast_3m", "label": "快速重试（最多等 3 分钟）", "max_wait_sec": 180.0},
-    "persistent": {"key": "persistent", "label": "死磕挂机（直到抢到 T4 或手动停止）", "max_wait_sec": 0.0},
+    "balanced_15m": {"key": "balanced_15m", "label": "拟人温和守卡（默认 · 最多等 15 分钟）", "max_wait_sec": 900.0},
+    "fast_3m": {"key": "fast_3m", "label": "轻试 3 分钟", "max_wait_sec": 180.0},
+    "persistent": {"key": "persistent", "label": "长间隔守望（连续多轮无卡自动暂停防风控）", "max_wait_sec": 0.0},
 }
 _WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -102,6 +102,10 @@ class AccountConflictError(ValueError):
     def __init__(self, message: str, *, conflicts: Optional[List[Dict[str, Any]]] = None) -> None:
         super().__init__(message)
         self.conflicts = conflicts or []
+
+
+class FreePoolCooldownPauseError(RuntimeError):
+    """Raised when all Free accounts in the pool appear cooled down so the job pauses gracefully."""
 
 
 def sanitize_filename(name: str, fallback: str = "file.bin") -> str:
@@ -286,11 +290,15 @@ def _build_micro_act_action(
     prompts_list: Sequence[str],
     act_idx_1based: int,
     total_acts: int,
+    *,
+    director_cut: bool = False,
 ) -> Tuple[str, int, int, int]:
     """Map micro-act index to (progressive_action_text, macro_act_1based, sub_idx_1based, sub_total).
 
     When 4 macro acts are sliced into 12x5s micro-acts, injects 3-stage progression cues so
     consecutive 5s clips evolve smoothly instead of repeating the same static phrase 3 times.
+    When `total_acts <= len(prompts_list)` (e.g. fast_cut 3-act scenes), injects gentle
+    inter-act continuity guidance from Act 2 onward unless `director_cut=True`.
     """
     plist = [str(p or "").strip() for p in (prompts_list or []) if str(p or "").strip()] or ["自然流畅地完成表演动作"]
     n_macro = len(plist)
@@ -298,7 +306,13 @@ def _build_micro_act_action(
     idx0 = max(0, min(tot - 1, int(act_idx_1based) - 1))
     if tot <= n_macro:
         macro_idx = min(idx0, n_macro - 1)
-        return plist[macro_idx], macro_idx + 1, 1, 1
+        base_text = plist[macro_idx]
+        if tot >= 2 and idx0 >= 1 and not director_cut:
+            base_text = (
+                f"[Act {idx0 + 1}/{tot} - Continuous Handoff] "
+                f"Smoothly continue motion, lighting, and camera flow from the previous shot's ending pose: {base_text}"
+            )
+        return base_text, macro_idx + 1, 1, 1
 
     macro_idx = min(n_macro - 1, (idx0 * n_macro) // tot)
     base_action = plist[macro_idx]

@@ -296,7 +296,7 @@ def test_resolve_prewarm_ckpt_targets_presets():
 
     t4_base = rw_mod.resolve_prewarm_ckpt_targets("balanced", "T4", high_mem=False)
     rels_t4 = [x["rel_path"] for x in t4_base["items"]]
-    assert "MiniMax-H3-Ref2VA-HyperFlow-Flash-14B_int8_convrot.safetensors" in rels_t4
+    assert "MiniMax-H3-FL2VA-HyperFlow-Flash-14B_int8_convrot.safetensors" in rels_t4
     assert "P-H3-Image-Qwen3-VL-4B/P-H3-Image-Qwen3-VL-4B_int8_convrot.safetensors" in rels_t4
     assert all(x["hf_url"].startswith("https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/") for x in t4_base["items"])
     assert rw_mod._should_restore_for_task(
@@ -861,7 +861,7 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertNotIn("\n\n", fg_task["prompt"])
         self.assertNotIn("sliding_window_size", fg_task)
 
-        # 2. PW 15s (360f) -> 4 windows separated by exact '\n\n', zero blank lines inside each window
+        # 2. PW 15s (360f) -> 4 windows separated by exact '\n\n', zero blank lines inside each window (Ref2VA path)
         pw_360 = rw_mod.build_wan2gp_task(
             scene_lock="modern anime girl on stage",
             action_text="she dances energetically across the spotlight stage",
@@ -870,6 +870,7 @@ class NewFeaturesTests(unittest.TestCase):
             seed=100,
             image_start="/start.png",
             image_refs=["/anchor.png", "/prev_mid.png"],
+            lock_single_model=False,
         )
         self.assertEqual(pw_360["multi_prompts_gen_type"], "PW")
         self.assertEqual(pw_360["sliding_window_size"], 124)
@@ -915,6 +916,7 @@ class NewFeaturesTests(unittest.TestCase):
             seed=7,
             image_start="/act1_last.png",
             image_refs=["/anchor.png", "/prev_mid.png"],
+            lock_single_model=False,
         )
         ws_a = t_with_start["prompt"].split("\n\n")
         self.assertEqual(len(ws_a), 4)
@@ -936,6 +938,7 @@ class NewFeaturesTests(unittest.TestCase):
             num_frames=360,
             seed=8,
             image_refs=["/anchor.png", "/prev_mid.png"],
+            lock_single_model=False,
         )
         ws_b = t_no_start["prompt"].split("\n\n")
         self.assertEqual(len(ws_b), 4)
@@ -955,6 +958,7 @@ class NewFeaturesTests(unittest.TestCase):
             num_frames=124,
             seed=9,
             image_refs=["/anchor.png", "/prev_mid.png"],
+            lock_single_model=False,
         )
         self.assertIn("in <Picture 1>", t_fg_no["prompt"])
         self.assertNotIn("<Picture 3>", t_fg_no["prompt"])
@@ -967,6 +971,7 @@ class NewFeaturesTests(unittest.TestCase):
             seed=10,
             image_start="/start.png",
             image_refs=["/anchor.png", "/prev_mid.png"],
+            lock_single_model=False,
         )
         self.assertIn("opening continuity frame", t_fg_yes["prompt"])
         self.assertIn("in <Picture 2>", t_fg_yes["prompt"])
@@ -1021,9 +1026,11 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertEqual(resolve("pro", "balanced", d30, "film_6"), (3, 240, False))
         self.assertEqual(resolve("pro", "balanced", d30, "fast_cut"), (6, 124, False))
 
-        for pm in ("narrative", "film_6", "fast_cut"):
+        for pm in ("narrative", "film_6"):
             self.assertEqual(resolve("pro", "balanced", d15, pm), (1, 360, False))
             self.assertEqual(resolve("pro", "balanced", d5, pm), (1, 124, False))
+        self.assertEqual(resolve("pro", "balanced", d15, "fast_cut"), (3, 124, False))
+        self.assertEqual(resolve("pro", "balanced", d5, "fast_cut"), (1, 124, False))
 
         # Free T4 heavy preset (>5s) preserves 5s micro-act protection
         self.assertEqual(resolve("free", "quality", d60, "narrative"), (12, 124, True))
@@ -1236,7 +1243,7 @@ class NewFeaturesTests(unittest.TestCase):
                 )
 
             self.assertTrue(res["ok"])
-            self.assertEqual(llama_init_kwargs["n_ctx"], 4096)
+            self.assertEqual(llama_init_kwargs["n_ctx"], 6144)
             self.assertEqual(llama_init_kwargs["n_batch"], 512)
             self.assertFalse(llama_init_kwargs["verbose"])
             self.assertEqual(chat_kwargs["max_tokens"], 1600)
@@ -1830,8 +1837,8 @@ class NewFeaturesTests(unittest.TestCase):
         html_txt = (SRC_DIR / "static" / "index.html").read_text(encoding="utf-8")
         js_txt = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn('/static/styles.css?v=5', html_txt)
-        self.assertIn('/static/app.js?v=30', html_txt)
+        self.assertIn('/static/styles.css?v=16', html_txt)
+        self.assertIn('/static/app.js?v=39', html_txt)
         self.assertIn('role="tablist"', html_txt)
         self.assertNotIn("innerHTML", js_txt)
         self.assertIn("humanizeStatusBody", js_txt)
@@ -2139,3 +2146,361 @@ class NewFeaturesTests(unittest.TestCase):
                 self.assertTrue(any("原地重连" in ln for ln in j_done.get("logs") or []))
             finally:
                 mgr.shutdown()
+
+    def test_vision_director_t4_7b_backend_and_fallback(self) -> None:
+        self.assertIn("cpu_3b", rw_mod.VISION_DIRECTOR_MODELS)
+        self.assertIn("gpu_t4_7b", rw_mod.VISION_DIRECTOR_MODELS)
+        m7 = rw_mod.VISION_DIRECTOR_MODELS["gpu_t4_7b"]
+        self.assertEqual(m7["key"], "qwen25_vl_7b")
+        self.assertEqual(m7["filename"], "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf")
+        self.assertEqual(m7["mmproj_filename"], "mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf")
+        self.assertTrue(m7["use_gpu"])
+        self.assertEqual(rw_mod.VISION_DIRECTOR_MODEL["key"], "qwen25_vl_3b")
+
+        with tempfile.TemporaryDirectory() as td:
+            jobs_dir = Path(td) / "jobs"
+            seen_gpus: List[Any] = []
+
+            class _FallbackT4Adapter:
+                def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
+                    return {"accounts": [{"account": "free1", "tier": "free", "active_runtimes": [], "cooldowns": {}}]}
+
+                def list_runtimes(self, sync_remote: bool = False) -> Dict[str, Any]:
+                    return {"runtimes": []}
+
+                def upload_file(self, **kwargs) -> Dict[str, Any]:
+                    return {"ok": True}
+
+                def exec_code(self, **kwargs) -> Dict[str, Any]:
+                    code = str(kwargs.get("code") or "")
+                    gpu_val = kwargs.get("gpu")
+                    if kwargs.get("auto_create"):
+                        seen_gpus.append(gpu_val)
+                        if gpu_val == "T4":
+                            raise RuntimeError("T4 quota exhausted")
+                        return {"ok": True, "stdout": "cpu_fallback_ready\n"}
+                    if "LAUNCHED:" in code:
+                        return {"ok": True, "stdout": "LAUNCHED:4321\n"}
+                    return {
+                        "ok": True,
+                        "stdout": json.dumps(
+                            {
+                                "alive": False,
+                                "status": {"stage": "done", "step_pct": 100.0, "message": "done"},
+                                "output": {
+                                    "scene_lock": "anime hero in neon rain",
+                                    "acts": [f"shot {i} motion" for i in range(1, 13)],
+                                    "act_envs": ["" for _ in range(12)],
+                                    "soundscape": "rain",
+                                    "vision_backend": "cpu_3b",
+                                    "gpu_offload": False,
+                                    "elapsed_sec": 12.3,
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n",
+                    }
+
+                def stop_runtime(self, **kwargs) -> Dict[str, Any]:
+                    return {"ok": True}
+
+            mgr = jm_mod.H3JobManager(adapter=_FallbackT4Adapter(), jobs_dir=jobs_dir, drive_upload_poll_sec=0.05)
+            try:
+                k3 = mgr._build_vision_director_cache_key(
+                    images_sha256="abc", image_count=1, multi_ref_mode="single",
+                    num_acts=12, beats_per_act=1, duration_sec=60,
+                    pacing_mode="fast_cut", compute_mode="free", user_hint="hi",
+                    model_key="qwen25_vl_3b",
+                )
+                k7 = mgr._build_vision_director_cache_key(
+                    images_sha256="abc", image_count=1, multi_ref_mode="single",
+                    num_acts=12, beats_per_act=1, duration_sec=60,
+                    pacing_mode="fast_cut", compute_mode="free", user_hint="hi",
+                    model_key="qwen25_vl_7b",
+                )
+                self.assertNotEqual(k3, k7)
+
+                from PIL import Image
+                buf = io.BytesIO()
+                Image.new("RGB", (64, 64), (80, 90, 120)).save(buf, format="JPEG")
+                job = mgr.start_vision_director_job(
+                    ref_images=[("test.jpg", buf.getvalue())],
+                    duration_sec=60,
+                    pacing_mode="fast_cut",
+                    vision_backend="gpu_t4_7b",
+                    bypass_cache=True,
+                    drive_cache=False,
+                )
+                jid = job["job_id"]
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    cur = mgr.get_job(jid) or {}
+                    if cur.get("state") in {"completed", "failed"}:
+                        break
+                    time.sleep(0.05)
+                cur = mgr.get_job(jid) or {}
+                self.assertEqual(cur.get("state"), "completed", cur.get("error"))
+                self.assertEqual(seen_gpus, ["T4", None])
+                self.assertEqual(cur.get("vision_backend"), "cpu_3b")
+                self.assertEqual(len((cur.get("director_result") or {}).get("acts") or []), 12)
+            finally:
+                mgr.shutdown()
+
+        repo_root = Path(__file__).resolve().parent.parent
+        ux_js = (repo_root / "src" / "static" / "workbench_ux.js").read_text(encoding="utf-8")
+        self.assertIn("visionBackendSelect", ux_js)
+        self.assertIn("gpu_t4_7b", ux_js)
+        self.assertIn("_startVisionDirector(ideaInput)", ux_js)
+        app_js = (repo_root / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("tStart}–${tEnd}s", app_js)
+
+    def test_t4_multimodal_highres_custom_gguf_and_config_isolation(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            # 1) High-res single image & native multi-image (2-6) & 2-sheet (14) on GPU
+            big_buf = io.BytesIO()
+            Image.new("RGB", (1920, 1080), (40, 80, 120)).save(big_buf, format="JPEG")
+            big_raw = big_buf.getvalue()
+
+            n1, sha1, paths1 = jm_mod.H3JobManager._prepare_vision_inputs(
+                [("hero.jpg", big_raw)], tmp_path / "g1", use_gpu=True
+            )
+            self.assertEqual(n1, 1)
+            self.assertEqual(len(paths1), 1)
+            with Image.open(paths1[0]) as im1:
+                self.assertGreater(max(im1.size), 448)
+                self.assertLessEqual(max(im1.size), 1008)
+                self.assertLessEqual(im1.size[0] * im1.size[1], 650_000)
+
+            n4, _, paths4 = jm_mod.H3JobManager._prepare_vision_inputs(
+                [(f"f{i}.jpg", big_raw) for i in range(4)], tmp_path / "g4", use_gpu=True
+            )
+            self.assertEqual(n4, 4)
+            self.assertEqual(len(paths4), 4)
+            with Image.open(paths4[0]) as im4:
+                self.assertLessEqual(max(im4.size), 560)
+
+            n14, _, paths14 = jm_mod.H3JobManager._prepare_vision_inputs(
+                [(f"s{i}.jpg", big_raw) for i in range(14)], tmp_path / "g14", use_gpu=True
+            )
+            self.assertEqual(n14, 14)
+            self.assertEqual(len(paths14), 2)
+
+            # 2) Native multi-image prompt messages
+            msgs = rw_mod.build_vision_director_messages(
+                image_data_uris=["data:image/jpeg;base64,AAA", "data:image/jpeg;base64,BBB"],
+                image_count=2,
+                multi_ref_mode="chain",
+                num_acts=1,
+            )
+            user_parts = msgs[1]["content"]
+            img_parts = [p for p in user_parts if isinstance(p, dict) and p.get("type") == "image_url"]
+            self.assertEqual(len(img_parts), 2)
+            self.assertTrue(any(isinstance(p, dict) and "Panel #1" in str(p.get("text") or "") for p in user_parts))
+
+            # 3) Custom GGUF + mmproj API validation & /api/config exposure
+            adapter = FakeAdapter()
+            app = main_mod.create_app(
+                config_override={"jobs_dir": str(tmp_path / "jobs"), "pro_post_idle_stop_sec": 0},
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            try:
+                # Reject unsafe/non-gguf URLs
+                r_bad1 = client.post(
+                    "/api/director/vision-custom",
+                    json={
+                        "enabled": True,
+                        "label": "BadLocal",
+                        "device": "gpu_t4",
+                        "handler_type": "qwen25_vl",
+                        "gguf_url": "http://127.0.0.1/model.gguf",
+                        "mmproj_url": "https://huggingface.co/a/b/resolve/main/mmproj.gguf",
+                    },
+                )
+                self.assertEqual(r_bad1.status_code, 400)
+
+                r_bad2 = client.post(
+                    "/api/director/vision-custom",
+                    json={
+                        "enabled": True,
+                        "label": "BadExt",
+                        "device": "gpu_t4",
+                        "handler_type": "qwen25_vl",
+                        "gguf_url": "https://huggingface.co/a/b/resolve/main/model.safetensors",
+                        "mmproj_url": "https://huggingface.co/a/b/resolve/main/mmproj.gguf",
+                    },
+                )
+                self.assertEqual(r_bad2.status_code, 400)
+
+                # Accept valid HTTPS .gguf pair
+                r_ok = client.post(
+                    "/api/director/vision-custom",
+                    json={
+                        "enabled": True,
+                        "label": "Custom VL 7B",
+                        "device": "gpu_t4",
+                        "handler_type": "qwen25_vl",
+                        "gguf_url": "https://huggingface.co/example-org/vl-7b/resolve/main/model-q4.gguf",
+                        "mmproj_url": "https://huggingface.co/example-org/vl-7b/resolve/main/mmproj-q8.gguf",
+                    },
+                )
+                self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                models = r_ok.json().get("vision_director_models") or {}
+                self.assertIn("custom_local", models)
+                self.assertTrue(models["custom_local"]["use_gpu"])
+
+                r_cfg = client.get("/api/config")
+                self.assertEqual(r_cfg.status_code, 200)
+                self.assertIn("custom_local", r_cfg.json().get("vision_director_models") or {})
+            finally:
+                app.state.job_mgr.shutdown()
+
+        # 4) Frontend hygiene: zero innerHTML + persistence + custom UI
+        repo_root = Path(__file__).resolve().parent.parent
+        ux_js = (repo_root / "src" / "static" / "workbench_ux.js").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", ux_js)
+        self.assertIn("h3_vision_backend", ux_js)
+        self.assertIn("btnSaveVisionCustom", ux_js)
+        self.assertIn("story_transitions", ux_js)
+
+        # 5) 4 images + 60s fast_cut => 12 acts (NOT truncated to 3) + multi-act story_transitions prompt & parser
+        msgs_4x12 = rw_mod.build_vision_director_messages(
+            image_data_uris=[f"data:image/jpeg;base64,IMG{i}" for i in range(4)],
+            image_count=4,
+            multi_ref_mode="chain",
+            num_acts=12,
+            beats_per_act=1,
+            duration_sec=60,
+            pacing_mode="fast_cut",
+        )
+        sys_txt = msgs_4x12[0]["content"]
+        usr_txt = "\n".join(str(p.get("text") or "") for p in msgs_4x12[1]["content"] if isinstance(p, dict))
+        self.assertIn("story_transitions", sys_txt)
+        self.assertIn("Acts 1-4: progressive story & transition bridging #1->#2", usr_txt)
+        self.assertIn("Acts 5-8: progressive story & transition bridging #2->#3", usr_txt)
+        self.assertIn("Acts 9-12: progressive story & transition bridging #3->#4", usr_txt)
+
+        parsed_tr = rw_mod.parse_director_json(
+            json.dumps({
+                "scene_lock": "anime 16:9 hero",
+                "story_transitions": ["#1->#2: tracking forward", "#2->#3: dolly right"],
+                "acts": [f"act {i}" for i in range(1, 13)],
+                "act_envs": [f"env {i}" for i in range(1, 13)],
+                "soundscape": "wind",
+            }),
+            num_acts=12,
+            beats_per_act=1,
+        )
+        self.assertEqual(len(parsed_tr["story_transitions"]), 2)
+        self.assertEqual(len(parsed_tr["acts"]), 12)
+
+        with tempfile.TemporaryDirectory() as td2:
+            mgr2 = jm_mod.H3JobManager(adapter=FakeAdapter(), jobs_dir=Path(td2) / "jobs")
+            try:
+                with patch.object(mgr2, "_run_vision_director_worker", return_value=None):
+                    j60 = mgr2.start_vision_director_job(
+                        ref_images=[(f"p{i}.jpg", big_raw) for i in range(4)],
+                        multi_ref_mode="chain",
+                        duration_sec=60,
+                        pacing_mode="fast_cut",
+                        vision_backend="gpu_t4_7b",
+                        bypass_cache=True,
+                        drive_cache=False,
+                    )
+                self.assertEqual(j60["duration_sec"], 60)
+                self.assertEqual(j60["num_acts"], 12)
+                self.assertEqual(j60["pacing_mode"], "fast_cut")
+            finally:
+                mgr2.shutdown()
+
+        # 6) Multi-slot local custom models (GGUF + transformers_4bit NF4/FP16/SDPA)
+        self.assertIn("qwen3_vl", rw_mod.VISION_HANDLER_MAP)
+        self.assertTrue(callable(getattr(rw_mod, "_run_vision_transformers_4bit", None)))
+        with tempfile.TemporaryDirectory() as td3:
+            tmp3 = Path(td3)
+            app3 = main_mod.create_app(
+                config_override={"jobs_dir": str(tmp3 / "jobs"), "pro_post_idle_stop_sec": 0},
+                adapter_override=FakeAdapter(),
+            )
+            client3 = TestClient(app3)
+            try:
+                r_bad_repo = client3.post(
+                    "/api/director/vision-custom-models",
+                    json={"action": "upsert", "slot": {"engine": "transformers_4bit", "hf_repo_id": "../evil/repo"}},
+                )
+                self.assertEqual(r_bad_repo.status_code, 400)
+
+                r_add_hf = client3.post(
+                    "/api/director/vision-custom-models",
+                    json={
+                        "action": "upsert",
+                        "slot": {
+                            "id": "qwen3_8b",
+                            "label": "Qwen3-VL-8B",
+                            "engine": "transformers_4bit",
+                            "hf_repo_id": "Qwen/Qwen3-VL-8B-Instruct",
+                            "arch_family": "qwen3_vl",
+                            "max_pixels": 602112,
+                        },
+                    },
+                )
+                self.assertEqual(r_add_hf.status_code, 200, r_add_hf.text)
+                self.assertIn("custom_qwen3_8b", r_add_hf.json()["vision_director_models"])
+                self.assertEqual(r_add_hf.json()["vision_director_models"]["custom_qwen3_8b"]["engine"], "transformers_4bit")
+
+                r_del = client3.post(
+                    "/api/director/vision-custom-models",
+                    json={"action": "delete", "id": "qwen3_8b"},
+                )
+                self.assertEqual(r_del.status_code, 200)
+                self.assertNotIn("custom_qwen3_8b", r_del.json()["vision_director_models"])
+
+                # 7) 5 built-in tiers + <think> tag stripping + thinking_mode slot persistence
+                r_cfg5 = client3.get("/api/config")
+                self.assertEqual(r_cfg5.status_code, 200)
+                vm5 = r_cfg5.json()["vision_director_models"]
+                for k in ("cpu_3b", "gpu_t4_7b", "gpu_t4_qwen3_8b", "gpu_t4_qwen3_8b_thinking", "gpu_t4_minicpm_v45"):
+                    self.assertIn(k, vm5)
+                self.assertTrue(vm5["gpu_t4_qwen3_8b_thinking"]["thinking_mode"])
+
+                think_raw = (
+                    "<think>Let me analyze {panel: 1 -> 2} carefully before JSON.</think>\n"
+                    + json.dumps({
+                        "scene_lock": "2D anime 16:9",
+                        "acts": ["act1 continuous walk", "act2 smooth turn"],
+                        "act_envs": ["night street", "neon alley"],
+                        "soundscape": "footsteps",
+                    })
+                )
+                parsed_thk = rw_mod.parse_director_json(think_raw, num_acts=2, beats_per_act=1)
+                self.assertEqual(parsed_thk["scene_lock"], "2D anime 16:9")
+                self.assertEqual(parsed_thk["acts"], ["act1 continuous walk", "act2 smooth turn"])
+
+                r_thk_slot = client3.post(
+                    "/api/director/vision-custom-models",
+                    json={
+                        "action": "upsert",
+                        "slot": {
+                            "id": "my_think",
+                            "label": "My Thinking VL",
+                            "engine": "transformers_4bit",
+                            "hf_repo_id": "Qwen/Qwen3-VL-8B-Thinking",
+                            "arch_family": "qwen3_vl",
+                            "max_pixels": 602112,
+                            "thinking_mode": True,
+                        },
+                    },
+                )
+                self.assertEqual(r_thk_slot.status_code, 200)
+                self.assertTrue(r_thk_slot.json()["vision_director_models"]["custom_my_think"]["thinking_mode"])
+            finally:
+                app3.state.job_mgr.shutdown()
+
+        ux_js2 = (repo_root / "src" / "static" / "workbench_ux.js").read_text(encoding="utf-8")
+        self.assertIn("optgroup", ux_js2)
+        self.assertIn("_applyVisionCustomTemplate", ux_js2)
+        self.assertNotIn("innerHTML", ux_js2)

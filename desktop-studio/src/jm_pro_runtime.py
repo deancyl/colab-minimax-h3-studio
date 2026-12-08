@@ -144,25 +144,72 @@ class ProRuntimeMixin:
                         j_chk = self._jobs.get(job_id)
                         if not j_chk or not isinstance(j_chk.get("warm_lease"), dict) or not j_chk["warm_lease"].get("active"):
                             return
-                    try:
-                        self.adapter.exec_code(
-                            account=acct,
-                            session_name=sess,
-                            code="print('warm_hb')",
-                            auto_create=False,
-                            timeout_sec=20.0,
-                        )
+                    hb_ok = False
+                    hb_last_exc: Optional[Exception] = None
+                    _gone_tokens = (
+                        "404",
+                        "not_found",
+                        "not found",
+                        "no longer active",
+                        "not longer active",
+                        "sessionnotfound",
+                        "runtime_not_found",
+                    )
+                    for hb_attempt in range(2):
+                        try:
+                            self.adapter.exec_code(
+                                account=acct,
+                                session_name=sess,
+                                code="print('warm_hb')",
+                                auto_create=False,
+                                timeout_sec=20.0,
+                            )
+                            hb_ok = True
+                            break
+                        except Exception as hb_exc:
+                            hb_last_exc = hb_exc
+                            hb_low = f"{hb_exc} {getattr(hb_exc, 'code', '')}".lower()
+                            if any(tok in hb_low for tok in _gone_tokens):
+                                break
+                            if hb_attempt == 0:
+                                self._log(job_id, f"🩺 Pro 热机宽限期心跳瞬断（{acct} / {sess}: {hb_exc}），重试 1 次...")
+                                if stop_ev.wait(1.0):
+                                    return
+                    if hb_ok:
                         next_hb_at = time.monotonic() + hb_gap
-                    except Exception as hb_exc:
+                    else:
+                        hb_low = f"{hb_last_exc} {getattr(hb_last_exc, 'code', '')}".lower()
+                        is_gone = any(tok in hb_low for tok in _gone_tokens)
                         with self._lock:
                             if self._warm_lease_gens.get(job_id) != gen:
                                 return
                             j_dead = self._jobs.get(job_id)
+                            if not j_dead or not isinstance(j_dead.get("warm_lease"), dict) or not j_dead["warm_lease"].get("active"):
+                                return
+                            j_dead["warm_lease"]["active"] = False
+                            j_dead["warm_lease"]["remaining_sec"] = 0
+                            self._save_job_locked(j_dead)
+                        confirmed_removed = is_gone
+                        if not is_gone:
+                            try:
+                                self.adapter.stop_runtime(
+                                    account=acct,
+                                    session_name=sess,
+                                    stop_all_for_account=False,
+                                )
+                                confirmed_removed = True
+                            except Exception as stop_exc:
+                                st_low = f"{stop_exc} {getattr(stop_exc, 'code', '')}".lower()
+                                if any(tok in st_low for tok in _gone_tokens):
+                                    confirmed_removed = True
+                                else:
+                                    self._log(
+                                        job_id,
+                                        f"⚠️ Pro 热机宽限期心跳失败后止损停机失败（{acct} / {sess}: {stop_exc}），保留 touched_pro_sessions 以便后续重试释放。",
+                                    )
+                        with self._lock:
+                            j_dead = self._jobs.get(job_id)
                             if j_dead:
-                                wl_d = j_dead.get("warm_lease")
-                                if isinstance(wl_d, dict):
-                                    wl_d["active"] = False
-                                    wl_d["remaining_sec"] = 0
                                 rt_d = j_dead.get("active_runtime")
                                 if (
                                     isinstance(rt_d, dict)
@@ -170,19 +217,23 @@ class ProRuntimeMixin:
                                     and str(rt_d.get("session_name") or "") == sess
                                 ):
                                     j_dead["active_runtime"] = None
-                                touched_d = j_dead.get("touched_pro_sessions")
-                                if isinstance(touched_d, list):
-                                    j_dead["touched_pro_sessions"] = [
-                                        p
-                                        for p in touched_d
-                                        if not (
-                                            isinstance(p, dict)
-                                            and str(p.get("account") or "") == acct
-                                            and str(p.get("session_name") or "") == sess
-                                        )
-                                    ]
+                                if confirmed_removed:
+                                    touched_d = j_dead.get("touched_pro_sessions")
+                                    if isinstance(touched_d, list):
+                                        j_dead["touched_pro_sessions"] = [
+                                            p
+                                            for p in touched_d
+                                            if not (
+                                                isinstance(p, dict)
+                                                and str(p.get("account") or "") == acct
+                                                and str(p.get("session_name") or "") == sess
+                                            )
+                                        ]
                                 self._save_job_locked(j_dead)
-                        self._log(job_id, f"⚠️ Pro 热机宽限期心跳失败（{acct} / {sess}: {hb_exc}），判定会话已被回收，已清除可复用状态。")
+                        if is_gone:
+                            self._log(job_id, f"⚠️ Pro 热机宽限期心跳失败（{acct} / {sess}: {hb_last_exc}），判定会话已被回收，已清除可复用状态。")
+                        elif confirmed_removed:
+                            self._log(job_id, f"🛡️ Pro 热机宽限期心跳连续失败（{acct} / {sess}: {hb_last_exc}），已主动停机止损。")
                         return
             with self._lock:
                 if self._warm_lease_gens.get(job_id) != gen:
@@ -190,6 +241,9 @@ class ProRuntimeMixin:
                 j = self._jobs.get(job_id)
                 if not j or not isinstance(j.get("warm_lease"), dict) or not j["warm_lease"].get("active"):
                     return
+                j["warm_lease"]["active"] = False
+                j["warm_lease"]["remaining_sec"] = 0
+                self._save_job_locked(j)
             self._stop_all_pro_sessions_for_job(job_id)
             self._log(job_id, f"⏱️ Pro 热机宽限期（{int(round(grace_sec))}s）已到期，已自动停机止损（{acct} / {sess}）。")
 
@@ -287,30 +341,67 @@ class ProRuntimeMixin:
             rt = job.get("active_runtime")
             wl = job.get("warm_lease") if isinstance(job.get("warm_lease"), dict) else None
             targets: List[Dict[str, Any]] = []
+            for p in list(job.get("touched_pro_sessions") or []):
+                if isinstance(p, dict) and p.get("account") and p.get("session_name"):
+                    pair = {"account": str(p["account"]), "session_name": str(p["session_name"])}
+                    if pair not in targets:
+                        targets.append(pair)
             if isinstance(rt, dict) and rt.get("account") and rt.get("session_name"):
-                targets.append({"account": str(rt["account"]), "session_name": str(rt["session_name"])})
+                pair = {"account": str(rt["account"]), "session_name": str(rt["session_name"])}
+                if pair not in targets:
+                    targets.append(pair)
             if wl and wl.get("active") and wl.get("account") and wl.get("session_name"):
                 pair = {"account": str(wl["account"]), "session_name": str(wl["session_name"])}
                 if pair not in targets:
                     targets.append(pair)
+            if wl is not None:
+                wl["active"] = False
+                wl["remaining_sec"] = 0
+            job["active_runtime"] = None
+            job["pro_countdown_sec"] = 0
+            self._save_job_locked(job)
         stopped = []
+        confirmed_pairs = set()
+        _gone_tokens = (
+            "404",
+            "not_found",
+            "not found",
+            "no longer active",
+            "not longer active",
+            "sessionnotfound",
+            "runtime_not_found",
+        )
         for target in targets:
+            t_acct = str(target["account"])
+            t_sess = str(target["session_name"])
             try:
                 self.adapter.stop_runtime(
-                    account=str(target["account"]),
-                    session_name=str(target["session_name"]),
+                    account=t_acct,
+                    session_name=t_sess,
                     stop_all_for_account=False,
                 )
                 stopped.append(target)
-                self._log(job_id, f"🛑 已手动释放运行时：{target['account']} / {target['session_name']}")
+                confirmed_pairs.add((t_acct, t_sess))
+                self._log(job_id, f"🛑 已手动释放运行时：{t_acct} / {t_sess}")
             except Exception as exc:
+                low_e = f"{exc} {getattr(exc, 'code', '')}".lower()
+                if any(tok in low_e for tok in _gone_tokens):
+                    confirmed_pairs.add((t_acct, t_sess))
                 self._log(job_id, f"⚠️ 释放运行时失败：{exc}")
         with self._lock:
             j = self._jobs.get(job_id)
             if j is not None:
                 j["active_runtime"] = None
-                j["touched_pro_sessions"] = []
                 j["pro_countdown_sec"] = 0
+                if isinstance(j.get("touched_pro_sessions"), list):
+                    j["touched_pro_sessions"] = [
+                        p
+                        for p in j["touched_pro_sessions"]
+                        if not (
+                            isinstance(p, dict)
+                            and (str(p.get("account") or ""), str(p.get("session_name") or "")) in confirmed_pairs
+                        )
+                    ]
                 if isinstance(j.get("warm_lease"), dict):
                     j["warm_lease"]["active"] = False
                     j["warm_lease"]["remaining_sec"] = 0
@@ -432,21 +523,54 @@ class ProRuntimeMixin:
                 p = {"account": str(rt["account"]), "session_name": str(rt["session_name"])}
                 if p not in pairs:
                     pairs.append(p)
+            wl = job.get("warm_lease") if isinstance(job.get("warm_lease"), dict) else None
+            if wl and wl.get("account") and wl.get("session_name"):
+                p = {"account": str(wl["account"]), "session_name": str(wl["session_name"])}
+                if p not in pairs:
+                    pairs.append(p)
+            if wl is not None:
+                wl["active"] = False
+                wl["remaining_sec"] = 0
+            job["active_runtime"] = None
+            job["pro_countdown_sec"] = 0
+            self._save_job_locked(job)
+        confirmed_pairs = set()
+        _gone_tokens = (
+            "404",
+            "not_found",
+            "not found",
+            "no longer active",
+            "not longer active",
+            "sessionnotfound",
+            "runtime_not_found",
+        )
         for pair in pairs:
             acct, sess = str(pair.get("account") or ""), str(pair.get("session_name") or "")
             if not acct or not sess:
                 continue
             try:
                 self.adapter.stop_runtime(account=acct, session_name=sess, stop_all_for_account=False)
+                confirmed_pairs.add((acct, sess))
                 self._log(job_id, f"🛡️ Pro 运行时已安全释放：{acct} / {sess}")
             except Exception as exc:
+                low_e = f"{exc} {getattr(exc, 'code', '')}".lower()
+                if any(tok in low_e for tok in _gone_tokens):
+                    confirmed_pairs.add((acct, sess))
                 self._log(job_id, f"⚠️ 释放 Pro 运行时失败 ({acct}): {exc}")
         self._stop_pro_warm_lease_watcher(job_id)
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
                 job["active_runtime"] = None
-                job["touched_pro_sessions"] = []
+                if isinstance(job.get("touched_pro_sessions"), list):
+                    job["touched_pro_sessions"] = [
+                        p
+                        for p in job["touched_pro_sessions"]
+                        if not (
+                            isinstance(p, dict)
+                            and (str(p.get("account") or ""), str(p.get("session_name") or "")) in confirmed_pairs
+                        )
+                    ]
                 job["pro_countdown_sec"] = 0
                 if isinstance(job.get("warm_lease"), dict):
                     job["warm_lease"]["active"] = False
@@ -687,6 +811,7 @@ class ProRuntimeMixin:
 
         schedule = self.pro_goal_wait_schedule_sec
         pro_session_epochs: Dict[str, int] = {}
+        blocked_412_accts: List[str] = []
         round_num = 0
         total_attempts = 0
         last_err_text = ""
@@ -739,56 +864,115 @@ class ProRuntimeMixin:
                 total_attempts += 1
                 p_ep = int(pro_session_epochs.get(acct, 0))
                 sess = f"h3-pro-{job_id[-6:]}" if p_ep == 0 else f"h3-pro-{job_id[-6:]}-e{p_ep}"
+                warm_sess = ""
+                with self._lock:
+                    j_warm = self._jobs.get(job_id)
+                    if j_warm and isinstance(j_warm.get("active_runtime"), dict):
+                        rt_cand = j_warm["active_runtime"]
+                        if (
+                            str(rt_cand.get("account") or "") == acct
+                            and str(rt_cand.get("session_name") or "").strip()
+                        ):
+                            warm_sess = str(rt_cand.get("session_name") or "").strip()
                 try:
                     with self._lock:
                         j_r = self._jobs.get(job_id)
                         if j_r:
                             j_r["state"] = "running"
-                            j_r["gpu_wait"] = {"round": round_num, "attempts": total_attempts, "next_retry_sec": 0, "last_reason": ""}
+                            j_r["gpu_wait"] = {
+                                "round": round_num,
+                                "attempts": total_attempts,
+                                "next_retry_sec": 0,
+                                "last_reason": "",
+                                "blocked_412_accounts": list(blocked_412_accts),
+                            }
                             j_r["status_text"] = f"🎯 挂机守望第 {round_num} 轮：正在连接 {acct} 的 {gpu}..."
                             self._save_job_locked(j_r)
-                    self._log(job_id, f"🎯 [挂机第 {round_num} 轮] [{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）...")
                     ready_res: Any = None
-                    try:
-                        ready_res = self.adapter.exec_code(
-                            account=acct,
-                            session_name=sess,
-                            code=_GPU_READY_PROBE_CODE,
-                            gpu=gpu,
-                            high_mem=high_mem,
-                            auto_create=True,
-                            timeout_sec=180.0,
-                        )
-                    except Exception as conn_exc:
-                        low_c = str(conn_exc).lower()
-                        code_c = str(getattr(conn_exc, "code", "") or "").lower()
-                        if any(tok in low_c or tok in code_c for tok in ("401", "403", "need_auth")):
-                            raise
-                        if any(tok in low_c or tok in code_c for tok in ("timed out", "timeout", "rpc_timeout", "connection", "service unavailable", "503", "502", "504")) and hasattr(self.adapter, "adopt_runtime"):
-                            self._log(job_id, f"🔎 [挂机] Pro 账号 {acct} 遇网关超时/503，先探查远端是否已分配 {gpu}（防孤儿付费机）...")
-                            adopted_sess = ""
-                            with contextlib.suppress(Exception):
-                                ad_res = self.adapter.adopt_runtime(account=acct, session_name=sess, gpu=gpu)
-                                if isinstance(ad_res, dict) and ad_res.get("adopted"):
-                                    adopted_sess = str(ad_res.get("session_name") or sess)
-                            if adopted_sess:
-                                sess = adopted_sess
-                                self._record_touched_session(job_id, acct, sess, "pro")
-                                ready_res = self.adapter.exec_code(
-                                    account=acct,
-                                    session_name=sess,
-                                    code=_GPU_READY_PROBE_CODE,
-                                    gpu=gpu,
-                                    high_mem=high_mem,
-                                    auto_create=False,
-                                    timeout_sec=45.0,
-                                )
-                                self._log(job_id, f"⚡ [挂机] 已领养 Pro 账号 {acct} 远端就绪的 {gpu}（{sess}）。")
-                            else:
+                    if warm_sess:
+                        try:
+                            warm_res = self.adapter.exec_code(
+                                account=acct,
+                                session_name=warm_sess,
+                                code=_GPU_READY_PROBE_CODE,
+                                gpu=gpu,
+                                high_mem=high_mem,
+                                auto_create=False,
+                                timeout_sec=45.0,
+                            )
+                            if _probe_result_has_gpu(warm_res):
+                                sess = warm_sess
+                                ready_res = warm_res
+                                self._log(job_id, f"🔥 [挂机第 {round_num} 轮] [{acct}] 复用已有 Pro 热机直连成功（{sess}）！")
+                        except Exception as warm_exc:
+                            self._log(job_id, f"ℹ️ [挂机第 {round_num} 轮] [{acct}] 热机直连失败（{warm_sess}: {warm_exc}），回退常规申请...")
+                            with self._lock:
+                                j_clr = self._jobs.get(job_id)
+                                if j_clr and isinstance(j_clr.get("active_runtime"), dict):
+                                    rt_c = j_clr["active_runtime"]
+                                    if (
+                                        str(rt_c.get("account") or "") == acct
+                                        and str(rt_c.get("session_name") or "") == warm_sess
+                                    ):
+                                        j_clr["active_runtime"] = None
+                                        self._save_job_locked(j_clr)
+                    if ready_res is None:
+                        self._log(job_id, f"🎯 [挂机第 {round_num} 轮] [{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）...")
+                        try:
+                            ready_res = self.adapter.exec_code(
+                                account=acct,
+                                session_name=sess,
+                                code=_GPU_READY_PROBE_CODE,
+                                gpu=gpu,
+                                high_mem=high_mem,
+                                auto_create=True,
+                                timeout_sec=180.0,
+                            )
+                        except Exception as conn_exc:
+                            low_c = str(conn_exc).lower()
+                            code_c = str(getattr(conn_exc, "code", "") or "").lower()
+                            if any(tok in low_c or tok in code_c for tok in ("401", "403", "need_auth")):
                                 raise
-                        else:
-                            raise
+                            is_412 = any(
+                                tok in low_c or tok in code_c
+                                for tok in ("412", "too_many_assignments", "too many assignments", "too_many", "precondition")
+                            )
+                            is_transient = any(
+                                tok in low_c or tok in code_c
+                                for tok in ("timed out", "timeout", "rpc_timeout", "connection", "service unavailable", "503", "502", "504")
+                            )
+                            if (is_transient or is_412) and hasattr(self.adapter, "adopt_runtime"):
+                                reason_tag = "412 配额占用" if is_412 else "网关超时/503"
+                                self._log(job_id, f"🔎 [挂机] Pro 账号 {acct} 遇{reason_tag}，先探查远端是否已分配 {gpu}（尝试领养）...")
+                                adopted_sess = ""
+                                with contextlib.suppress(Exception):
+                                    ad_res = self.adapter.adopt_runtime(account=acct, session_name=sess, gpu=gpu)
+                                    if isinstance(ad_res, dict) and ad_res.get("adopted"):
+                                        adopted_sess = str(ad_res.get("session_name") or sess)
+                                if adopted_sess:
+                                    sess = adopted_sess
+                                    self._record_touched_session(job_id, acct, sess, "pro")
+                                    ready_res = self.adapter.exec_code(
+                                        account=acct,
+                                        session_name=sess,
+                                        code=_GPU_READY_PROBE_CODE,
+                                        gpu=gpu,
+                                        high_mem=high_mem,
+                                        auto_create=False,
+                                        timeout_sec=45.0,
+                                    )
+                                    self._log(job_id, f"⚡ [挂机] 已领养 Pro 账号 {acct} 远端就绪的 {gpu}（{sess}）。")
+                                else:
+                                    if is_412 and acct not in blocked_412_accts:
+                                        blocked_412_accts.append(acct)
+                                    raise
+                            else:
+                                if is_412 and acct not in blocked_412_accts:
+                                    blocked_412_accts.append(acct)
+                                raise
 
+                    if acct in blocked_412_accts:
+                        blocked_412_accts.remove(acct)
                     self._record_touched_session(job_id, acct, sess, "pro")
                     if not _probe_result_has_gpu(ready_res):
                         self._release_failed_pro_session(job_id, acct, sess, True)
@@ -843,6 +1027,12 @@ class ProRuntimeMixin:
                         self._stop_all_pro_sessions_for_job(job_id)
                         raise RuntimeError(f"确定性错误（已止损停止挂机防空烧 CCU）：{msg_s}") from exc
                     last_err_text = msg_s
+                    if any(
+                        tok in low_s or tok in code_s.lower()
+                        for tok in ("412", "too_many_assignments", "too many assignments", "too_many", "precondition")
+                    ):
+                        if acct not in blocked_412_accts:
+                            blocked_412_accts.append(acct)
                     if any(tok in low_s for tok in ("404", "no longer active", "not longer active", "sessionnotfound", "403")):
                         pro_session_epochs[acct] = int(pro_session_epochs.get(acct, 0)) + 1
                     self._stop_all_pro_sessions_for_job(job_id)
@@ -852,6 +1042,9 @@ class ProRuntimeMixin:
                             gs = j_rec.setdefault("goal_stats", {})
                             gs["recoveries"] = int(gs.get("recoveries") or 0) + 1
                             gs["last_interrupt_reason"] = msg_s[:120]
+                            gw_rec = j_rec.setdefault("gpu_wait", {})
+                            if isinstance(gw_rec, dict):
+                                gw_rec["blocked_412_accounts"] = list(blocked_412_accts)
                             self._save_job_locked(j_rec)
                     self._log(job_id, f"🔄 [挂机自愈] Pro 账号 {acct} 本轮未就绪/中断（{msg_s[:100]}），已清理现场准备继续守望...")
 
@@ -868,6 +1061,7 @@ class ProRuntimeMixin:
                         "attempts": total_attempts,
                         "next_retry_sec": int(round(wait_s)),
                         "last_reason": last_err_text[:160],
+                        "blocked_412_accounts": list(blocked_412_accts),
                     }
                     j_w["status_text"] = f"🎯 Pro 挂机守望中（第 {round_num} 轮暂未抢到 {gpu}，{wait_s:.0f}s 后自动续抢 · 可随时手动打断）"
                     self._save_job_locked(j_w)

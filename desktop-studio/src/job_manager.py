@@ -95,13 +95,13 @@ try:
     from .jm_drive import DriveCacheMixin
     from .jm_pipeline import ProductionPipelineMixin
     from .jm_pro_runtime import ProRuntimeMixin
-    from .jm_remote_exec import RemoteExecMixin
+    from .jm_remote_exec import HybridFreeTimeoutError, RemoteExecMixin
 except ImportError:
     from jm_aux_jobs import AuxJobsMixin
     from jm_drive import DriveCacheMixin
     from jm_pipeline import ProductionPipelineMixin
     from jm_pro_runtime import ProRuntimeMixin
-    from jm_remote_exec import RemoteExecMixin
+    from jm_remote_exec import HybridFreeTimeoutError, RemoteExecMixin
 
 
 class H3JobManager(
@@ -128,6 +128,7 @@ class H3JobManager(
         t4_stagger_sec: float = 1.5,
         t4_quota_cooldown_sec: float = 600.0,
         t4_too_many_cooldown_sec: float = 180.0,
+        free_cooldown_strike_limit: Optional[int] = None,
         pro_assign_retry_delays_sec: Optional[Sequence[float]] = None,
         pro_goal_wait_schedule_sec: Optional[Sequence[float]] = None,
         drive_upload_poll_sec: float = 12.0,
@@ -146,10 +147,20 @@ class H3JobManager(
         self.pro_audition_idle_stop_sec = max(0.2, float(pro_audition_idle_stop_sec))
         self.pro_post_idle_stop_sec = max(0.0, float(pro_post_idle_stop_sec))
         self.pro_warm_heartbeat_sec = max(0.0, float(pro_warm_heartbeat_sec))
-        self.t4_retry_schedule_sec = tuple(float(x) for x in (t4_retry_schedule_sec or (4.0, 6.0, 9.0, 12.0)))
+        self.t4_retry_schedule_sec = tuple(float(x) for x in (t4_retry_schedule_sec or (45.0, 120.0, 240.0, 420.0)))
         self.t4_stagger_sec = max(0.0, float(t4_stagger_sec))
         self.t4_quota_cooldown_sec = max(0.05, float(t4_quota_cooldown_sec))
         self.t4_too_many_cooldown_sec = max(0.05, float(t4_too_many_cooldown_sec))
+        is_fast_test_sched = bool(self.t4_retry_schedule_sec) and max(self.t4_retry_schedule_sec) < 5.0
+        if free_cooldown_strike_limit is None:
+            self.free_cooldown_strike_limit = 0 if is_fast_test_sched else 4
+        else:
+            self.free_cooldown_strike_limit = max(0, int(free_cooldown_strike_limit))
+        self.free_race_stagger_sec = (
+            (0.0, 0.0)
+            if (is_fast_test_sched or self.t4_stagger_sec <= 0.0)
+            else (min(1.0, self.t4_stagger_sec), min(1.6, self.t4_stagger_sec + 0.5))
+        )
         self.pro_assign_retry_delays_sec = tuple(
             max(0.0, float(x))
             for x in (
@@ -189,6 +200,8 @@ class H3JobManager(
         self._warm_lease_stops: Dict[str, threading.Event] = {}
         self._warm_lease_gens: Dict[str, int] = {}
         self._warm_lease_threads: Dict[str, threading.Thread] = {}
+        self._last_remote_rt_sync_mono: float = 0.0
+        self._last_remote_rt_cache: List[Dict[str, Any]] = []
         self._shutting_down = False
         self._load_existing_jobs()
 
@@ -208,7 +221,7 @@ class H3JobManager(
             is_interrupted_goal_anchor = (
                 bool(data.get("goal_mode"))
                 and bool(data.get("goal_auto_anchor", True))
-                and data.get("state") == "awaiting_anchor"
+                and data.get("state") in {"awaiting_anchor", "awaiting_storyboard"}
             )
             if is_interrupted_live or is_interrupted_goal_anchor:
                 if str(data.get("job_type") or "") in AUX_JOB_TYPES:
@@ -257,6 +270,46 @@ class H3JobManager(
             items = list(self._jobs.values())
             items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
             return [json.loads(json.dumps(x, ensure_ascii=False)) for x in items[:limit]]
+
+    def cleanup_jobs(self, scope: str = "failed_and_aux") -> Dict[str, Any]:
+        """Safely delete terminal failed/cancelled or completed auxiliary jobs (never active, paused, or completed video jobs)."""
+        sc = str(scope or "failed_and_aux").strip().lower()
+        if sc not in {"failed", "aux", "failed_and_aux"}:
+            raise ValueError("scope 仅支持 failed / aux / failed_and_aux")
+        active_states = {"running", "waiting_gpu", "awaiting_anchor", "awaiting_storyboard", "paused"}
+        to_delete: List[str] = []
+        with self._lock:
+            for jid, j in list(self._jobs.items()):
+                st = str(j.get("state") or "").strip().lower()
+                jtype = str(j.get("job_type") or "standard").strip().lower()
+                if st in active_states:
+                    continue
+                is_aux = jtype in AUX_JOB_TYPES
+                if (not is_aux) and st == "completed":
+                    continue
+                match_failed = st in {"failed", "cancelled"}
+                match_aux = is_aux
+                if (
+                    (sc == "failed" and match_failed)
+                    or (sc == "aux" and match_aux)
+                    or (sc == "failed_and_aux" and (match_failed or match_aux))
+                ):
+                    to_delete.append(jid)
+            for jid in to_delete:
+                self._jobs.pop(jid, None)
+                self._cancel_events.pop(jid, None)
+                self._retry_events.pop(jid, None)
+                self._worker_threads.pop(jid, None)
+            remaining = len(self._jobs)
+
+        jobs_root = self.jobs_dir.resolve()
+        for jid in to_delete:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{4,80}", jid or ""):
+                continue
+            jdir = (self.jobs_dir / jid).resolve()
+            if jdir.is_relative_to(jobs_root) and jdir != jobs_root and jdir.is_dir():
+                shutil.rmtree(jdir, ignore_errors=True)
+        return {"deleted": len(to_delete), "deleted_ids": to_delete, "remaining": remaining}
 
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
@@ -313,7 +366,7 @@ class H3JobManager(
 
         with self._lock:
             for j in self._jobs.values():
-                if j.get("state") not in {"running", "waiting_gpu", "awaiting_anchor"}:
+                if j.get("state") not in {"running", "waiting_gpu", "awaiting_anchor", "awaiting_storyboard"}:
                     continue
                 if exclude_job_id and str(j.get("job_id") or "") == exclude_job_id:
                     continue
@@ -365,6 +418,11 @@ class H3JobManager(
             with contextlib.suppress(Exception):
                 acct_arg = next(iter(target_set)) if len(target_set) == 1 else None
                 rt_res = self.adapter.list_runtimes(account=acct_arg, sync_remote=True)
+                self._last_remote_rt_sync_mono = time.monotonic()
+                self._last_remote_rt_cache = [
+                    dict(it) for it in (rt_res.get("runtimes") or [] if isinstance(rt_res, dict) else [])
+                    if isinstance(it, dict)
+                ]
                 for item in (rt_res.get("runtimes") or [] if isinstance(rt_res, dict) else []):
                     if isinstance(item, dict):
                         a_name = str(item.get("account") or "")
@@ -495,6 +553,7 @@ class H3JobManager(
         preset_key: str,
         scene_lock: str,
         acts: Sequence[str],
+        act_envs: Optional[Sequence[str]] = None,
         soundscape: str = "",
         seed: int = 2028,
         title: str = "",
@@ -512,6 +571,9 @@ class H3JobManager(
         goal_max_hours: float = 6.0,
         goal_min_ccu_guard: float = 15.0,
         user_ref: Optional[Tuple[str, bytes]] = None,
+        user_refs: Optional[Sequence[Tuple[str, bytes]]] = None,
+        multi_ref_mode: str = "chain",
+        multi_ref_aspect: str = "auto",
         user_bgm: Optional[Tuple[str, bytes]] = None,
         reuse_warm_job_id: str = "",
         job_type: str = "standard",
@@ -519,19 +581,36 @@ class H3JobManager(
         remix_frames: Optional[Sequence[Optional[Tuple[str, bytes]]]] = None,
         pacing_mode: str = "narrative",
         audition_mode: str = "video_5s",
+        audition_candidates: int = 4,
         use_storyboard: bool = False,
+        compute_mode: Optional[str] = None,
+        source_hybrid_job_id: str = "",
+        gpu_type: str = "",
+        auto_start: bool = True,
     ) -> Dict[str, Any]:
+        cm_raw = (compute_mode or "").strip().lower()
+        mode_raw = (mode or "free").strip().lower()
+        if cm_raw in {"free", "pro", "hybrid"}:
+            compute_mode_clean = cm_raw
+        elif mode_raw == "hybrid":
+            compute_mode_clean = "hybrid"
+        else:
+            compute_mode_clean = mode_raw if mode_raw in {"free", "pro"} else "free"
+        exec_mode = "free" if compute_mode_clean == "hybrid" else mode
+        exec_gpu = "T4" if compute_mode_clean == "hybrid" else gpu
+        exec_high_mem = False if compute_mode_clean == "hybrid" else high_mem
+
         validated = validate_mode_and_accounts(
-            mode=mode,
+            mode=exec_mode,
             accounts=accounts,
             account_tiers=account_tiers,
-            gpu=gpu,
-            high_mem=high_mem,
+            gpu=exec_gpu,
+            high_mem=exec_high_mem,
         )
         policy_clean = (wait_policy or "balanced_15m").strip().lower()
         if policy_clean not in WAIT_POLICY_MAP:
             policy_clean = "balanced_15m"
-        if bool(goal_mode) and validated["mode"] == "free":
+        if bool(goal_mode) and validated["mode"] == "free" and compute_mode_clean != "hybrid":
             policy_clean = "persistent"
         aud_preset_clean = (audition_preset or "balanced").strip().lower()
         if aud_preset_clean not in {"balanced", "speed"}:
@@ -564,14 +643,28 @@ class H3JobManager(
             last_non_empty = min(12, non_empty_indices[-1] + 1)
             norm_acts = raw_acts[:last_non_empty]
 
+        raw_act_envs = [str(e or "").strip() for e in (act_envs or [])][:12]
+        norm_act_envs = raw_act_envs if any(raw_act_envs) else []
+
         job_type_clean = (job_type or "standard").strip().lower()
         if job_type_clean not in {"standard", "remix"}:
             job_type_clean = "standard"
         is_remix = job_type_clean == "remix"
 
-        has_ref = bool(user_ref and user_ref[1])
+        valid_multi_refs = [
+            (str(fn or f"ref_{i + 1:02d}.png"), bytes(raw))
+            for i, item in enumerate(user_refs or [])
+            if item and len(item) >= 2 and item[1]
+            for fn, raw in [(item[0], item[1])]
+        ][:24]
+        if len(valid_multi_refs) == 1 and not (user_ref and user_ref[1]):
+            user_ref = valid_multi_refs[0]
+            valid_multi_refs = []
+        is_multi_ref = (not is_remix) and len(valid_multi_refs) >= 2
+
+        has_ref = bool(user_ref and user_ref[1]) or is_multi_ref
         if (not is_remix) and skip_audition and not has_ref:
-            raise ValueError("仅当上传了「主角定妆图」时才可跳过 5 秒试镜直接连拍。")
+            raise ValueError("仅当上传了「主角定妆图」或「多张分镜图」时才可跳过 5 秒试镜直接连拍。")
 
         warm_match = self._find_warm_pro_lease_for_job(
             mode=validated["mode"],
@@ -635,6 +728,10 @@ class H3JobManager(
         user_ref_path = ""
         anchor_ref_path = ""
         remix_keyframe_paths: List[str] = []
+        multi_ref_mode_clean = ""
+        multi_ref_count = 0
+        multi_ref_res_str = ""
+        effective_duration_sec = dur_cfg["seconds"]
         if is_remix:
             resolved_kfs: List[Path] = []
             raw_rframes = list(remix_frames or [])
@@ -665,6 +762,74 @@ class H3JobManager(
             plan_acts = len(resolved_kfs) - 1
             plan_frames = 124
             is_micro_720p = False
+        elif is_multi_ref:
+            from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+            multi_ref_mode_clean = "pairs" if str(multi_ref_mode or "").strip().lower() == "pairs" else "chain"
+            aspect_req = str(multi_ref_aspect or "auto").strip().lower()
+            raw_paths: List[Path] = []
+            for r_idx, (r_fn, r_bytes) in enumerate(valid_multi_refs, start=1):
+                raw_p = job_dir / "input" / f"multi_raw_{r_idx:02d}_{sanitize_filename(r_fn, fallback=f'img_{r_idx:02d}.png')}"
+                raw_p.write_bytes(r_bytes)
+                raw_paths.append(raw_p)
+
+            if aspect_req == "16:9":
+                target_w, target_h = 832, 480
+            elif aspect_req == "9:16":
+                target_w, target_h = 480, 800
+            else:
+                with Image.open(raw_paths[0]) as im0:
+                    im0_t = ImageOps.exif_transpose(im0)
+                    w0, h0 = im0_t.size
+                target_w, target_h = (832, 480) if w0 >= h0 else (480, 800)
+            multi_ref_res_str = f"{target_w}x{target_h}"
+            target_ratio = target_w / float(target_h)
+
+            norm_paths: List[Path] = []
+            for r_idx, raw_p in enumerate(raw_paths, start=1):
+                dst_p = job_dir / "input" / f"multi_ref_{r_idx:02d}.png"
+                with Image.open(raw_p) as im_src:
+                    im_rgb = ImageOps.exif_transpose(im_src).convert("RGB")
+                    iw, ih = im_rgb.size
+                    src_ratio = iw / float(max(1, ih))
+                    if abs(src_ratio - target_ratio) / target_ratio <= 0.06:
+                        out_im = ImageOps.fit(im_rgb, (target_w, target_h), method=Image.Resampling.LANCZOS)
+                    else:
+                        bg = ImageOps.fit(im_rgb, (target_w, target_h), method=Image.Resampling.LANCZOS)
+                        bg = bg.filter(ImageFilter.GaussianBlur(radius=22))
+                        bg = ImageEnhance.Brightness(bg).enhance(0.82)
+                        fg = ImageOps.contain(im_rgb, (target_w, target_h), method=Image.Resampling.LANCZOS)
+                        ox = (target_w - fg.width) // 2
+                        oy = (target_h - fg.height) // 2
+                        bg.paste(fg, (ox, oy))
+                        out_im = bg
+                    out_im.save(dst_p, format="PNG")
+                norm_paths.append(dst_p)
+
+            if multi_ref_mode_clean == "pairs":
+                pair_list = [(norm_paths[2 * i], norm_paths[2 * i + 1]) for i in range(len(norm_paths) // 2)][:12]
+            else:
+                pair_list = [(norm_paths[i], norm_paths[i + 1]) for i in range(len(norm_paths) - 1)][:12]
+            if not pair_list:
+                raise ValueError("多图模式至少需要 2 张有效图片以组成首尾帧配对。")
+
+            for p_idx, (sp, ep) in enumerate(pair_list, start=1):
+                shutil.copy2(sp, job_dir / "input" / f"act_{p_idx:02d}_start.png")
+                shutil.copy2(ep, job_dir / "input" / f"act_{p_idx:02d}_end.png")
+            anc_dst = job_dir / "input" / "anchor_ref.png"
+            shutil.copy2(norm_paths[0], anc_dst)
+            anchor_ref_path = str(anc_dst)
+            user_ref_path = str(norm_paths[0])
+            multi_ref_count = len(norm_paths)
+            skip_audition = True
+            use_storyboard = False
+            pacing_clean = "fast_cut"
+            plan_acts = len(pair_list)
+            plan_frames = 124
+            is_micro_720p = False
+            effective_duration_sec = plan_acts * 5
+            if norm_acts == ["自然流畅地完成表演动作"]:
+                norm_acts = ["Smoothly transition from the opening frame to the target ending frame with natural continuous motion and subtle camera movement."]
         elif user_ref and user_ref[1]:
             ref_name = sanitize_filename(user_ref[0], fallback="user_ref.png")
             ref_dst = job_dir / "input" / ref_name
@@ -727,27 +892,50 @@ class H3JobManager(
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "phase": start_phase,
-            "state": "running",
+            "state": "running" if auto_start else "queued",
             "progress_pct": 0.0,
             "status_text": (
-                "正在调度跳过试镜直接连拍..."
-                if skip_audition
-                else ("正在启动 5 秒清晰试镜..." if aud_preset_clean == "balanced" else "正在启动 5 秒极速试镜...")
+                "已从混合流派生 Pro 任务，等待启动"
+                if not auto_start
+                else (
+                    "正在调度跳过试镜直接连拍..."
+                    if skip_audition
+                    else (
+                        "正在启动文生图角色定妆（4 选 1）..."
+                        if str(audition_mode or "").strip().lower() == "t2i"
+                        else ("正在启动 5 秒清晰试镜..." if aud_preset_clean == "balanced" else "正在启动 5 秒极速试镜...")
+                    )
+                )
             ),
             "mode": validated["mode"],
+            "compute_mode": compute_mode_clean,
+            "gpu_type": (gpu_type or validated["gpu"]).strip().lower(),
+            "source_hybrid_job_id": str(source_hybrid_job_id or ""),
+            "hybrid_fallback": {
+                "triggered": False,
+                "reason": "",
+                "rounds_tried": 0,
+                "elapsed_sec": 0.0,
+                "can_fallback_pro_l4": False,
+                "can_reuse_anchor": False,
+            },
             "accounts": validated["accounts"],
             "account_tiers": {k: account_tiers.get(k, validated["mode"]) for k in validated["accounts"]},
             "gpu": validated["gpu"],
             "high_mem": validated["high_mem"],
-            "duration_sec": dur_cfg["seconds"],
+            "duration_sec": effective_duration_sec,
             "pacing_mode": pacing_clean,
             "num_acts": plan_acts,
             "frames_per_act": plan_frames,
             "micro_720p_sliced": is_micro_720p,
+            "multi_ref_mode": multi_ref_mode_clean,
+            "multi_ref_count": multi_ref_count,
+            "multi_ref_aspect": multi_ref_res_str,
             "preset_key": preset_key,
             "preset_label": _resolved_preset_label,
             "audition_preset": aud_preset_clean,
             "audition_mode": "t2i" if str(audition_mode or "").strip().lower() == "t2i" else "video_5s",
+            "audition_candidates": max(1, min(4, int(audition_candidates or 4))),
             "use_storyboard": bool(use_storyboard),
             "storyboard": {"keyframes": [], "confirmed": False},
             "live_preview_frames": [],
@@ -762,6 +950,7 @@ class H3JobManager(
             "last_preview_fetch_ts": 0.0,
             "scene_lock": scene_clean,
             "acts_prompt": norm_acts,
+            "act_envs": norm_act_envs,
             "soundscape": soundscape.strip() or "Clean natural ambient sound matching the scene.",
             "seed": int(seed),
             "hallucination_guarded": hit_warn,
@@ -819,8 +1008,170 @@ class H3JobManager(
                 )
             else:
                 self._log(job_id, f"🔄 已打断前序任务并接管账号 {handoff_rt['account']} 的热 T4 实例（{handoff_rt['session_name']}），免重新排卡直连。")
-        self._launch_phase_thread(job_id, start_phase)
+        if auto_start:
+            self._launch_phase_thread(job_id, start_phase)
         return self.get_job(job_id) or job
+
+    def _record_hybrid_free_timeout(self, job_id: str, exc: HybridFreeTimeoutError) -> None:
+        """Pause a hybrid job cleanly with structured fallback metadata without touching Pro state."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job["state"] = "paused"
+            job["status_text"] = str(exc)
+            job["error"] = str(exc)
+            gw_cur = dict(job.get("gpu_wait") or {})
+            gw_cur["round"] = int(exc.rounds_tried)
+            gw_cur["next_retry_sec"] = 0
+            gw_cur["last_reason"] = str(exc.reason or exc)[:180]
+            job["gpu_wait"] = gw_cur
+            job["hybrid_fallback"] = {
+                "triggered": True,
+                "reason": str(exc),
+                "rounds_tried": int(exc.rounds_tried),
+                "elapsed_sec": round(float(exc.elapsed_sec), 1),
+                "can_fallback_pro_l4": True,
+                "can_reuse_anchor": True,
+            }
+            self._save_job_locked(job)
+        self._log(job_id, f"⚡ {exc}")
+
+    def handoff_job_to_pro(
+        self,
+        source_job_id: str,
+        target_gpu: str = "l4",
+        preset_key: Optional[str] = None,
+        reuse_anchor_job_id: Optional[str] = None,
+        auto_start: bool = False,
+    ) -> Dict[str, Any]:
+        """Derive a brand-new decoupled Pro job from an existing hybrid/free job without mutating source mode."""
+        src_job = self.get_job(source_job_id)
+        if src_job is None:
+            raise KeyError(f"源任务不存在: {source_job_id}")
+
+        gpu_raw = (target_gpu or "l4").strip().lower()
+        if gpu_raw == "a100_80g":
+            gpu_norm = "A100"
+            high_mem_norm = True
+        elif gpu_raw == "a100_40g":
+            gpu_norm = "A100"
+            high_mem_norm = False
+        else:
+            gpu_up = gpu_raw.upper()
+            gpu_norm = gpu_up if gpu_up in VALID_PRO_GPUS else "L4"
+            high_mem_norm = bool(src_job.get("high_mem")) if gpu_norm != "L4" else False
+
+        pro_acct = ""
+        pro_tiers: Dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            acc_data = self.adapter.list_accounts(refresh_usage=False)
+            for item in (acc_data.get("accounts") or [] if isinstance(acc_data, dict) else []):
+                if not isinstance(item, dict):
+                    continue
+                an = str(item.get("account") or item.get("name") or "").strip()
+                tier = str(item.get("tier") or "free").strip().lower()
+                if an:
+                    pro_tiers[an] = tier
+                    if not pro_acct and tier in {"pro", "pro_plus"}:
+                        pro_acct = an
+        if not pro_acct:
+            for an, tier in (src_job.get("account_tiers") or {}).items():
+                t_low = str(tier or "").strip().lower()
+                if t_low in {"pro", "pro_plus"}:
+                    pro_acct = str(an)
+                    pro_tiers[pro_acct] = t_low
+                    break
+        if not pro_acct:
+            raise ValueError("未检测到已绑定的 Pro 账号，请先绑定 Colab Pro 账号后再派生 Pro 任务。")
+
+        anchor_src_id = (reuse_anchor_job_id or source_job_id).strip()
+        anchor_candidates: List[Path] = [
+            self.jobs_dir / anchor_src_id / "input" / "anchor_ref.png",
+            self.jobs_dir / anchor_src_id / "anchor_ref.png",
+        ]
+        anchor_src_job = self.get_job(anchor_src_id) if anchor_src_id != source_job_id else src_job
+        if isinstance(anchor_src_job, dict):
+            for k in ("anchor_ref_path", "anchor_ref"):
+                if anchor_src_job.get(k):
+                    anchor_candidates.append(Path(str(anchor_src_job[k])))
+            aud = anchor_src_job.get("audition")
+            if isinstance(aud, dict):
+                for k in ("anchor_path", "anchor_ref"):
+                    if aud.get(k):
+                        anchor_candidates.append(Path(str(aud[k])))
+
+        reused_anchor = False
+        user_ref_tuple: Optional[Tuple[str, bytes]] = None
+        for cand_p in anchor_candidates:
+            if cand_p.is_file() and cand_p.stat().st_size > 0:
+                user_ref_tuple = ("anchor_ref.png", cand_p.read_bytes())
+                reused_anchor = True
+                break
+        if not reused_anchor and src_job.get("user_ref_path"):
+            orig_ref = Path(str(src_job["user_ref_path"]))
+            if orig_ref.is_file() and orig_ref.stat().st_size > 0:
+                user_ref_tuple = (orig_ref.name, orig_ref.read_bytes())
+
+        user_bgm_tuple: Optional[Tuple[str, bytes]] = None
+        if src_job.get("bgm_wav_path"):
+            orig_bgm = Path(str(src_job["bgm_wav_path"]))
+            if orig_bgm.is_file() and orig_bgm.stat().st_size > 0:
+                user_bgm_tuple = (orig_bgm.name, orig_bgm.read_bytes())
+
+        eff_preset = (preset_key or "").strip()
+        if not eff_preset or eff_preset not in PRESET_MAP:
+            eff_preset = str(src_job.get("preset_key") or "balanced")
+
+        preserved_drive_acct = (
+            str(src_job.get("drive_cache_resolved_account") or "").strip()
+            or str(src_job.get("drive_cache_account") or "auto").strip()
+            or "auto"
+        )
+        src_title = str(src_job.get("title") or "h3").strip()
+        new_title = f"{src_title}_pro" if not src_title.endswith("_pro") else src_title
+
+        new_job = self.create_and_start_job(
+            mode="pro",
+            compute_mode="pro",
+            accounts=[pro_acct],
+            account_tiers={pro_acct: pro_tiers.get(pro_acct, "pro")},
+            gpu=gpu_norm,
+            gpu_type=gpu_raw,
+            high_mem=high_mem_norm,
+            duration_sec=int(src_job.get("duration_sec") or 15),
+            preset_key=eff_preset,
+            scene_lock=str(src_job.get("scene_lock") or ""),
+            acts=list(src_job.get("acts_prompt") or []),
+            act_envs=list(src_job.get("act_envs") or []),
+            soundscape=str(src_job.get("soundscape") or ""),
+            seed=int(src_job.get("seed") or 2028),
+            title=new_title,
+            skip_audition=reused_anchor,
+            wait_policy=str(src_job.get("wait_policy") or "balanced_15m"),
+            audition_preset=str(src_job.get("audition_preset") or "balanced"),
+            auto_preview=bool(src_job.get("auto_preview", True)),
+            drive_cache=bool(src_job.get("drive_cache", True)),
+            drive_cache_account=preserved_drive_acct,
+            drive_check_updates=bool(src_job.get("drive_check_updates", True)),
+            allow_parallel=True,
+            pacing_mode=str(src_job.get("pacing_mode") or "narrative"),
+            audition_mode=str(src_job.get("audition_mode") or "video_5s"),
+            audition_candidates=int(src_job.get("audition_candidates") or 4),
+            use_storyboard=bool(src_job.get("use_storyboard", False)),
+            user_ref=user_ref_tuple,
+            user_bgm=user_bgm_tuple,
+            source_hybrid_job_id=source_job_id,
+            auto_start=bool(auto_start),
+        )
+        return {
+            "ok": True,
+            "job_id": str(new_job["job_id"]),
+            "source_job_id": source_job_id,
+            "reused_anchor": reused_anchor,
+            "auto_started": bool(auto_start),
+            "job": new_job,
+        }
 
 
     @staticmethod
@@ -946,6 +1297,10 @@ class H3JobManager(
                     if j and self._watcher_gens.get(job_id) == gen:
                         j["active_runtime"] = None
                         j["pro_countdown_sec"] = 0
+                        j["touched_pro_sessions"] = [
+                            s for s in (j.get("touched_pro_sessions") or [])
+                            if not (isinstance(s, dict) and s.get("account") == acct and s.get("session_name") == sess)
+                        ]
                         self._save_job_locked(j)
 
         target = _watch_free if mode == "free" else _watch_pro
@@ -1303,9 +1658,17 @@ class H3JobManager(
             job["auto_resume_pending"] = False
 
             phase = str(job.get("phase") or "audition")
+            sb_confirmed = bool((job.get("storyboard") or {}).get("confirmed"))
             if phase == "audition" and job.get("anchor_ref_path") and Path(str(job["anchor_ref_path"])).is_file():
-                phase = "production"
-                job["phase"] = "production"
+                if bool(job.get("use_storyboard")) and not sb_confirmed:
+                    phase = "storyboard"
+                    job["phase"] = "storyboard"
+                else:
+                    phase = "production"
+                    job["phase"] = "production"
+            elif phase == "storyboard_regen" and not job.get("_pending_kf_regen"):
+                phase = "storyboard"
+                job["phase"] = "storyboard"
 
             # Upgrade unstarted Free T4 720p (>5s) jobs from 15s/act to 5s micro-acts to avoid ~100m VM recycle loss
             done_cnt = sum(1 for a in (job.get("acts") or []) if a.get("status") in {"done", "completed"})
@@ -1346,7 +1709,11 @@ class H3JobManager(
             job["remote_preview_path"] = ""
             num_a = max(1, int(job.get("num_acts") or 1))
             done_now = sum(1 for a in (job.get("acts") or []) if a.get("status") in {"done", "completed"})
-            job["progress_pct"] = round(25.0 + 70.0 * (done_now / num_a), 1) if phase == "production" else 0.0
+            job["progress_pct"] = (
+                round(25.0 + 70.0 * (done_now / num_a), 1)
+                if phase == "production"
+                else (25.0 if phase in {"storyboard", "storyboard_regen"} else 0.0)
+            )
             job["state"] = "running"
             job["error"] = ""
             job["status_text"] = "正在从断点恢复任务..."
@@ -1369,7 +1736,14 @@ class H3JobManager(
             "production": self._run_production_worker,
         }
         target = target_map.get(phase, self._run_production_worker)
-        th = threading.Thread(target=target, args=(job_id,), name=f"h3-{phase}-{job_id}", daemon=True)
+
+        def _guarded_target(jid: str) -> None:
+            try:
+                target(jid)
+            except HybridFreeTimeoutError as hb_exc:
+                self._record_hybrid_free_timeout(jid, hb_exc)
+
+        th = threading.Thread(target=_guarded_target, args=(job_id,), name=f"h3-{phase}-{job_id}", daemon=True)
         with self._lock:
             self._worker_threads[job_id] = th
         th.start()
@@ -1526,8 +1900,26 @@ class H3JobManager(
             self._retry_events[jid].set()
         for jid in list(self._watcher_stops):
             self._stop_anchor_watcher(jid)
-        for jid in list(self._warm_lease_stops):
-            self._stop_all_pro_sessions_for_job(jid)
+        pro_stop_jids: List[str] = list(self._warm_lease_stops)
+        with self._lock:
+            for jid, job in self._jobs.items():
+                if not isinstance(job, dict):
+                    continue
+                if str(job.get("mode") or "") != "pro":
+                    continue
+                wl = job.get("warm_lease") if isinstance(job.get("warm_lease"), dict) else {}
+                if (
+                    job.get("active_runtime")
+                    or job.get("touched_pro_sessions")
+                    or bool(wl.get("active"))
+                ):
+                    if jid not in pro_stop_jids:
+                        pro_stop_jids.append(jid)
+        for jid in pro_stop_jids:
+            try:
+                self._stop_all_pro_sessions_for_job(jid)
+            except Exception:
+                pass
         cur = threading.current_thread()
         with self._lock:
             threads = (

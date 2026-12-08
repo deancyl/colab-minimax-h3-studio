@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import py_compile
+import re
 import subprocess
 import sys
 import tempfile
@@ -699,8 +700,8 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                     acts=["热身挥手"],
                 )
                 self._wait_until(lambda: mgr.get_job(job["job_id"])["state"] == "awaiting_anchor")
-                self.assertEqual(adapter.max_in_flight, 1, "Free T4 grab must stay strictly serial (no concurrent /assign)")
-                self.assertEqual(adapter.assign_order, ["free1@gmail.com", "free2@gmail.com"])
+                self.assertLessEqual(adapter.max_in_flight, 3, "Free T4 race must stay bounded (<=3)")
+                self.assertEqual(set(adapter.assign_order), {"free1@gmail.com", "free2@gmail.com"})
                 self.assertEqual(len(adapter.stop_calls), 0)
             finally:
                 mgr.shutdown()
@@ -2063,8 +2064,8 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
     def test_free_t4_720p_6plus2_and_hd_upscale_preset(self) -> None:
         from remote_worker import _run_realesrgan_2x_postpass, build_wan2gp_task
 
-        # Exactly 4 presets with crisp naming and expected properties
-        self.assertEqual(list(PRESET_MAP.keys()), ["speed", "balanced", "quality_480p", "quality"])
+        # Exactly 5 presets with crisp naming and expected properties (including Free T4 director_cut)
+        self.assertEqual(list(PRESET_MAP.keys()), ["speed", "balanced", "director_cut", "quality_480p", "quality"])
         self.assertTrue(PRESET_MAP["quality_480p"].get("post_upscale_2x"))
         self.assertEqual(PRESET_MAP["quality_480p"]["steps"], 8)
         self.assertEqual(PRESET_MAP["quality_480p"]["guidance_phases"], 1)
@@ -2519,7 +2520,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
         p40_bal = resolve_runtime_plan(a100_40g, "balanced", compute_mode="pro", use_ref2va=True, triton_available=True)
         self.assertEqual(p40_bal["backbone_family"], "14b")
         self.assertEqual(p40_bal["steps"], 8)
-        self.assertEqual(p40_bal["profile"], 1)
+        self.assertEqual(p40_bal["profile"], 3)
         self.assertIn("gguf_q4_k_m", p40_bal["config"])
         self.assertIn("sol_int8", p40_bal["config"])
         self.assertNotIn("lower_ram", p40_bal["config"])
@@ -2615,13 +2616,13 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
             compute_mode="free",
             hw=t4_free,
         )
-        self.assertEqual(task_t4_hd["model_type"], "minimax_h3_ref2va_hyperflow")
+        self.assertEqual(task_t4_hd["model_type"], "minimax_h3_fl2va_hyperflow")
         self.assertNotIn("spatial_upsampling", task_t4_hd)
         self.assertIn("distilled_4b", task_t4_hd["config"])
         self.assertIn("lower_ram", task_t4_hd["config"])
 
         # 8. Drive cache selective restore filter prevents 14B/20B/32B/X2 cross-contamination
-        self.assertTrue(_should_restore_for_task("MiniMax-H3-Ref2VA-HyperFlow-Flash-14B_int8_convrot.safetensors", task_t4_hd))
+        self.assertTrue(_should_restore_for_task("MiniMax-H3-FL2VA-HyperFlow-Flash-14B_int8_convrot.safetensors", task_t4_hd))
         self.assertFalse(_should_restore_for_task("MiniMax-H3-Ref2VA-pruned_rank8_int8_convrot.safetensors", task_t4_hd))
         self.assertFalse(_should_restore_for_task("Qwen3-VL/qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf", task_t4_hd))
         self.assertFalse(_should_restore_for_task("minimax_h3/MiniMax-H3-X2-Detail-v1.safetensors", task_t4_hd))
@@ -3182,7 +3183,9 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
                 self.assertGreaterEqual(int((done_job.get("goal_stats") or {}).get("recoveries") or 0), 1)
                 act2_specs = [sp for tag, sp in captured_specs if tag == "act_02"]
                 self.assertTrue(act2_specs, "Act 2 spec must be uploaded")
-                self.assertGreaterEqual(len(act2_specs[-1].get("image_refs") or []), 2)
+                # Free T4 single-model FL2VA skips unused Ref2VA image_refs uploads and hands off act_01_last.png
+                self.assertEqual(act2_specs[-1].get("image_refs") or [], [])
+                self.assertTrue(str(act2_specs[-1].get("image_start") or "").endswith("act_01_last.png"))
                 self.assertTrue(Path(done_job["final_output"]["path"]).is_file())
             finally:
                 mgr.shutdown()
@@ -3350,6 +3353,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
             num_frames=360,
             seed=10,
             image_refs=["/content/anchor.png", "/content/prev_mid.png"],
+            lock_single_model=False,
         )
         self.assertIn("<Picture 1>", t_dual["prompt"])
         self.assertIn("<Picture 2>", t_dual["prompt"])
@@ -3562,6 +3566,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
             num_frames=124,
             seed=10,
             image_refs=["/content/anchor.png"],
+            lock_single_model=False,
         )
         self.assertNotIn("camera angle, and background structure from <Picture 1> stay locked", t_ref["prompt"])
         self.assertIn("evolve naturally", t_ref["prompt"])
@@ -3583,7 +3588,7 @@ class ColabMiniMaxH3GuiTests(unittest.TestCase):
             def exec_code(self, *, account: str, session_name: str, code: str, gpu=None, high_mem=False, auto_create=True, timeout_sec=180.0):
                 if auto_create and "h3_bin" in code:
                     self.seen_sessions.append(session_name)
-                    if "-e" not in session_name:
+                    if not re.search(r"-e\d+$", session_name):
                         raise BridgeAdapterError(
                             f"404 Client Error: Not Found for url: https://8080-gpu-t4.prod.r.colab.dev/api/kernels/{session_name}",
                             code="COLAB_API_ERROR",

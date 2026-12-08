@@ -297,6 +297,7 @@ class DriveCacheMixin:
             "audition_preset": job.get("audition_preset"),
             "scene_lock": job.get("scene_lock"),
             "acts_prompt": job.get("acts_prompt"),
+            "act_envs": job.get("act_envs") or [],
             "soundscape": job.get("soundscape"),
             "seed": job.get("seed"),
             "phase": job.get("phase"),
@@ -478,13 +479,40 @@ class DriveCacheMixin:
         remote_log_abs = f"/{remote_base}/drive_upload.log"
         remote_pid_abs = "/content/h3_jobs/drive_upload.pid"
         launch_code = (
-            "import json, os, pathlib, subprocess\n"
+            "import json, os, pathlib, subprocess, time\n"
             f"st_p = pathlib.Path({remote_status_abs!r})\n"
             f"pid_p = pathlib.Path({remote_pid_abs!r})\n"
+            f"want_out = {remote_out_abs!r}\n"
             "adopted_pid = 0\n"
+            "busy_pid = 0\n"
             f"adopted_status = {remote_status_abs!r}\n"
+            "def _is_upload_alive(check_pid):\n"
+            "    if check_pid <= 0:\n"
+            "        return False\n"
+            "    try:\n"
+            "        os.kill(check_pid, 0)\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "    sp = pathlib.Path(f'/proc/{check_pid}/stat')\n"
+            "    if sp.is_file():\n"
+            "        try:\n"
+            "            parts = sp.read_text(encoding='utf-8', errors='ignore').rsplit(')', 1)[-1].split()\n"
+            "            if parts and parts[0] == 'Z':\n"
+            "                return False\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "    cp = pathlib.Path(f'/proc/{check_pid}/cmdline')\n"
+            "    if cp.is_file():\n"
+            "        try:\n"
+            "            cmd_txt = cp.read_bytes().decode('utf-8', errors='ignore')\n"
+            "            if '--sync-drive-upload' not in cmd_txt:\n"
+            "                return False\n"
+            "        except Exception:\n"
+            "            return False\n"
+            "    return True\n"
             "if pid_p.is_file():\n"
             "    old_pid = 0\n"
+            "    old_job_output = None\n"
             "    try:\n"
             "        raw_pid = pid_p.read_text(encoding='utf-8').strip()\n"
             "        if raw_pid.startswith('{'):\n"
@@ -492,39 +520,25 @@ class DriveCacheMixin:
             "            old_pid = int(meta.get('pid') or 0)\n"
             "            if meta.get('status_path'):\n"
             "                adopted_status = str(meta['status_path'])\n"
+            "            if 'job_output' in meta:\n"
+            "                old_job_output = str(meta.get('job_output') or '')\n"
             "        elif raw_pid:\n"
             "            old_pid = int(raw_pid)\n"
             "    except Exception:\n"
             "        old_pid = 0\n"
-            "    if old_pid > 0:\n"
-            "        alive_old = False\n"
-            "        try:\n"
-            "            os.kill(old_pid, 0)\n"
-            "            alive_old = True\n"
-            "        except OSError:\n"
-            "            alive_old = False\n"
-            "        if alive_old:\n"
-            "            sp = pathlib.Path(f'/proc/{old_pid}/stat')\n"
-            "            if sp.is_file():\n"
-            "                try:\n"
-            "                    parts = sp.read_text(encoding='utf-8', errors='ignore').rsplit(')', 1)[-1].split()\n"
-            "                    if parts and parts[0] == 'Z':\n"
-            "                        alive_old = False\n"
-            "                except Exception:\n"
-            "                    pass\n"
-            "        if alive_old:\n"
-            "            cp = pathlib.Path(f'/proc/{old_pid}/cmdline')\n"
-            "            if cp.is_file():\n"
-            "                try:\n"
-            "                    cmd_txt = cp.read_bytes().decode('utf-8', errors='ignore')\n"
-            "                    if '--sync-drive-upload' not in cmd_txt:\n"
-            "                        alive_old = False\n"
-            "                except Exception:\n"
-            "                    alive_old = False\n"
-            "        if alive_old:\n"
+            "    if _is_upload_alive(old_pid):\n"
+            "        if old_job_output == want_out:\n"
             "            adopted_pid = old_pid\n"
+            "        else:\n"
+            "            deadline = time.time() + 10.0\n"
+            "            while time.time() < deadline and _is_upload_alive(old_pid):\n"
+            "                time.sleep(1.0)\n"
+            "            if _is_upload_alive(old_pid):\n"
+            "                busy_pid = old_pid\n"
             "if adopted_pid > 0:\n"
             "    print(f'ADOPTED:{adopted_pid}:{adopted_status}')\n"
+            "elif busy_pid > 0:\n"
+            "    print(f'BUSY:{busy_pid}')\n"
             "else:\n"
             "    pid_p.parent.mkdir(parents=True, exist_ok=True)\n"
             "    st_p.unlink(missing_ok=True)\n"
@@ -533,23 +547,39 @@ class DriveCacheMixin:
             f"    proc = subprocess.Popen(['/usr/bin/python3', '-u', '/content/h3_bin/remote_worker.py', "
             f"'--sync-drive-upload', '--drive-auth', {remote_auth_abs!r}, '--job-output', {remote_out_abs!r}, "
             f"'--status', {remote_status_abs!r}], stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)\n"
-            f"    pid_p.write_text(json.dumps({{'pid': proc.pid, 'status_path': {remote_status_abs!r}}}), encoding='utf-8')\n"
+            f"    pid_p.write_text(json.dumps({{'pid': proc.pid, 'status_path': {remote_status_abs!r}, 'job_output': {remote_out_abs!r}}}), encoding='utf-8')\n"
             "    print(f'LAUNCHED:{proc.pid}')\n"
         )
         try:
-            launch_res = self.adapter.exec_code(
-                account=acct,
-                session_name=sess,
-                code=launch_code,
-                auto_create=False,
-                timeout_sec=60.0,
-            )
-            launch_out = str((launch_res or {}).get("stdout") or "").strip()
             info: Dict[str, Any] = {}
             pid = 0
             poll_status_abs = remote_status_abs
-            if launch_out:
+            wait_busy_logged = False
+            busy_deadline = time.time() + 600.0
+            while True:
+                launch_res = self.adapter.exec_code(
+                    account=acct,
+                    session_name=sess,
+                    code=launch_code,
+                    auto_create=False,
+                    timeout_sec=60.0,
+                )
+                launch_out = str((launch_res or {}).get("stdout") or "").strip()
+                if not launch_out:
+                    break
                 last_line = launch_out.splitlines()[-1].strip()
+                if last_line.startswith("BUSY:"):
+                    old_busy_pid = last_line.split(":", 1)[1].strip()
+                    if not wait_busy_logged:
+                        self._log(
+                            job_id,
+                            f"⏳ 检测到旧分幕 Drive 上传进程（PID={old_busy_pid}）仍在运行，等待其结束后再为当前分幕启动上传...",
+                        )
+                        wait_busy_logged = True
+                    if time.time() >= busy_deadline or self._is_cancelled(job_id):
+                        break
+                    time.sleep(5.0)
+                    continue
                 if last_line.startswith("ADOPTED:"):
                     parts = last_line.split(":", 2)
                     with contextlib.suppress(ValueError):
@@ -566,6 +596,7 @@ class DriveCacheMixin:
                         parsed = json.loads(last_line)
                         if isinstance(parsed, dict) and "ok" in parsed:
                             info = parsed
+                break
 
             if not info and pid > 0:
                 poll_code = (

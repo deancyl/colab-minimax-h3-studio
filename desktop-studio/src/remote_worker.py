@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import importlib.util
 import io
@@ -30,7 +31,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 WAN2GP_DIR = Path("/content/Wan2GP")
 TOTAL_CKPT_BYTES = 22 * (1024 ** 3)
@@ -81,8 +82,11 @@ PRESET_MAP: Dict[str, Dict[str, Any]] = {
     "speed": {
         "key": "speed",
         "label": "极速草稿（480p · 4步 · 最快验证）",
+        "free_t4_label": "极速验证（Free T4 · FL2VA-14B 4步 · 单模型锁定）",
         "l4_label": "极速草稿（L4 · 14B 4步 + Sol VAE/Attn · 极速省CU）",
         "a100_label": "极速草稿（A100 · 14B 4步 + Sol VAE/Attn · 全常驻秒出）",
+        "a100_40g_label": "极速草稿（A100 40G · 14B 4步 + Sol VAE/Attn · 全常驻秒出）",
+        "a100_80g_label": "极速草稿（A100/H100 80G · 14B 4步 + Sol VAE/Attn · 全常驻秒出）",
         "resolution": "832x480",
         "steps": 4,
         "guidance_phases": 1,
@@ -92,14 +96,20 @@ PRESET_MAP: Dict[str, Dict[str, Any]] = {
         "t4_min_per_5s": 5.5,
         "l4_min_per_5s": 2.6,
         "a100_min_per_5s": 1.3,
-        "l4_desc": "14B HyperFlow 4步 + Sol VAE (4x解码) + Sol-Attn（Profile 4 Dynamic 错峰防爆RAM）",
-        "a100_desc": "14B HyperFlow 4步 + Sol VAE + Sol-Attn（Profile 1 全常驻零换页）",
+        "free_t4_desc": "FL2VA-14B HyperFlow 4步 + 轻量 INT8 VAE + lower_ram（单模型锁死零换页 · CFG=1）",
+        "l4_desc": "14B HyperFlow 4步 + Sol VAE (4x解码) + Sol-Attn（Profile 4 Dynamic 错峰防爆RAM · CFG=1）",
+        "a100_desc": "14B HyperFlow 4步 + Sol VAE + Sol-Attn（Profile 1 全常驻零换页 · CFG=1）",
+        "a100_40g_desc": "14B HyperFlow 4步 + Sol VAE + Sol-Attn（Profile 1 全常驻零换页 · CFG=1）",
+        "a100_80g_desc": "14B HyperFlow 4步 + Sol VAE + Sol-Attn（Profile 1 全常驻零换页 · CFG=1）",
     },
     "balanced": {
         "key": "balanced",
         "label": "标准清晰（480p · 6步 · 均衡稳拍）",
+        "free_t4_label": "均衡稳拍（Free T4 · FL2VA-14B 6步 · 单模型锁定）",
         "l4_label": "均衡主力（L4 · 14B 8步 + Sol VAE/Attn · 零新增下载）",
         "a100_label": "均衡主力（A100 · 14B 8步 + 32B Q4编码器 + Sol VAE）",
+        "a100_40g_label": "均衡主力（A100 40G · 14B 8步 + 32B Q4 + Sol VAE · Profile 3）",
+        "a100_80g_label": "均衡主力（A100/H100 80G · 14B 8步 + 32B Q4 + Sol VAE · 全常驻）",
         "resolution": "832x480",
         "steps": 6,
         "guidance_phases": 1,
@@ -109,14 +119,44 @@ PRESET_MAP: Dict[str, Dict[str, Any]] = {
         "t4_min_per_5s": 9.0,
         "l4_min_per_5s": 4.2,
         "a100_min_per_5s": 2.3,
-        "l4_desc": "14B HyperFlow 8步 + Sol VAE (4x解码) + Sol-Attn（100%复用14B缓存 · Profile 4 Dynamic）",
-        "a100_desc": "14B HyperFlow 8步 + Qwen3-VL 32B Q4 编码器 + Sol VAE（Profile 1 全常驻）",
+        "free_t4_desc": "FL2VA-14B HyperFlow 6步 + INT8 ConvRot VAE + lower_ram（单模型锁死稳拍 · CFG=1）",
+        "l4_desc": "14B HyperFlow 8步 + Sol VAE (4x解码) + Sol-Attn（Profile 4 Dynamic，RAM≥28G 可选切 32B Q4 编码器 · CFG=1）",
+        "a100_desc": "14B HyperFlow 8步 + Qwen3-VL 32B Q4 编码器 + Sol VAE（40G Profile 3 / 80G Profile 1 全常驻 · CFG=1）",
+        "a100_40g_desc": "14B HyperFlow 8步 + Qwen3-VL 32B Q4 编码器 + Sol VAE（Profile 3 Dynamic 防长窗爆显存 · CFG=1）",
+        "a100_80g_desc": "14B HyperFlow 8步 + Qwen3-VL 32B Q4 编码器 + Sol VAE（Profile 1 全常驻 · CFG=1）",
+    },
+    "director_cut": {
+        "key": "director_cut",
+        "label": "导演正反打（480p · FL2VA-14B 6步 · 切机位轻量首帧锚定防双人舞）",
+        "free_t4_label": "导演正反打（Free T4 · FL2VA-14B 6步 · 切机位防双人舞）",
+        "l4_label": "导演正反打（L4 · FL2VA-14B 6步 + Sol VAE · 切机位硬切）",
+        "a100_label": "导演正反打（A100 · FL2VA-14B 6步 + 32B Q4 · 切机位硬切）",
+        "a100_40g_label": "导演正反打（A100 40G · FL2VA-14B 6步 + 32B Q4 · Profile 3）",
+        "a100_80g_label": "导演正反打（A100/H100 80G · FL2VA-14B 6步 + 32B Q4 · 全常驻）",
+        "resolution": "832x480",
+        "steps": 6,
+        "guidance_phases": 1,
+        "steps2": 0,
+        "post_upscale_2x": False,
+        "director_cut_mode": True,
+        "config": "distilled_4b,int8_convrot,lower_ram",
+        "t4_min_per_5s": 9.0,
+        "l4_min_per_5s": 3.6,
+        "a100_min_per_5s": 2.0,
+        "free_t4_desc": "FL2VA-14B HyperFlow 6步 + 单模型锁死不切 Ref2VA + 仅切机位点轻量首帧锚定防双人舞（CFG=1）",
+        "l4_desc": "FL2VA-14B HyperFlow 6步 + Sol VAE + 切机位硬切不切 Ref2VA（Profile 4 Dynamic · CFG=1）",
+        "a100_desc": "FL2VA-14B HyperFlow 6步 + Qwen3-VL 32B Q4 + Sol VAE + 切机位硬切（40G Profile 3 / 80G Profile 1 · CFG=1）",
+        "a100_40g_desc": "FL2VA-14B HyperFlow 6步 + Qwen3-VL 32B Q4 + Sol VAE + 切机位硬切（Profile 3 · CFG=1）",
+        "a100_80g_desc": "FL2VA-14B HyperFlow 6步 + Qwen3-VL 32B Q4 + Sol VAE + 切机位硬切（Profile 1 全常驻 · CFG=1）",
     },
     "quality_480p": {
         "key": "quality_480p",
         "label": "高清快出（推荐 · 480p 8步 + AI 2x超分至960p）",
+        "free_t4_label": "高清快出（Free T4 · FL2VA-14B 8步 + AI 2x超分至960p）",
         "l4_label": "高清甜点（L4 推荐 · 14B 8步 + 原生 X2 VAE 直出 960p）",
         "a100_label": "高清甜点（A100 推荐 · 20B PDD 8步 + 32B Q4 + 原生 X2 VAE 直出 960p）",
+        "a100_40g_label": "高清甜点（A100 40G 推荐 · 20B PDD 8步 + 32B Q4 + 原生 X2 INT8 VAE 直出 960p）",
+        "a100_80g_label": "高清甜点（A100/H100 80G 推荐 · 20B PDD 8步 + 32B Q4 + 原生 X2 BF16 VAE 直出 960p）",
         "resolution": "832x480",
         "steps": 8,
         "guidance_phases": 1,
@@ -126,14 +166,20 @@ PRESET_MAP: Dict[str, Dict[str, Any]] = {
         "t4_min_per_5s": 12.5,
         "l4_min_per_5s": 5.5,
         "a100_min_per_5s": 3.5,
-        "l4_desc": "14B HyperFlow 8步 + 原生 X2-Detail INT8 VAE 直出 1664×960（仅+2.6GB缓存，淘汰外挂超分 · Profile 4 Dynamic）",
-        "a100_desc": "20B Pruned PDD 8步 + 32B Q4 编码器 + 原生 X2-Detail VAE 直出 1664×960（40G Profile 3 / 80G Profile 1 + BF16 X2）",
+        "free_t4_desc": "FL2VA-14B HyperFlow 8步 + INT8 ConvRot VAE + 后置 AI 2x 超分至 960p（单模型锁定 · CFG=1）",
+        "l4_desc": "14B HyperFlow 8步 + 原生 X2-Detail INT8 VAE 直出 1664×960（仅+2.6GB缓存，淘汰外挂超分 · Profile 4 Dynamic · CFG=1）",
+        "a100_desc": "20B Pruned PDD 8步 + 32B Q4 编码器 + 原生 X2-Detail VAE 直出 1664×960（40G Profile 3 / 80G Profile 1 + BF16 X2 · CFG=1）",
+        "a100_40g_desc": "20B Pruned PDD 8步 + 32B Q4 编码器 + 原生 X2-Detail INT8 VAE 直出 1664×960（Profile 3 Dynamic · CFG=1）",
+        "a100_80g_desc": "20B Pruned PDD 8步 + 32B Q4 编码器 + 原生 X2-Detail BF16 VAE 直出 1664×960（Profile 1 全常驻 · CFG=1）",
     },
     "quality": {
         "key": "quality",
         "label": "原生 720p 电影级（Free T4 6+2步防超时 / Pro 6+3步）",
+        "free_t4_label": "原生 720p 电影级（Free T4 · FL2VA-14B 6+2步防超时）",
         "l4_label": "电影极致（L4 · 14B 720p 两阶段 6+3步 + 32B Q4 + Sol VAE）",
         "a100_label": "电影极致（A100 · 20B 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4）",
+        "a100_40g_label": "电影极致（A100 40G · 20B 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4 · Profile 3）",
+        "a100_80g_label": "电影终稿（A100/H100 80G · 20B 原生非蒸馏 18步 res_multistep + BF16 VAE）",
         "resolution": "1280x720",
         "steps": 6,
         "guidance_phases": 2,
@@ -144,8 +190,11 @@ PRESET_MAP: Dict[str, Dict[str, Any]] = {
         "t4_min_per_5s": 25.0,
         "l4_min_per_5s": 11.5,
         "a100_min_per_5s": 7.0,
-        "l4_desc": "14B HyperFlow 1280×720 两阶段 6+3步 + 32B Q4 错峰卸载 + Sol VAE (4x解码) + 纯 SDPA 保真",
-        "a100_desc": "20B Pruned 1280×720 两阶段 Regenerate 2K IC (8+3步) + 32B Q4（40G Sol VAE / 80G 完整 BF16 VAE，SDPA 全密集保真）",
+        "free_t4_desc": "FL2VA-14B 1280×720 两阶段 6+2步 + INT8 ConvRot VAE + lower_ram（单模型锁定防超时 · CFG=1）",
+        "l4_desc": "14B HyperFlow 1280×720 两阶段 6+3步 + 32B Q4 错峰卸载 + Sol VAE (4x解码) + 纯 SDPA 保真（Profile 4 Dynamic · CFG=1）",
+        "a100_desc": "20B Pruned 1280×720（40G 两阶段 Regenerate 2K IC 8+3步 Sol VAE / 80G 非蒸馏无 LoRA 18步 res_multistep + 完整 BF16 VAE · 纯 SDPA · CFG=1）",
+        "a100_40g_desc": "20B Pruned 1280×720 两阶段 Regenerate 2K IC (8+3步) + 32B Q4 + Sol VAE + 纯 SDPA（Profile 3 Dynamic · CFG=1）",
+        "a100_80g_desc": "20B Pruned 1280×720 原生非蒸馏无 LoRA 18步 res_multistep + 32B Q4 + 完整 BF16 VAE + 纯 SDPA（Profile 1 全常驻 · CFG=1）",
     },
 }
 
@@ -185,7 +234,7 @@ PACING_MODES: Dict[str, Dict[str, Any]] = {
         "desc": "60s=12镜×5s / 30s=6镜×5s，每5秒独立单窗零动作重复",
         "plans": {
             "5": {"acts": 1, "frames_per_act": 124, "beats_per_act": 1},
-            "15": {"acts": 1, "frames_per_act": 360, "beats_per_act": 4},
+            "15": {"acts": 3, "frames_per_act": 124, "beats_per_act": 1},
             "30": {"acts": 6, "frames_per_act": 124, "beats_per_act": 1},
             "60": {"acts": 12, "frames_per_act": 124, "beats_per_act": 1},
         },
@@ -211,6 +260,85 @@ DIRECTOR_MODELS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+VISION_DIRECTOR_MODELS: Dict[str, Dict[str, Any]] = {
+    "cpu_3b": {
+        "key": "qwen25_vl_3b",
+        "backend": "cpu_3b",
+        "label": "Qwen2.5-VL-3B-Instruct 视觉导演（0-CCU CPU）",
+        "short_label": "CPU 3B",
+        "handler_type": "qwen25_vl",
+        "repo": "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF",
+        "filename": "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
+        "hf_url": "https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf",
+        "mmproj_hf_url": "https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf",
+        "use_gpu": False,
+    },
+    "gpu_t4_7b": {
+        "key": "qwen25_vl_7b",
+        "backend": "gpu_t4_7b",
+        "engine": "gguf",
+        "label": "Qwen2.5-VL-7B-Instruct 视觉导演（Free T4 精准 · 0 Pro CCU）",
+        "short_label": "Free T4 7B",
+        "handler_type": "qwen25_vl",
+        "repo": "ggml-org/Qwen2.5-VL-7B-Instruct-GGUF",
+        "filename": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+        "hf_url": "https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf",
+        "mmproj_hf_url": "https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf",
+        "use_gpu": True,
+    },
+    "gpu_t4_qwen3_8b": {
+        "key": "qwen3_vl_8b",
+        "backend": "gpu_t4_qwen3_8b",
+        "engine": "transformers_4bit",
+        "label": "Qwen3-VL-8B-Instruct 视觉导演（Free T4 4-bit · 新代强理解）",
+        "short_label": "Free T4 Qwen3-VL 8B",
+        "hf_repo_id": "Qwen/Qwen3-VL-8B-Instruct",
+        "repo": "Qwen/Qwen3-VL-8B-Instruct",
+        "arch_family": "qwen3_vl",
+        "max_pixels": 602112,
+        "thinking_mode": False,
+        "use_gpu": True,
+    },
+    "gpu_t4_qwen3_8b_thinking": {
+        "key": "qwen3_vl_8b_thinking",
+        "backend": "gpu_t4_qwen3_8b_thinking",
+        "engine": "transformers_4bit",
+        "label": "Qwen3-VL-8B-Thinking 视觉导演（Free T4 4-bit · 深度推理）",
+        "short_label": "Free T4 Qwen3-VL Thinking",
+        "hf_repo_id": "Qwen/Qwen3-VL-8B-Thinking",
+        "repo": "Qwen/Qwen3-VL-8B-Thinking",
+        "arch_family": "qwen3_vl",
+        "max_pixels": 602112,
+        "thinking_mode": True,
+        "use_gpu": True,
+    },
+    "gpu_t4_minicpm_v45": {
+        "key": "minicpm_v_4_5",
+        "backend": "gpu_t4_minicpm_v45",
+        "engine": "transformers_4bit",
+        "label": "MiniCPM-V 4.5 视觉导演（Free T4 4-bit · 高分多图）",
+        "short_label": "Free T4 MiniCPM-V 4.5",
+        "hf_repo_id": "openbmb/MiniCPM-V-4_5",
+        "repo": "openbmb/MiniCPM-V-4_5",
+        "arch_family": "minicpm_v",
+        "max_pixels": 602112,
+        "thinking_mode": False,
+        "use_gpu": True,
+    },
+}
+
+VISION_DIRECTOR_MODEL: Dict[str, Any] = VISION_DIRECTOR_MODELS["cpu_3b"]
+
+VISION_HANDLER_MAP: Dict[str, str] = {
+    "qwen25_vl": "Qwen25VLChatHandler",
+    "qwen3_vl": "Qwen3VLChatHandler",
+    "llava15": "Llava15ChatHandler",
+    "llava16": "Llava16ChatHandler",
+    "minicpm_v": "MiniCPMv26ChatHandler",
+}
+
 TEMPLATES: Dict[str, Dict[str, Any]] = {
     "dance": {
         "name": "舞台热舞（动漫风 · 多拍分镜）",
@@ -222,7 +350,7 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
             "[0-4s] 她在舞台中央由静止起手，右脚轻点地面起拍，双手从身侧抬至胸前交叉 || "
             "[4-8s] 双膝微蹲随鼓点向左侧滑步，肩部俐落律动，橙色双马尾随节奏甩起 || "
             "[8-12s] 镜头略微推近至中近景，她右手高举划过头顶，左手叉腰展现自信眨眼笑容 || "
-            "[12-15s] 镜头微拉回全身，她顺势向右跨步稳住重心，双臂展开完成第1幕收束定格",
+            "[12-15s] 镜头微拉回全身，她顺势向右跨步稳住重心，双臂展开带动发丝与衣摆自然律动",
             "[0-4s] 承接展开姿态，她左脚前踏切入快节奏跨步，双臂交替前后挥摆带动衣角 || "
             "[4-8s] 她以脚尖为轴完成半圈转身回眸，发梢在暖色追光下划出清晰弧线 || "
             "[8-12s] 镜头跟移至微仰拍，她连续两次高抬膝跳跃击掌，舞台地面倒影同步跃动 || "
@@ -234,7 +362,7 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
             "[0-4s] 她猛然蹬地发力，在舞台中央展开一记干净利落的高速 360 度旋转 || "
             "[4-8s] 旋转收尾时双臂斜向上大幅度张开，橙色双马尾与裙摆在空中飘散 || "
             "[8-12s] 镜头推进捕捉她灿烂自信的谢幕特写表情，右手轻抚胸口微微喘息微笑 || "
-            "[12-15s] 镜头平稳拉开至完整舞台中景，她高举双臂定格在暖色聚光灯柱中央完美谢幕",
+            "[12-15s] 镜头持续缓拉至完整舞台中景，她高举双臂随聚光灯扫光轻轻摆动致意",
         ],
         "soundscape": "Energetic upbeat electronic dance beat, crisp rhythmic footsteps on stage floor.",
     },
@@ -260,7 +388,7 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
             "[0-4s] 她轻柔合上笔记本并理齐边角，将钢笔整齐摆放在封皮一侧 || "
             "[4-8s] 双手重新捧起尚有余温的陶瓷咖啡杯，身体微微前倾转向镜头方向 || "
             "[8-12s] 镜头缓推至温暖近景，她对着镜头轻轻点头致意，眼角弯起治愈微笑 || "
-            "[12-15s] 镜头平稳微拉定格，窗边纱帘轻扬，咖啡馆午后暖光与她的笑容平静收尾",
+            "[12-15s] 镜头缓拉伴随窗边纱帘轻扬，咖啡热气与午后暖光在她微笑的侧颜上持续流动",
         ],
         "soundscape": "Soft cozy cafe ambience, gentle acoustic guitar, faint clink of ceramic cup and soft breeze.",
     },
@@ -286,9 +414,61 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
             "[0-4s] 镜头沿天桥中轴继续平稳推进，前方开阔的环形玻璃观景平台逐渐清晰 || "
             "[4-8s] 抵达观景台边缘，摄影机略微放缓速度并向左做大弧度缓摇环视天际线 || "
             "[8-12s] 霓虹倒影与薄雾光柱在雨夜玻璃栏杆上交错折射，展现宏大静谧的未来尺度 || "
-            "[12-15s] 镜头最终稳稳停驻于宽阔天际线全景，雨幕微光与远方航道灯火平静定格",
+            "[12-15s] 镜头持续缓移掠过宽阔天际线全景，雨幕微光与远方航道灯火流动闪烁",
         ],
         "soundscape": "Atmospheric sci-fi city hum, soft rainfall on glass, distant smooth hovercraft whoosh.",
+    },
+    "drama_rain": {
+        "name": "🎬 雨夜重逢反转（短剧示范 · 强烈推荐）",
+        "scene_lock": (
+            "电影级写实 35mm 都市短剧质感，16:9 宽银幕。雨夜微暗的旧火车站月台，湿润地砖倒映暖黄复古站灯与冷蓝霓虹。"
+            "女主角为黑色齐肩短发、身穿驼色长风衣与米白围巾的年轻女性，手提一只复古棕色皮箱，神情克制而警惕。"
+        ),
+        "acts": [
+            "[0-4s] 中远景跟拍，她撑着透明雨伞快步走过空旷月台，突然脚步顿住，眼神惊愕望向画面右侧 || "
+            "[4-8s] 镜头缓推至胸上近景，站台列车进站强光扫过她微颤的睫毛，她握紧伞柄指节发白 || "
+            "[8-12s] 越肩特写切向她微微松开的左手，一枚刻字银色怀表从风衣口袋滑落掌心 || "
+            "[12-15s] 她深吸一口气合拢手掌收起怀表，抬起下巴迎着雨幕向前迈出坚定步伐继续推进",
+            "[0-4s] 承接迈步姿态，中景侧拍她收起雨伞甩落水珠，走进站台廊檐暖黄灯光下环顾四周 || "
+            "[4-8s] 镜头略微右移，远端柱影后出现一只递来牛皮纸信封的手，她压低重心侧步迎向前方 || "
+            "[8-12s] 推至面部情绪特写，她接过信封迅速拆开扫视信纸，眉峰骤然舒展并露出意味深长的浅笑 || "
+            "[12-15s] 镜头持续拉远至雨夜月台全景，她转身把信封收入风衣内袋，迎着发车铃声大步走向亮灯车厢",
+            "[0-4s] 车厢连接处暖色顶灯摇晃，她扶住金属扶手稳住身形，目光敏锐扫过空荡过道 || "
+            "[4-8s] 镜头低角度推进，她轻推玻璃门走进安静车厢，窗外雨痕在玻璃上划出流动光斑 || "
+            "[8-12s] 特写她落座靠窗位置，将怀表平放小桌板并轻轻按开表盖露出微光 || "
+            "[12-15s] 她抬眸望向车窗倒影露出一丝释然微笑，列车缓缓提速窗外灯火飞速掠过",
+            "[0-4s] 窗外都市天际线霓虹渐亮，她手指轻叩桌面随铁轨节奏思考下一步计划 || "
+            "[4-8s] 镜头缓推至半身侧影，她取出钢笔在信纸背面写下一行短句后折成方角 || "
+            "[8-12s] 近景特写她收好钢笔与怀表，眼神沉着笃定直视车窗前方远景 || "
+            "[12-15s] 镜头持续拉出车窗外俯拍，暖色车窗与列车灯带沿雨夜铁轨加速驶向高楼霓虹",
+        ],
+        "soundscape": "Cinematic rainy night train station ambience, crisp footsteps on wet stone, distant approaching train rumble, subtle suspenseful cello swell.",
+    },
+    "drama_chase": {
+        "name": "⚡ 赛博天台追逐（短剧示范 · 高燃动作）",
+        "scene_lock": (
+            "现代赛璐璐高燃动漫电影质感，16:9 宽银幕。暴雨霓虹的赛博都市高楼天台，青蓝与洋红全息广告映照湿滑混凝土。"
+            "主角为银白短发、身穿黑红机能短夹克与战术护腕的少女，腰侧佩带发蓝光的数据密钥。"
+        ),
+        "acts": [
+            "[0-4s] 低角度广角仰拍，少女在暴雨天台边缘疾跑急刹，鞋底溅起大片霓虹水花 || "
+            "[4-8s] 镜头高速环绕至正面中景，她回眸紧盯身后亮起红光的追击探照灯，右手摸向腰侧密钥 || "
+            "[8-12s] 特写她利落拔出泛起电弧蓝光的密钥芯片插入护腕终端，全息倒计时瞬间点亮 || "
+            "[12-15s] 她双膝微曲压低重心向前蹬地冲刺，衣摆与雨水在霓虹光中剧烈飞扬",
+            "[0-4s] 承接冲刺姿态，侧面跟拍她贴地高速翻越低矮金属管道，沿着雨夜检修栈道全速疾奔 || "
+            "[4-8s] 镜头高速平移紧跟，霓虹广告牌光流在身后拉出速度线，夹克下摆在狂风中猎猎飞扬 || "
+            "[8-12s] 她贴地侧滑闪过探照灯扫射，单手撑地借力起身顺势冲向铁门入口 || "
+            "[12-15s] 镜头推至自信特写，她边走边扬起终端显示传输完成绿光，对着远方追光露出一记挑衅微笑",
+            "[0-4s] 远端天台探照灯扫空，她收起终端快步走向金属楼梯井入口 || "
+            "[4-8s] 镜头俯拍她推开铁门闪身步入暖橙色应急灯走廊，门在身后干脆合拢 || "
+            "[8-12s] 侧颜近景她靠墙轻喘平复呼吸，指尖轻弹掉刘海上的雨珠 || "
+            "[12-15s] 她拉高夹克立领转身大步迈向走廊深处，背影在暖橙灯光下持续向前推进",
+            "[0-4s] 镜头切至高空俯瞰雨夜都市，霓虹全息屏逐一闪烁切换成青蓝色信号波 || "
+            "[4-8s] 她重新出现在另一座高塔观景台，迎风沿栏杆迈步俯瞰灯火通明的城市 || "
+            "[8-12s] 镜头缓推至逆光侧脸特写，雨水渐散，黎明第一缕淡金微光刺破云层 || "
+            "[12-15s] 镜头持续拉远并缓缓环绕，展现少女飞扬发丝与苏醒都市的流动光影",
+        ],
+        "soundscape": "Intense cyberpunk rainstorm on rooftop, punchy electronic synth bass, crisp tactical footsteps splashing water, energetic swoosh and chime.",
     },
     "custom": {
         "name": "空白自定义",
@@ -487,12 +667,14 @@ def resolve_runtime_plan(
     is_audition: bool = False,
     target_preset_key: str = "",
     triton_available: Optional[bool] = None,
+    use_32b_te: bool = False,
+    lock_single_model: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Jointly resolve optimal Wan2GP model, VAE, attention & mmgp profile for the actual GPU tier.
 
-    Preserves Free T4 / Pro L4 legacy behavior 100%, while unlocking A100 40GB vs 80GB precision
-    adaptation (Dynamic Preload, 14B/20B tiered backbones, Qwen3-VL-32B Q4 TE, Sol-Attn, native
-    X2-Detail VAE, Regenerate 2K IC, and same-backbone audition reuse to avoid double downloads).
+    Enforces guidance_scale=1 across all tiers (no 33B models), locks Free T4 to single-model
+    FL2VA-14B by default (`lock_single_model=True`), supports `director_cut`, L4 optional 32B Q4 TE,
+    A100 40GB Profile 3 safety on `balanced`, and A100/H100 80GB non-distilled 18-step cinema `quality`.
     """
     hw_d = hw if isinstance(hw, dict) else {}
     p_key = preset_key if preset_key in PRESET_MAP else "balanced"
@@ -512,6 +694,7 @@ def resolve_runtime_plan(
 
     is_a100_class = (mode_clean == "pro") and (tier in {"a100_40g", "a100_80g"})
     is_l4_pro = (mode_clean == "pro") and (tier == "l4_24g")
+    is_director_cut = p_key == "director_cut"
     if is_l4_pro:
         if triton_available is None:
             triton_ok = importlib.util.find_spec("triton") is not None
@@ -520,7 +703,9 @@ def resolve_runtime_plan(
         sm_major = int(hw_d.get("sm_major") or 8)
         can_sol = triton_ok and sm_major >= 8
         ram_gb = float(hw_d.get("ram_gb") or 53.0)
-        mtype_14b = "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow"
+        locked_l4 = True if is_director_cut else (bool(lock_single_model) if lock_single_model is not None else False)
+        eff_ref2va_l4 = bool(use_ref2va) and (not locked_l4)
+        mtype_14b = "minimax_h3_ref2va_hyperflow" if eff_ref2va_l4 else "minimax_h3_fl2va_hyperflow"
 
         if p_key == "speed":
             return {
@@ -552,10 +737,16 @@ def resolve_runtime_plan(
                 "flow_shift": 12,
                 "guidance_scale": 1,
                 "sample_solver": "euler",
+                "lock_single_model": locked_l4,
+                "director_cut_mode": False,
                 "strategy_summary": f"L4 24GB 极速档（14B HyperFlow 4步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic）",
             }
 
         if p_key == "balanced":
+            bal_32b = bool(use_32b_te) and ram_gb >= 28.0
+            bal_cfg = "gguf_q4_k_m,sol_int8" if bal_32b else "distilled_4b,sol_int8"
+            bal_te_tag = " + 32B Q4 编码器" if bal_32b else ""
+            bal_tail = "Profile 4 Dynamic" if bal_32b else "Profile 4 Dynamic 零新增下载"
             return {
                 "a100_optimized": False,
                 "l4_optimized": True,
@@ -564,6 +755,41 @@ def resolve_runtime_plan(
                 "model_type": mtype_14b,
                 "resolution": "832x480",
                 "steps": 8,
+                "guidance_phases": 1,
+                "steps2": 0,
+                "config": bal_cfg,
+                "profile": 4,
+                "preload_mb": 0,
+                "video_preload_mode": "dynamic",
+                "transformer_quantization": "int8",
+                "text_encoder_quantization": "int8",
+                "attention_mode": "sdpa",
+                "attention_override": "sol" if can_sol else "",
+                "attention_sparsity": 1.2 if can_sol else None,
+                "spatial_upsampling": "",
+                "post_upscale_2x": False,
+                "activated_loras": [],
+                "loras_multipliers": "",
+                "merge_loras": "",
+                "switch_threshold": None,
+                "custom_sigmas": "",
+                "flow_shift": 12,
+                "guidance_scale": 1,
+                "sample_solver": "euler",
+                "lock_single_model": locked_l4,
+                "director_cut_mode": False,
+                "strategy_summary": f"L4 24GB 均衡档（14B HyperFlow 8步{bal_te_tag} + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · {bal_tail}）",
+            }
+
+        if p_key == "director_cut":
+            return {
+                "a100_optimized": False,
+                "l4_optimized": True,
+                "device_tier": tier,
+                "backbone_family": "14b",
+                "model_type": "minimax_h3_fl2va_hyperflow",
+                "resolution": "832x480",
+                "steps": 6,
                 "guidance_phases": 1,
                 "steps2": 0,
                 "config": "distilled_4b,sol_int8",
@@ -585,7 +811,9 @@ def resolve_runtime_plan(
                 "flow_shift": 12,
                 "guidance_scale": 1,
                 "sample_solver": "euler",
-                "strategy_summary": f"L4 24GB 均衡档（14B HyperFlow 8步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic 零新增下载）",
+                "lock_single_model": True,
+                "director_cut_mode": True,
+                "strategy_summary": f"L4 24GB 导演正反打档（FL2VA-14B 6步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · 单模型锁死不切 Ref2VA · Profile 4 Dynamic）",
             }
 
         if p_key == "quality_480p":
@@ -618,13 +846,15 @@ def resolve_runtime_plan(
                 "flow_shift": 12,
                 "guidance_scale": 1,
                 "sample_solver": "euler",
+                "lock_single_model": locked_l4,
+                "director_cut_mode": False,
                 "strategy_summary": f"L4 24GB 高清甜点（14B HyperFlow 8步 + 原生 X2-Detail INT8 VAE 直出 1664×960 + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic）",
             }
 
         # quality: 14B 720p 2-phase (6+3) + staggered 32B Q4 (falls back to 4B TE if RAM < 28GB) + Sol VAE + pure SDPA
-        use_32b_te = ram_gb >= 28.0
-        q_cfg = "gguf_q4_k_m,sol_int8" if use_32b_te else "distilled_4b,lower_ram,sol_int8"
-        te_tag = "32B Q4 错峰卸载" if use_32b_te else "4B 省内存回退"
+        q_use_32b_te = ram_gb >= 28.0
+        q_cfg = "gguf_q4_k_m,sol_int8" if q_use_32b_te else "distilled_4b,lower_ram,sol_int8"
+        te_tag = "32B Q4 错峰卸载" if q_use_32b_te else "4B 省内存回退"
         return {
             "a100_optimized": False,
             "l4_optimized": True,
@@ -654,26 +884,41 @@ def resolve_runtime_plan(
             "flow_shift": 12,
             "guidance_scale": 1,
             "sample_solver": "euler",
+            "lock_single_model": locked_l4,
+            "director_cut_mode": False,
             "strategy_summary": f"L4 24GB 电影极致（14B 720p 两阶段 6+3步 + {te_tag} + Sol VAE + 纯 SDPA · Profile 4 Dynamic）",
         }
 
     if not is_a100_class:
+        locked_t4 = True if is_director_cut else (True if lock_single_model is None else bool(lock_single_model))
+        eff_ref2va_t4 = bool(use_ref2va) and (not locked_t4)
         steps2 = 0
         if int(preset_cfg.get("guidance_phases", 1)) >= 2:
             if mode_clean == "free" and preset_cfg.get("free_t4_steps2"):
                 steps2 = int(preset_cfg["free_t4_steps2"])
             else:
                 steps2 = int(preset_cfg.get("steps2", 3))
+        tgt_cfg = PRESET_MAP.get(str(target_preset_key or "").strip())
+        resolved_cfg = (
+            str(tgt_cfg["config"])
+            if (is_audition and isinstance(tgt_cfg, dict) and tgt_cfg.get("config"))
+            else str(preset_cfg["config"])
+        )
+        t4_summary = (
+            "Free T4 导演正反打档（FL2VA-14B 6步 + 切机位轻量首帧锚定 · 单模型锁死不切 Ref2VA）"
+            if is_director_cut
+            else str(hw_d.get("strategy_desc") or preset_cfg.get("free_t4_label") or preset_cfg["label"])
+        )
         return {
             "a100_optimized": False,
             "device_tier": tier,
             "backbone_family": "14b",
-            "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+            "model_type": "minimax_h3_ref2va_hyperflow" if eff_ref2va_t4 else "minimax_h3_fl2va_hyperflow",
             "resolution": str(preset_cfg["resolution"]),
             "steps": int(preset_cfg["steps"]),
             "guidance_phases": int(preset_cfg.get("guidance_phases", 1)),
             "steps2": steps2,
-            "config": str(preset_cfg["config"]),
+            "config": resolved_cfg,
             "profile": int(hw_d.get("profile", 5)),
             "preload_mb": int(hw_d.get("preload_mb", 0)),
             "video_preload_mode": str(hw_d.get("preload_mode") or "default"),
@@ -690,9 +935,11 @@ def resolve_runtime_plan(
             "switch_threshold": None,
             "custom_sigmas": "",
             "flow_shift": None,
-            "guidance_scale": None,
+            "guidance_scale": 1,
             "sample_solver": "",
-            "strategy_summary": str(hw_d.get("strategy_desc") or preset_cfg["label"]),
+            "lock_single_model": locked_t4,
+            "director_cut_mode": is_director_cut,
+            "strategy_summary": t4_summary,
         }
 
     is_80g = tier == "a100_80g"
@@ -704,6 +951,8 @@ def resolve_runtime_plan(
     can_sol = triton_ok and sm_major >= 8
     tgt_key = str(target_preset_key or p_key).strip()
     card_tag = "A100 80GB+" if is_80g else "A100 40GB"
+    locked_a100 = True if is_director_cut else (bool(lock_single_model) if lock_single_model is not None else False)
+    eff_ref2va_a100 = bool(use_ref2va) and (not locked_a100)
 
     # Same-backbone audition reuse: if production uses 20B (quality_480p / quality), audition also uses
     # 20B Pruned PDD at 480p (no X2 upscale) so the A100 never downloads both 14B and 20B weights.
@@ -713,7 +962,7 @@ def resolve_runtime_plan(
             "a100_optimized": True,
             "device_tier": tier,
             "backbone_family": "20b",
-            "model_type": "minimax_h3_ref2va_pruned_pdd" if use_ref2va else "minimax_h3_fl2va_pruned_pdd",
+            "model_type": "minimax_h3_ref2va_pruned_pdd" if eff_ref2va_a100 else "minimax_h3_fl2va_pruned_pdd",
             "resolution": "832x480",
             "steps": 8,
             "guidance_phases": 1,
@@ -737,6 +986,8 @@ def resolve_runtime_plan(
             "flow_shift": 12,
             "guidance_scale": 1,
             "sample_solver": "euler",
+            "lock_single_model": locked_a100,
+            "director_cut_mode": False,
             "strategy_summary": f"{card_tag} 试镜同骨干复用（20B Pruned PDD 480p + 32B Q4 编码器 · Profile {prof} Dynamic，省双倍下载）",
         }
 
@@ -745,7 +996,7 @@ def resolve_runtime_plan(
             "a100_optimized": True,
             "device_tier": tier,
             "backbone_family": "14b",
-            "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+            "model_type": "minimax_h3_ref2va_hyperflow" if eff_ref2va_a100 else "minimax_h3_fl2va_hyperflow",
             "resolution": "832x480",
             "steps": 4,
             "guidance_phases": 1,
@@ -769,21 +1020,25 @@ def resolve_runtime_plan(
             "flow_shift": 12,
             "guidance_scale": 1,
             "sample_solver": "euler",
+            "lock_single_model": locked_a100,
+            "director_cut_mode": False,
             "strategy_summary": f"{card_tag} 极速档（14B HyperFlow 4步 + Sol VAE + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 1 全常驻）",
         }
 
     if p_key == "balanced":
+        prof = 1 if is_80g else 3
+        prof_desc = "Profile 1 全常驻" if is_80g else "Profile 3 Dynamic 防长窗爆显存"
         return {
             "a100_optimized": True,
             "device_tier": tier,
             "backbone_family": "14b",
-            "model_type": "minimax_h3_ref2va_hyperflow" if use_ref2va else "minimax_h3_fl2va_hyperflow",
+            "model_type": "minimax_h3_ref2va_hyperflow" if eff_ref2va_a100 else "minimax_h3_fl2va_hyperflow",
             "resolution": "832x480",
             "steps": 8,
             "guidance_phases": 1,
             "steps2": 0,
             "config": "gguf_q4_k_m,sol_int8",
-            "profile": 1,
+            "profile": prof,
             "preload_mb": 0,
             "video_preload_mode": "dynamic",
             "transformer_quantization": "int8",
@@ -801,7 +1056,45 @@ def resolve_runtime_plan(
             "flow_shift": 12,
             "guidance_scale": 1,
             "sample_solver": "euler",
-            "strategy_summary": f"{card_tag} 均衡档（14B HyperFlow 8步 + 32B Q4 编码器 + Sol VAE · Profile 1 全常驻）",
+            "lock_single_model": locked_a100,
+            "director_cut_mode": False,
+            "strategy_summary": f"{card_tag} 均衡档（14B HyperFlow 8步 + 32B Q4 编码器 + Sol VAE · {prof_desc}）",
+        }
+
+    if p_key == "director_cut":
+        prof = 1 if is_80g else 3
+        prof_desc = "Profile 1 全常驻" if is_80g else "Profile 3 Dynamic"
+        return {
+            "a100_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "14b",
+            "model_type": "minimax_h3_fl2va_hyperflow",
+            "resolution": "832x480",
+            "steps": 6,
+            "guidance_phases": 1,
+            "steps2": 0,
+            "config": "gguf_q4_k_m,sol_int8",
+            "profile": prof,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "sol" if can_sol else "",
+            "attention_sparsity": 1.2 if can_sol else None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "euler",
+            "lock_single_model": True,
+            "director_cut_mode": True,
+            "strategy_summary": f"{card_tag} 导演正反打档（FL2VA-14B 6步 + 32B Q4 + Sol VAE · 单模型锁死不切 Ref2VA · {prof_desc}）",
         }
 
     if p_key == "quality_480p":
@@ -812,7 +1105,7 @@ def resolve_runtime_plan(
             "a100_optimized": True,
             "device_tier": tier,
             "backbone_family": "20b",
-            "model_type": "minimax_h3_ref2va_pruned_pdd" if use_ref2va else "minimax_h3_fl2va_pruned_pdd",
+            "model_type": "minimax_h3_ref2va_pruned_pdd" if eff_ref2va_a100 else "minimax_h3_fl2va_pruned_pdd",
             "resolution": "832x480",
             "steps": 8,
             "guidance_phases": 1,
@@ -836,14 +1129,52 @@ def resolve_runtime_plan(
             "flow_shift": 12,
             "guidance_scale": 1,
             "sample_solver": "euler",
+            "lock_single_model": locked_a100,
+            "director_cut_mode": False,
             "strategy_summary": f"{card_tag} 高清快出（20B Pruned PDD 8步 + 32B Q4 + 原生 {vae_label} 直出 960p · Profile {prof} Dynamic）",
         }
 
-    # p_key == "quality": Native 1280x720 Two-Phase Regenerate 2K IC (20B Pruned)
-    prof = 1 if is_80g else 3
-    vae_tag = "bf16" if is_80g else "sol_int8"
-    vae_label = "完整 BF16 VAE" if is_80g else "Sol VAE INT8"
-    if use_ref2va:
+    # p_key == "quality":
+    # - A100/H100 80GB: Exclusive non-distilled cinema final (20B Pruned, no LoRA, 18-step res_multistep, BF16 VAE, pure SDPA, 720p, Profile 1)
+    # - A100 40GB: Native 1280x720 Two-Phase Regenerate 2K IC (20B Pruned 8+3, Sol VAE, Profile 3)
+    if is_80g:
+        return {
+            "a100_optimized": True,
+            "device_tier": tier,
+            "backbone_family": "20b",
+            "model_type": "minimax_h3_ref2va_pruned" if eff_ref2va_a100 else "minimax_h3_fl2va_pruned",
+            "resolution": "1280x720",
+            "steps": 18,
+            "guidance_phases": 1,
+            "steps2": 0,
+            "config": "gguf_q4_k_m,bf16",
+            "profile": 1,
+            "preload_mb": 0,
+            "video_preload_mode": "dynamic",
+            "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
+            "attention_mode": "sdpa",
+            "attention_override": "",
+            "attention_sparsity": None,
+            "spatial_upsampling": "",
+            "post_upscale_2x": False,
+            "activated_loras": [],
+            "loras_multipliers": "",
+            "merge_loras": "",
+            "switch_threshold": None,
+            "custom_sigmas": "",
+            "flow_shift": 12,
+            "guidance_scale": 1,
+            "sample_solver": "res_multistep",
+            "lock_single_model": locked_a100,
+            "director_cut_mode": False,
+            "strategy_summary": f"{card_tag} 电影终稿（20B Pruned 非蒸馏无 LoRA 18步 res_multistep + 32B Q4 + 完整 BF16 VAE + 纯 SDPA · Profile 1 全常驻）",
+        }
+
+    prof = 3
+    vae_tag = "sol_int8"
+    vae_label = "Sol VAE INT8"
+    if eff_ref2va_a100:
         loras = [LORA_HYPERFLOW_8STEP, LORA_REGEN_2K_IC, LORA_LMS_R64]
         mults = "1;1 0;1 0;1"
         sw_th = 0.834942
@@ -857,7 +1188,7 @@ def resolve_runtime_plan(
         "a100_optimized": True,
         "device_tier": tier,
         "backbone_family": "20b",
-        "model_type": "minimax_h3_ref2va_pruned" if use_ref2va else "minimax_h3_fl2va_pruned",
+        "model_type": "minimax_h3_ref2va_pruned" if eff_ref2va_a100 else "minimax_h3_fl2va_pruned",
         "resolution": "1280x720",
         "steps": 8,
         "guidance_phases": 2,
@@ -881,6 +1212,8 @@ def resolve_runtime_plan(
         "flow_shift": 12,
         "guidance_scale": 1,
         "sample_solver": "euler",
+        "lock_single_model": locked_a100,
+        "director_cut_mode": False,
         "strategy_summary": f"{card_tag} 电影极致（20B Pruned 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4 + {vae_label} · Profile {prof} Dynamic）",
     }
 
@@ -980,20 +1313,20 @@ def split_action_into_beats(action_text: str, num_windows: int) -> List[str]:
     if n_win == 2:
         templates = [
             f"[Beat 1/2 - Setup & Initiation] Smoothly establish framing and initiate the movement with clear starting posture and forward momentum: {base_clean}",
-            f"[Beat 2/2 - Climax & Resolved Pull-Back] Push the motion into its expressive peak, then gently pull back camera to settle into a clean resolved end pose: {base_clean}",
+            f"[Beat 2/2 - Climax & Flowing Pull-Back] Push the motion into its expressive peak while the camera smoothly glides back with continuous natural follow-through: {base_clean}",
         ]
     elif n_win == 3:
         templates = [
             f"[Beat 1/3 - Opening Setup] Establish the scene and initiate the opening gesture smoothly from the starting stance: {base_clean}",
             f"[Beat 2/3 - Dynamic Climax] Accelerate movement amplitude with an engaging medium close-up accent and vivid expression: {base_clean}",
-            f"[Beat 3/3 - Pull-Back Finale] Ease camera back to wide framing and finish in a poised, stable final pose: {base_clean}",
+            f"[Beat 3/3 - Flowing Pull-Back Finale] Smoothly ease the camera back to wide framing while maintaining continuous gentle motion and natural breathing flow: {base_clean}",
         ]
     elif n_win == 4:
         templates = [
             f"[Beat 1/4 - Opening Setup] Establish full staging and smoothly initiate the opening motion from a clear starting pose: {base_clean}",
             f"[Beat 2/4 - Action Progression] Build kinetic momentum with wider posture shift, flowing limb motion, and gentle camera tracking: {base_clean}",
             f"[Beat 3/4 - Close-Up Climax] Subtle push-in toward expressive medium close-up at the peak dramatic beat with heightened energy: {base_clean}",
-            f"[Beat 4/4 - Pull-Back Resolved Finale] Smoothly pull camera back to balanced framing and land cleanly in a confident held end pose: {base_clean}",
+            f"[Beat 4/4 - Flowing Pull-Back Finale] Smoothly glide the camera back to balanced framing while sustaining fluid follow-through motion and natural momentum: {base_clean}",
         ]
     else:
         stage_names = [
@@ -1001,7 +1334,7 @@ def split_action_into_beats(action_text: str, num_windows: int) -> List[str]:
             "Action Progression",
             "Dynamic Escalation",
             "Close-Up Climax",
-            "Pull-Back Resolved Finale",
+            "Flowing Pull-Back Finale",
         ]
         templates = []
         for wi in range(n_win):
@@ -1010,7 +1343,7 @@ def split_action_into_beats(action_text: str, num_windows: int) -> List[str]:
                 cue = "Establish staging and smoothly initiate the opening motion"
             elif wi == n_win - 1:
                 sname = stage_names[-1]
-                cue = "Pull camera back to balanced framing and settle into a clean final end pose"
+                cue = "Smoothly glide camera back to balanced framing while sustaining continuous natural follow-through motion"
             elif wi == n_win - 2:
                 sname = stage_names[3]
                 cue = "Subtle push-in to highlight peak dramatic expression and motion climax"
@@ -1148,14 +1481,22 @@ def build_wan2gp_task(
     triton_available: Optional[bool] = None,
     image_mode: int = 0,
     batch_size: int = 1,
+    lock_single_model: Optional[bool] = None,
+    use_32b_te: bool = False,
+    act_env: str = "",
 ) -> Dict[str, Any]:
     cleaned_lock, _ = guard_prompt_text(scene_lock)
     cleaned_lock = re.sub(r"[\r\n]+", " ", cleaned_lock).strip()
+    if str(act_env or "").strip():
+        cleaned_env, _ = guard_prompt_text(str(act_env))
+        cleaned_env = re.sub(r"[\r\n]+", " ", cleaned_env).strip()
+        if cleaned_env:
+            cleaned_lock = f"{cleaned_lock}. {cleaned_env}".strip(". ").strip()
     cleaned_soundscape = re.sub(r"[\r\n]+", " ", str(soundscape or "")).strip() or "Clean natural ambient sound matching the action."
     refs = [r for r in (image_refs or []) if r]
     has_image_start = bool(str(image_start or "").strip())
     has_image_end = bool(str(image_end or "").strip())
-    use_ref2va = bool(refs) and not has_image_end
+    raw_use_ref2va = bool(refs) and not has_image_end
     img_mode = int(image_mode or 0)
     is_still = img_mode > 0
     nf = 1 if is_still else int(num_frames)
@@ -1166,10 +1507,23 @@ def build_wan2gp_task(
         hw,
         preset_key,
         compute_mode=compute_mode,
-        use_ref2va=use_ref2va,
+        use_ref2va=raw_use_ref2va,
         is_audition=is_audition,
         target_preset_key=target_preset_key,
         triton_available=triton_available,
+        use_32b_te=use_32b_te,
+        lock_single_model=lock_single_model,
+    )
+    locked_single = (
+        bool(plan.get("lock_single_model", False))
+        if lock_single_model is None
+        else bool(lock_single_model)
+    ) or bool(plan.get("director_cut_mode", False))
+    plan_is_ref2va = str(plan.get("model_type") or "") == "minimax_h3_ref2va_hyperflow"
+    use_ref2va = (
+        bool(raw_use_ref2va and plan_is_ref2va)
+        if is_still
+        else (False if (locked_single or not plan_is_ref2va) else raw_use_ref2va)
     )
 
     if is_pw:
@@ -1205,15 +1559,39 @@ def build_wan2gp_task(
         if use_ref2va:
             ref_pic = "<Picture 1>"
             still_body = f"{cleaned_lock}. {cleaned_action}".strip(". ").strip()
+            if len(refs) >= 2:
+                prev_pic = "<Picture 2>"
+                subj_def = (
+                    f"<Subject 1> preserves all recurring character(s), exact facial features, hairstyles, outfits, and visual style from {ref_pic}. "
+                    f"{prev_pic} is the preceding keyframe providing continuity of composition, lighting, and visual atmosphere."
+                )
+                summary_txt = (
+                    f"[reference generation] Dynamic cinematic keyframe featuring <Subject 1> "
+                    f"with composition and lighting continuity from {prev_pic}: {still_body}."
+                )
+                retention_txt = (
+                    f"<Subject 1> (appears in [Shot 1]): identity_preserved - exact faces, hair, and outfits from {ref_pic} "
+                    f"and lighting/composition continuity from {prev_pic} stay consistent while camera angle, body pose, "
+                    f"spatial blocking, and action dynamically match the requested shot."
+                )
+            else:
+                subj_def = (
+                    f"<Subject 1> preserves all recurring character(s), exact facial features, hairstyles, outfits, and visual style from {ref_pic}."
+                )
+                summary_txt = f"[reference generation] Dynamic cinematic keyframe featuring <Subject 1>: {still_body}."
+                retention_txt = (
+                    f"<Subject 1> (appears in [Shot 1]): identity_preserved - exact faces, hair, and outfits from {ref_pic} "
+                    f"stay consistent while camera angle, body pose, spatial blocking, and action dynamically match the requested shot."
+                )
             prompt = (
                 "subject_definitions:\n"
-                f"<Subject 1> is the main character in {ref_pic}, preserving exact facial features, hairstyle, outfit design, and visual style.\n"
+                f"{subj_def}\n"
                 "summary:\n"
-                f"[reference generation] Single still keyframe of <Subject 1>: {still_body}.\n"
+                f"{summary_txt}\n"
                 "retention_analysis:\n"
-                f"<Subject 1> (appears in [Shot 1]): identity_preserved - exact face, hair, and outfit from {ref_pic} stay consistent while composition, camera angle, pose, and scene match the requested keyframe.\n"
+                f"{retention_txt}\n"
                 "detailed_description:\n"
-                f"[Shot 1] Single crisp cinematic still frame. <Subject 1> {still_body}."
+                f"[Shot 1] Crisp cinematic frame with dynamic motion energy. <Subject 1> {still_body}."
             )
         else:
             prompt = f"{cleaned_lock}. {cleaned_action}".strip(". ").strip()
@@ -1284,11 +1662,11 @@ def build_wan2gp_task(
     if has_image_end:
         task["image_end"] = str(image_end).strip()
         task["image_prompt_type"] = "SE" if image_start else "E"
-    if refs:
+    elif image_start:
+        task["image_prompt_type"] = "S"
+    if refs and (use_ref2va or not locked_single):
         task["video_prompt_type"] = "I"
         task["image_refs"] = refs
-        if image_start and not has_image_end:
-            task["image_prompt_type"] = "S"
     if is_still:
         task["image_mode"] = 1
         task["multi_prompts_gen_type"] = "FG"
@@ -1302,7 +1680,7 @@ def build_wan2gp_task(
     return task
 
 
-def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1412,7 +1790,28 @@ def _parse_stage_pct(
 
     sm = _STEP_RATIO_RE.search(msg)
     m = _TQDM_PCT_RE.search(msg)
-    if "decoding h3 stereo audio" in low or "decoding h3 audio" in low:
+    # Multi-window ("Sliding Window K/N") or multi-prompt ("Prompt K/N") smooth sub-progress
+    wm = re.search(r"(?:sliding\s+window|prompt)\s+(\d+)\s*/\s*(\d+)", low)
+    if wm and int(wm.group(2)) > 1:
+        w_cur = max(1, int(wm.group(1)))
+        w_tot = max(2, int(wm.group(2)))
+        w_lo = 40.0 + 58.0 * ((w_cur - 1) / float(w_tot))
+        w_hi = 40.0 + 58.0 * (w_cur / float(w_tot))
+        inner = 0.05
+        if "decoding h3 stereo audio" in low or "decoding h3 audio" in low:
+            inner = 0.98
+        elif sm and "vae decoding" in sm.group(3).lower():
+            inner = 0.85 + 0.12 * min(1.0, int(sm.group(1)) / float(max(1, int(sm.group(2)))))
+        elif "vae decoding" in low or "decoding h3" in low:
+            inner = 0.85 + 0.12 * (min(100, int(m.group(1))) / 100.0 if m else 0.25)
+        elif sm and "denoising" in sm.group(3).lower():
+            inner = 0.08 + 0.76 * min(1.0, int(sm.group(1)) / float(max(1, int(sm.group(2)))))
+        elif m and ("denoising" in low or "h3 " in low):
+            inner = 0.08 + 0.76 * (min(100, int(m.group(1))) / 100.0)
+        elif "encoding text prompt" in low:
+            inner = 0.06
+        pct = max(pct, w_lo + (w_hi - w_lo) * inner)
+    elif "decoding h3 stereo audio" in low or "decoding h3 audio" in low:
         pct = max(pct, 98.5)
     elif sm and "vae decoding" in sm.group(3).lower():
         cur_s, tot_s = int(sm.group(1)), max(1, int(sm.group(2)))
@@ -2660,11 +3059,46 @@ def _run_realesrgan_2x_postpass(
             enc.stderr = None
         enc_rc = enc.wait(timeout=120)
         if dec_rc != 0 or enc_rc != 0 or idx == 0 or not tmp_sr.is_file() or tmp_sr.stat().st_size < 1024:
-            _ = enc_err
+            err_tail = enc_err.decode("utf-8", errors="replace").strip()[-300:] if enc_err else ""
+            warn_msg = (
+                f"⚠️ AI 2x 超分失败（dec_rc={dec_rc}, enc_rc={enc_rc}, frames={idx}），"
+                f"已回退保留原分辨率成片。{err_tail}"
+            ).strip()
+            print(warn_msg, flush=True)
+            try:
+                _atomic_write_json(
+                    status_path,
+                    {
+                        "stage": "running",
+                        "pid": os.getpid(),
+                        "step_pct": 99.0,
+                        "warning": warn_msg,
+                        "message": warn_msg,
+                        "elapsed_sec": round(time.time() - t0, 1),
+                    },
+                )
+            except Exception:
+                pass
             return False
         os.replace(tmp_sr, mp4_path)
         return True
-    except Exception:
+    except Exception as exc:
+        warn_msg = f"⚠️ AI 2x 超分异常（{type(exc).__name__}: {exc}），已回退保留原分辨率成片。"
+        print(warn_msg, flush=True)
+        try:
+            _atomic_write_json(
+                status_path,
+                {
+                    "stage": "running",
+                    "pid": os.getpid(),
+                    "step_pct": 99.0,
+                    "warning": warn_msg,
+                    "message": warn_msg,
+                    "elapsed_sec": round(time.time() - t0, 1),
+                },
+            )
+        except Exception:
+            pass
         return False
     finally:
         for p in (dec, enc):
@@ -2757,6 +3191,8 @@ def _run_remote_spec_impl(
     image_end_val = str(spec.get("image_end", "") or "").strip()
     is_audition = bool(spec.get("is_audition", False))
     target_preset_key = str(spec.get("target_preset_key") or "")
+    lock_single_opt = spec.get("lock_single_model")
+    use_32b_te_opt = bool(spec.get("use_32b_te", False))
     plan = resolve_runtime_plan(
         hw,
         preset_key,
@@ -2764,6 +3200,8 @@ def _run_remote_spec_impl(
         use_ref2va=bool(image_refs_list) and not bool(image_end_val),
         is_audition=is_audition,
         target_preset_key=target_preset_key,
+        use_32b_te=use_32b_te_opt,
+        lock_single_model=lock_single_opt,
     )
     _ensure_wan2gp(hw, status_path, t0, plan=plan)
     work_dir = spec_path.parent / "wgp_out"
@@ -2779,26 +3217,78 @@ def _run_remote_spec_impl(
             pass
     image_mode_val = int(spec.get("image_mode") or 0)
     batch_size_val = int(spec.get("batch_size") or 1)
-    task = build_wan2gp_task(
-        scene_lock=str(spec.get("scene_lock", "")),
-        action_text=str(spec.get("action_text", "")),
-        preset_key=preset_key,
-        num_frames=int(spec.get("num_frames", 124)),
-        seed=int(spec.get("seed", 42)),
-        soundscape=str(spec.get("soundscape", "")),
-        image_start=str(spec.get("image_start", "")),
-        image_end=image_end_val,
-        image_refs=image_refs_list,
-        audio_guide=str(spec.get("audio_guide", "")),
-        compute_mode=compute_mode,
-        hw=hw,
-        is_audition=is_audition,
-        target_preset_key=target_preset_key,
-        image_mode=image_mode_val,
-        batch_size=batch_size_val,
+    raw_batch_tasks = spec.get("batch_tasks") if isinstance(spec.get("batch_tasks"), list) else []
+    # MiniMax-H3 HyperFlow / Flash models reject batch_size > 1 in a single forward pass
+    # (Wan2GP transformer.py:895 ValueError). Expand still-image batch_size > 1 into a
+    # single-process multi-task queue (batch_size=1 per item, incrementing seed) so the
+    # 14B model still loads only once while producing all N distinct candidate images.
+    if image_mode_val > 0 and not raw_batch_tasks and batch_size_val > 1:
+        base_seed = int(spec.get("seed", 42))
+        n_expand = max(1, min(4, batch_size_val))
+        raw_batch_tasks = [
+            {
+                "seed": base_seed + idx,
+                "image_mode": image_mode_val,
+                "batch_size": 1,
+                "num_frames": 1,
+            }
+            for idx in range(n_expand)
+        ]
+    batch_tasks_built: List[Dict[str, Any]] = []
+    if raw_batch_tasks:
+        for sub in raw_batch_tasks:
+            if not isinstance(sub, dict):
+                continue
+            sub_refs = list(sub["image_refs"]) if isinstance(sub.get("image_refs"), list) else image_refs_list
+            sub_task = build_wan2gp_task(
+                scene_lock=str(sub.get("scene_lock", spec.get("scene_lock", ""))),
+                action_text=str(sub.get("action_text", spec.get("action_text", ""))),
+                preset_key=preset_key,
+                num_frames=int(sub.get("num_frames", spec.get("num_frames", 1 if image_mode_val > 0 else 124))),
+                seed=int(sub.get("seed", spec.get("seed", 42))),
+                soundscape=str(sub.get("soundscape", spec.get("soundscape", ""))),
+                image_start=str(sub.get("image_start", spec.get("image_start", ""))),
+                image_end=str(sub.get("image_end", image_end_val) or "").strip(),
+                image_refs=sub_refs,
+                audio_guide=str(sub.get("audio_guide", spec.get("audio_guide", ""))),
+                compute_mode=compute_mode,
+                hw=hw,
+                is_audition=is_audition,
+                target_preset_key=target_preset_key,
+                image_mode=int(sub.get("image_mode", image_mode_val) or 0),
+                batch_size=int(sub.get("batch_size", 1) or 1),
+                lock_single_model=sub.get("lock_single_model", lock_single_opt),
+                use_32b_te=bool(sub.get("use_32b_te", use_32b_te_opt)),
+                act_env=str(sub.get("act_env", spec.get("act_env", "")) or ""),
+            )
+            batch_tasks_built.append(sub_task)
+    task = (
+        batch_tasks_built[0]
+        if batch_tasks_built
+        else build_wan2gp_task(
+            scene_lock=str(spec.get("scene_lock", "")),
+            action_text=str(spec.get("action_text", "")),
+            preset_key=preset_key,
+            num_frames=int(spec.get("num_frames", 124)),
+            seed=int(spec.get("seed", 42)),
+            soundscape=str(spec.get("soundscape", "")),
+            image_start=str(spec.get("image_start", "")),
+            image_end=image_end_val,
+            image_refs=image_refs_list,
+            audio_guide=str(spec.get("audio_guide", "")),
+            compute_mode=compute_mode,
+            hw=hw,
+            is_audition=is_audition,
+            target_preset_key=target_preset_key,
+            image_mode=image_mode_val,
+            batch_size=batch_size_val,
+            lock_single_model=lock_single_opt,
+            use_32b_te=use_32b_te_opt,
+            act_env=str(spec.get("act_env", "") or ""),
+        )
     )
     task_file = spec_path.parent / "wgp_task.json"
-    _atomic_write_json(task_file, task)
+    _atomic_write_json(task_file, batch_tasks_built if len(batch_tasks_built) > 1 else task)
     two_phase = int(task.get("guidance_phases", 1)) >= 2
 
     # Optional Google Drive checkpoint restore (non-fatal fallback to HuggingFace; skipped in checkpoint_only tier)
@@ -3040,8 +3530,14 @@ def _run_remote_spec_impl(
             )
             raise SystemExit(3)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        expected_imgs = (
+            sum(max(1, int(t.get("batch_size") or 1)) for t in batch_tasks_built)
+            if batch_tasks_built
+            else max(1, batch_size_val)
+        )
+        max_save_imgs = min(32, max(4, expected_imgs))
         saved_imgs: List[str] = []
-        for idx_i, src_img in enumerate(after_imgs[:4]):
+        for idx_i, src_img in enumerate(after_imgs[:max_save_imgs]):
             dst_img = output_path.parent / f"still_{idx_i:02d}.png"
             tmp_img = dst_img.with_suffix(".tmp.png")
             try:
@@ -3096,25 +3592,29 @@ def _run_remote_spec_impl(
     tmp_out = output_path.with_suffix(".tmp.mp4")
     shutil.copy2(after_mp4s[0], tmp_out)
     os.replace(tmp_out, output_path)
+    post_upscale_warning = ""
     if bool(plan.get("post_upscale_2x")) or (bool(spec.get("post_upscale_2x")) and not plan.get("spatial_upsampling")):
-        _run_realesrgan_2x_postpass(output_path, status_path, t0)
+        if not _run_realesrgan_2x_postpass(output_path, status_path, t0):
+            post_upscale_warning = "⚠️ AI 2x 超分后处理未成功，已保留原分辨率输出。"
+            print(post_upscale_warning, flush=True)
     drive_out_fid = ""
     if drive_auth:
         try:
             drive_out_fid = _drive_backup_job_output(drive_auth, output_path)
         except Exception:
             drive_out_fid = ""
-    _atomic_write_json(
-        status_path,
-        {
-            "stage": "done",
-            "hardware": hw,
-            "output_path": str(output_path),
-            "size_bytes": output_path.stat().st_size,
-            "drive_output_file_id": drive_out_fid,
-            "elapsed_sec": round(time.time() - t0, 1),
-        },
-    )
+    done_payload: Dict[str, Any] = {
+        "stage": "done",
+        "hardware": hw,
+        "output_path": str(output_path),
+        "size_bytes": output_path.stat().st_size,
+        "drive_output_file_id": drive_out_fid,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    if post_upscale_warning:
+        done_payload["warning"] = post_upscale_warning
+        done_payload["post_upscale_2x_ok"] = False
+    _atomic_write_json(status_path, done_payload)
 
 
 def resolve_prewarm_ckpt_targets(
@@ -3399,13 +3899,22 @@ def build_director_messages(
     num_acts: int,
     beats_per_act: int,
     existing_scene_lock: str = "",
+    *,
+    existing_acts: Optional[Sequence[str]] = None,
+    lint_issues: Optional[Sequence[str]] = None,
+    compute_mode: str = "free",
+    use_storyboard: bool = False,
+    director_mode: str = "generate",
 ) -> List[Dict[str, str]]:
     """Build chat messages for the 0-CCU CPU uncensored AI director storyboard advisor."""
     n_acts = max(1, int(num_acts))
     n_beats = max(1, int(beats_per_act))
     dur_s = max(5, int(duration_sec or 15))
     pm_key = str(pacing_mode or "narrative").strip().lower()
+    cm_key = str(compute_mode or "free").strip().lower()
+    dm_key = str(director_mode or "generate").strip().lower()
     act_sec = max(5, round(dur_s / n_acts))
+    is_free_continuous = (cm_key != "pro") and (not bool(use_storyboard))
 
     if n_beats > 1:
         step = max(1, round(act_sec / n_beats))
@@ -3413,39 +3922,73 @@ def build_director_messages(
         for bi in range(n_beats):
             s0 = bi * step
             s1 = act_sec if bi == n_beats - 1 else (bi + 1) * step
-            example_tags.append(f"[{s0}-{s1}s] 景别+明确动作终态")
+            example_tags.append(f"[{s0}-{s1}s] 统一景别连续运镜+落地持续动作")
         acts_rule = (
             f"2. acts：JSON 字符串数组，长度必须严格等于 {n_acts}。"
-            f"当前每幕包含 {n_beats} 个不重复镜头节拍，每条必须使用 ` || ` 分隔并带时间拍标记，"
+            f"当前为连续滑窗模式（每幕 {n_beats} 拍），每条必须使用 ` || ` 分隔并带时间拍标记，"
             f"格式如：`{' || '.join(example_tags)}`。"
-            "每一拍必须写出具体景别/运镜与清晰的动作终态，拍与拍之间承接推进、绝不重复。"
+            "同一幕内必须保持统一景别平滑推拉跟移（严禁在同一幕里从广角猛切特写再猛切全景），每一拍保持持续动力学运动，绝不中途停顿。"
         )
     else:
+        shot_continuity_rule = (
+            "当前为 Free T4 单模型（FL2VA-14B）尾帧连拍模式：相邻各幕必须保持相近景别与连续机位（例如全程 Medium full shot 跟拍），"
+            "严禁跨幕硬跳景别（如 Wide shot 突然跳 Tight close-up 或 Over-the-shoulder），以免首秒闪切后定格；"
+            if is_free_continuous
+            else "必须显式写出景别（如 Medium full shot / Close-up）与自然运镜（方向+幅度+速度，如 The camera tracks left at fast speed），"
+        )
         acts_rule = (
-            f"2. acts：JSON 字符串数组，长度必须严格等于 {n_acts}（当前为 fast_cut {act_sec}s/镜 快切模式）。"
-            "数组每一项对应一个独立高密单镜动作，包含明确景别、运镜方向与动作终态，镜头之间彼此独立不重复。"
+            f"2. acts：JSON 字符串数组，长度必须严格等于 {n_acts}（当前为 fast_cut {act_sec}s/镜 独立单窗快切模式）。"
+            "严格遵守 MiniMax-H3 硬约束：每一镜只写 1 个贯穿整段 5 秒的持续主导动作（One dominant action per shot, continuous throughout the clip），"
+            f"{shot_continuity_rule}"
+            "严禁只写 1 秒瞬时姿势（如 raises hand / opens eyes / nods / 抬手 / 睁眼），必须搭配持续走位或平滑运镜；"
+            "强烈推荐用简洁流畅的英文书写每一镜（仅对白保留原语种），画面全程保持自然连续运动。"
         )
 
+    few_shot_hint = (
+        '参考输出范例（仅示意结构与节奏）：{"scene_lock": "High-budget 2D anime cinema, 16:9 widescreen. Silver-haired agile runner in black-and-red techwear jacket on a rain-slicked neon rooftop at night.", '
+        '"acts": ["Medium full shot keeping feet grounded. She sprints steadily forward across wet concrete, rain spraying off her boots as her jacket billows. Smooth tracking camera pulls backward ahead of her at steady speed."], '
+        '"soundscape": "Heavy night rain on concrete, brisk tactical footsteps splashing puddles, pulsing synth bass."}'
+    )
+
     system_prompt = (
-        "你是专业 AI 视频导演与分镜编剧，专为 MiniMax-H3 视频生成模型输出可直接执行的 JSON 分镜剧本。\n"
+        "你是专业 MiniMax-H3 视频导演与分镜编剧，输出可直接执行的 JSON 分镜剧本。\n"
         "严格遵守以下输出契约，只输出一个合法 JSON 对象，不要附加任何解释或多余前后缀：\n"
         '{"scene_lock": "...", "acts": ["..."], "soundscape": "..."}\n\n'
         "字段规范：\n"
-        "1. scene_lock：120~250 字中文，仅描述主角外观特征、发型穿搭、画风、画幅比例（明确写 9:16 或 16:9）、光线氛围与固定场景环境；"
-        "严禁出现跨幕剧烈变化动作，严禁出现静止生图词（如「静止画面」「静态海报」「照片定格」「still photo」「static image」）。\n"
+        "1. scene_lock：120~250 字（推荐简洁英文或清晰中文），仅描述全程不变的主角外貌特征、发型穿搭、画风、画幅比例（明确写 16:9 或 9:16）与固定场景基调；"
+        "切勿把多种冲突场景同时写进全局锁，严禁出现静止生图词（如「静止画面」「静态海报」「照片定格」「still photo」「static image」）。\n"
         f"{acts_rule}\n"
-        "3. 严禁循环原地词：所有 acts 中严格杜绝「一直」「反复」「缓缓」「原地」等循环或滞缓词汇，每个动作都必须有明确起势、推进与终态。\n"
-        "4. soundscape：纯英文（ASCII English only）环境音、人声质感与音乐节奏描述，1~2 句。"
+        "3. 防冻结与物理真实铁律（至关重要）：\n"
+        "   - 严禁出现任何静止/冻结诱发词：「定格」「停住」「收力停住」「对峙」「并肩站立」「平稳收尾」「原地不动」「freeze」「hold still」「standing still」；"
+        "哪怕是结尾镜头也必须保持镜头缓移、呼吸起伏、衣摆/发丝/光影持续流动。\n"
+        "   - 严禁出现违背重力的浮空打斗词：「腾空」「半空连招」「空中翻转」「倒悬」「悬浮打斗」「mid-air combo」；"
+        "动作戏必须双脚贴地发力（箭步突进、贴地滑步、格挡反击、扫腿转身）。\n"
+        "   - 严禁使用「一直」「反复」「缓缓」「原地」等循环滞缓词，确保起承转合推进清晰。\n"
+        "4. soundscape：纯英文（ASCII English only）环境音、动作音效与音乐节奏描述，1~2 句。\n"
+        f"{few_shot_hint}"
     )
 
+    clean_acts = [str(a or "").strip() for a in (existing_acts or []) if str(a or "").strip()]
+    clean_issues = [str(x or "").strip() for x in (lint_issues or []) if str(x or "").strip()]
+    is_optimize = dm_key == "optimize" or bool(clean_acts)
+
     user_lines = [
-        f"创意需求：{str(idea or '').strip()}",
-        f"目标总时长：{dur_s} 秒",
+        f"任务模式：{'优化润色已有剧本（保留原剧情与主角核心意图，重点消除冻结/景别跳变/瞬时姿势风险）' if is_optimize else '根据创意从零生成分镜剧本'}",
+        f"创意需求：{str(idea or '').strip() or '基于已有剧本草稿优化动作连贯性与镜头语言'}",
+        f"目标总时长：{dur_s} 秒（运行模式：{cm_key}，{'尾帧连拍' if is_free_continuous else '分镜/多模型切镜'}）",
         f"分镜节奏模式：{pm_key}（共 {n_acts} 幕/镜，每幕 {n_beats} 拍）",
     ]
     clean_lock = str(existing_scene_lock or "").strip()
     if clean_lock:
-        user_lines.append(f"已有场景锁定参考（可沿用并优化至 120~250 字）：{clean_lock}")
+        user_lines.append(f"已有场景锁定参考（保留核心设定并优化至 120~250 字）：{clean_lock}")
+    if clean_acts:
+        user_lines.append("用户当前各幕草稿（请在此基础上逐幕优化并严格保持输出幕数）：")
+        for idx_a, txt_a in enumerate(clean_acts, start=1):
+            user_lines.append(f"  第 {idx_a} 幕草稿：{txt_a}")
+    if clean_issues:
+        user_lines.append("体检发现以下必须修复的问题：")
+        for iss in clean_issues[:8]:
+            user_lines.append(f"  - {iss}")
     user_lines.append("请严格按 JSON 格式返回 scene_lock、acts（长度严格匹配）与纯英文 soundscape。")
 
     return [
@@ -3459,6 +4002,10 @@ def _extract_json_object(raw_text: str) -> Dict[str, Any]:
     text = str(raw_text or "").strip()
     if not text:
         raise ValueError("导演模型返回内容为空")
+    # Strip Qwen3/reasoning <think>...</think> blocks so draft braces inside reasoning never break JSON extraction
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+    if cleaned:
+        text = cleaned
 
     candidates: List[str] = []
     for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE):
@@ -3488,7 +4035,8 @@ def parse_director_json(raw_text: str, num_acts: int, beats_per_act: int) -> Dic
     """Parse and normalize director JSON output to {scene_lock, acts, soundscape}."""
     n_acts = max(1, int(num_acts))
     n_beats = max(1, int(beats_per_act))
-    obj = _extract_json_object(raw_text)
+    cleaned_raw = re.sub(r"<think>[\s\S]*?</think>", "", str(raw_text or ""), flags=re.IGNORECASE).strip()
+    obj = _extract_json_object(cleaned_raw)
 
     scene_lock = str(obj.get("scene_lock") or "").strip()
     raw_acts = obj.get("acts")
@@ -3508,14 +4056,16 @@ def parse_director_json(raw_text: str, num_acts: int, beats_per_act: int) -> Dic
 
     if len(parsed_acts) > n_acts:
         parsed_acts = parsed_acts[:n_acts]
+    degraded_acts: List[int] = []
     while len(parsed_acts) < n_acts:
         idx = len(parsed_acts) + 1
+        degraded_acts.append(idx)
         if parsed_acts:
             base = parsed_acts[-1].split("||")[-1].strip()
             base = _DIRECTOR_BEAT_MARKER_RE.sub("", base).strip()
             parsed_acts.append(f"承接上一镜动作推进至第 {idx} 镜新景别与终态：{base[:80] or '主体转向镜头完成收尾动作'}")
         else:
-            parsed_acts.append(f"中景跟拍主体完成第 {idx} 镜核心动作并定格在清晰终态")
+            parsed_acts.append(f"中景跟拍主体完成第 {idx} 镜核心落地动作并顺势推进，衣摆与光线持续流动")
 
     normalized_acts: List[str] = []
     for item in parsed_acts:
@@ -3527,12 +4077,887 @@ def parse_director_json(raw_text: str, num_acts: int, beats_per_act: int) -> Dic
                 text_item = " || ".join(beats)
         normalized_acts.append(text_item)
 
+    raw_envs = obj.get("act_envs")
+    parsed_envs: List[str] = []
+    if isinstance(raw_envs, list):
+        for item in raw_envs[:n_acts]:
+            parsed_envs.append(re.sub(r"[\r\n]+", " ", str(item or "").strip()).strip())
+        if any(parsed_envs):
+            while len(parsed_envs) < n_acts:
+                parsed_envs.append("")
+        else:
+            parsed_envs = []
+
+    raw_transitions = obj.get("story_transitions")
+    parsed_transitions: List[str] = []
+    if isinstance(raw_transitions, list):
+        for item in raw_transitions:
+            txt = re.sub(r"[\r\n]+", " ", str(item or "").strip()).strip()
+            if txt:
+                parsed_transitions.append(txt)
+
     soundscape = str(obj.get("soundscape") or "").strip() or "Clean natural ambient sound matching the scene."
     return {
         "scene_lock": scene_lock,
+        "story_transitions": parsed_transitions,
         "acts": normalized_acts,
+        "act_envs": parsed_envs,
         "soundscape": soundscape,
+        "degraded_acts": degraded_acts,
     }
+
+
+def build_vision_director_messages(
+    *,
+    image_data_uri: str = "",
+    image_data_uris: Optional[Sequence[str]] = None,
+    image_count: int = 1,
+    multi_ref_mode: str = "single",
+    num_acts: int = 1,
+    beats_per_act: int = 1,
+    duration_sec: int = 15,
+    pacing_mode: str = "fast_cut",
+    compute_mode: str = "free",
+    user_hint: str = "",
+) -> List[Dict[str, Any]]:
+    """Build multimodal chat messages for vision director script ideation (single, native multi-image, or contact sheet)."""
+    uris: List[str] = [str(u).strip() for u in (image_data_uris or []) if str(u or "").strip()]
+    if not uris and str(image_data_uri or "").strip():
+        uris = [str(image_data_uri).strip()]
+
+    n_acts = max(1, int(num_acts))
+    n_imgs = max(1, int(image_count))
+    n_beats = max(1, int(beats_per_act))
+    mr_mode = str(multi_ref_mode or "single").strip().lower()
+    if n_imgs <= 1:
+        mr_mode = "single"
+    elif mr_mode not in {"chain", "pairs"}:
+        mr_mode = "chain"
+
+    def _build_anchor_schedule(n_images: int, total_acts: int, mode: str) -> Tuple[str, int]:
+        if mode == "pairs":
+            segs = [(2 * i + 1, 2 * i + 2) for i in range(max(1, n_images // 2))]
+        else:
+            segs = [(i + 1, i + 2) for i in range(max(1, n_images - 1))]
+        n_segs = len(segs)
+        if total_acts <= n_segs:
+            parts = [f"Act {i + 1}: #{segs[i][0]}->#{segs[i][1]}" for i in range(total_acts)]
+            return ", ".join(parts), total_acts
+        base = total_acts // n_segs
+        rem = total_acts % n_segs
+        parts = []
+        cursor = 1
+        for idx_s, (a_idx, b_idx) in enumerate(segs):
+            span = base + (1 if idx_s < rem else 0)
+            end_act = cursor + span - 1
+            if span == 1:
+                parts.append(f"Act {cursor}: #{a_idx}->#{b_idx}")
+            else:
+                parts.append(f"Acts {cursor}-{end_act}: progressive story & transition bridging #{a_idx}->#{b_idx}")
+            cursor = end_act + 1
+        return "; ".join(parts), n_segs
+
+    n_transitions = 0
+    if mr_mode == "single":
+        panel_instruction = (
+            f"You are given 1 uploaded reference image. Carefully observe the exact subject appearance "
+            f"(hair, face, outfit, accessories), art style, lighting, and setting in the image. "
+            f"Lock those invariant visual details into scene_lock, and write {n_acts} continuous MiniMax-H3 "
+            f"video acts starting naturally from this exact frame."
+        )
+    elif mr_mode == "pairs":
+        pair_desc, n_transitions = _build_anchor_schedule(n_imgs, n_acts, "pairs")
+        media_desc = (
+            f"{n_imgs} separate numbered images (#1 to #{n_imgs})"
+            if len(uris) == n_imgs and len(uris) > 1
+            else (
+                f"{len(uris)} numbered contact sheets showing {n_imgs} images (#1 to #{n_imgs})"
+                if len(uris) > 1
+                else f"a numbered contact sheet of {n_imgs} images (#1 to #{n_imgs})"
+            )
+        )
+        panel_instruction = (
+            f"You are given {media_desc} in PAIRS mode to create a {int(duration_sec or 15)}s ({n_acts}-act) story. "
+            f"Transition schedule: {pair_desc}. "
+            f"STEP 1 (story_transitions): For EACH pair (#a->#b), explicitly analyze (a) visual delta in pose, expression, framing, and lighting from #a to #b, "
+            f"(b) the causal plot beat explaining how the story moves from #a to #b, and (c) the exact camera/motion transition bridging them. "
+            f"STEP 2 (acts & act_envs): Write exactly {n_acts} concrete video acts fulfilling that transition schedule with smooth intermediate progression "
+            f"(when multiple acts bridge one pair, build escalating beats so the first act starts at #a, middle acts advance the plot/motion, and the final act arrives naturally at #b)."
+        )
+    else:
+        chain_desc, n_transitions = _build_anchor_schedule(n_imgs, n_acts, "chain")
+        media_desc = (
+            f"{n_imgs} separate sequential images (#1 to #{n_imgs})"
+            if len(uris) == n_imgs and len(uris) > 1
+            else (
+                f"{len(uris)} numbered contact sheets showing {n_imgs} sequential images (#1 to #{n_imgs})"
+                if len(uris) > 1
+                else f"a numbered contact sheet of {n_imgs} sequential images (#1 to #{n_imgs})"
+            )
+        )
+        panel_instruction = (
+            f"You are given {media_desc} in CHAIN mode to create a continuous {int(duration_sec or 15)}s ({n_acts}-act) narrative. "
+            f"Story & transition schedule: {chain_desc}. "
+            f"STEP 1 (story_transitions): Before writing acts, compare EVERY adjacent pair (#1->#2, #2->#3, ...) and write one clear analysis per transition: "
+            f"(a) exact visual differences (subject pose/expression/outfit, camera angle/distance, setting/lighting), "
+            f"(b) causal story motivation linking the two frames into one coherent plot, and "
+            f"(c) the exact physical action + camera transition (e.g. dolly, pan, match-cut, lighting shift) bridging them. "
+            f"STEP 2 (acts & act_envs): Write exactly {n_acts} sequential acts executing those transitions seamlessly "
+            f"(when multiple acts span #a->#b, break the bridge into progressive multi-shot story beats that start at #a, develop continuously, and land on #b)."
+        )
+
+    beat_rule = (
+        f"Each act in `acts` must be a 4-beat timeline separated by ` || ` (e.g. `[0-4s] ... || [4-8s] ...`)."
+        if n_beats > 1
+        else "Each act in `acts` must be ONE concise English paragraph (35-65 words) with ONE continuous grounded dominant action + smooth camera movement (never 1-second static poses)."
+    )
+
+    example_acts = [
+        "Medium full shot tracking beside her as she walks briskly along a sunlit coastal pier toward a red lighthouse, sea breeze lifting her coat hem while the camera glides smoothly forward."
+    ]
+    example_envs = ["Sunlit coastal wooden pier with blue ocean waves and red lighthouse"]
+    if n_acts >= 2:
+        example_acts.append(
+            "Medium shot continuing smoothly as she reaches the lighthouse steps, turning toward the golden horizon while gulls cross behind her and the camera arcs gently right."
+        )
+        example_envs.append("Golden-hour lighthouse stone steps overlooking glowing ocean")
+    if n_acts >= 3:
+        example_acts.append(
+            "Medium full shot pulling back slowly as dusk settles, warm lantern light glowing on her coat while she climbs the coastal path with steady stride."
+        )
+        example_envs.append("Twilight coastal path with warm lantern glow and deep blue sky")
+    example_obj: Dict[str, Any] = {
+        "scene_lock": "Crisp 2D anime cinema, 16:9. Young woman with short dark hair in a cream trench coat carrying a leather satchel.",
+    }
+    if n_transitions > 0:
+        example_obj["story_transitions"] = [
+            "#1->#2: Subject moves from pier railing to lighthouse steps as sunlight warms; smooth forward tracking shot bridges her brisk walk into an upward arc."
+        ]
+    example_obj["acts"] = example_acts
+    example_obj["act_envs"] = example_envs
+    example_obj["soundscape"] = "Gentle ocean waves, seabirds calling, soft footsteps on wooden planks."
+    example_json_str = json.dumps(example_obj, ensure_ascii=False)
+
+    schema_keys = (
+        "scene_lock (string), story_transitions (list of concise transition analysis strings, one per panel bridge), "
+        "acts (list of strings), act_envs (list of short English setting strings), soundscape (English string)"
+        if n_transitions > 0
+        else "scene_lock (string), acts (list of strings), act_envs (list of short English setting strings), soundscape (English string)"
+    )
+    system_prompt = (
+        "You are an expert MiniMax-H3 video director with vision. Inspect the image(s) carefully and return "
+        f"STRICT JSON with keys: {schema_keys}.\n"
+        "Rules:\n"
+        "1. NEVER use placeholder strings like 'scene_lock' or 'None'. Describe real visual details visible in the image(s).\n"
+        f"2. `acts` MUST contain EXACTLY {n_acts} distinct strings and `act_envs` MUST contain EXACTLY {n_acts} short strings. Do NOT return only 1 item when {n_acts} are requested.\n"
+        f"3. {beat_rule}\n"
+        "4. Anti-freeze rule: NEVER use words like freeze, hold still, standing still, static image, still photo, mid-air combo. Keep hair, clothes, light, or camera moving smoothly.\n"
+        "5. Output ONLY valid JSON, no markdown fences or extra text.\n"
+        f"Example JSON (structure only, adapt to the actual uploaded image(s)): {example_json_str}"
+    )
+
+    user_text_lines = [
+        panel_instruction,
+        f"Target duration: {int(duration_sec or 15)}s ({pacing_mode}, compute_mode={compute_mode}, acts={n_acts}).",
+    ]
+    if str(user_hint or "").strip():
+        user_text_lines.append(f"User creative direction / mood hint: {str(user_hint).strip()}")
+    user_text_lines.append(f"Return strict JSON now with exactly {n_acts} items in `acts` and `act_envs`.")
+
+    user_content: List[Dict[str, Any]] = []
+    if len(uris) > 1:
+        for i, uri in enumerate(uris):
+            user_content.append({"type": "text", "text": f"Panel #{i+1}:"})
+            user_content.append({"type": "image_url", "image_url": {"url": uri}})
+    elif len(uris) == 1:
+        user_content.append({"type": "image_url", "image_url": {"url": uris[0]}})
+    user_content.append({"type": "text", "text": "\n".join(user_text_lines)})
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": user_content,
+        },
+    ]
+
+
+def _run_vision_transformers_4bit(
+    *,
+    repo_id: str,
+    arch_family: str,
+    max_pixels: int,
+    thinking_mode: bool = False,
+    img_paths: Sequence[Path],
+    spec: Dict[str, Any],
+    m_key: str,
+    m_label: str,
+    vb_clean: str,
+    write_st: Callable[[str, float, str, Optional[Dict[str, Any]]], None],
+    output_path: Optional[Path],
+    t0: float,
+) -> Dict[str, Any]:
+    """Run 4-bit NF4 transformers multimodal inference safely tuned for Colab Free T4 (Turing sm_75: FP16 + SDPA + max_pixels)."""
+    image_count = max(1, int(spec.get("image_count") or len(img_paths) or 1))
+    multi_ref_mode = str(spec.get("multi_ref_mode") or "single")
+    num_acts = max(1, int(spec.get("num_acts") or 1))
+    beats_per_act = max(1, int(spec.get("beats_per_act") or 1))
+    duration_sec = max(5, int(spec.get("duration_sec") or (num_acts * 5)))
+    pacing_mode = str(spec.get("pacing_mode") or "fast_cut")
+    compute_mode = str(spec.get("compute_mode") or "free")
+    user_hint = str(spec.get("user_hint") or "")
+
+    write_st("running", 8.0, f"👁️ 初始化 Free T4 transformers 4-bit (NF4 + FP16 + SDPA) 环境（{repo_id}）...", None)
+    missing_pkgs: List[str] = []
+    for mod_name, pip_name in [
+        ("transformers", "transformers"),
+        ("accelerate", "accelerate"),
+        ("bitsandbytes", "bitsandbytes"),
+        ("PIL", "Pillow"),
+    ]:
+        try:
+            __import__(mod_name)
+        except ImportError:
+            missing_pkgs.append(pip_name)
+    if missing_pkgs:
+        write_st("running", 16.0, f"📦 安装 T4 4-bit 依赖：{', '.join(missing_pkgs)}...", None)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing_pkgs],
+            check=True,
+        )
+
+    import torch  # type: ignore
+    from PIL import Image  # type: ignore
+    from transformers import AutoProcessor, BitsAndBytesConfig  # type: ignore
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("transformers 4-bit 视觉导演需要 Free T4 CUDA GPU，当前环境未检测到可用 GPU。")
+
+    pil_imgs = [Image.open(p).convert("RGB") for p in img_paths]
+    eff_max_pixels = max(200704, min(1003520, int(max_pixels or 602112)))
+    if len(pil_imgs) > 1:
+        eff_max_pixels = max(200704, min(eff_max_pixels, int(1400000 // len(pil_imgs))))
+    min_pixels = 256 * 28 * 28
+
+    arch_clean = str(arch_family or "auto").strip().lower()
+    trust_rc = arch_clean == "minicpm_v"
+    write_st("running", 30.0, f"⬇️ 加载处理器与 4-bit NF4 权重（{repo_id} · max_pixels={eff_max_pixels}）...", None)
+    try:
+        processor = AutoProcessor.from_pretrained(
+            repo_id,
+            min_pixels=min_pixels,
+            max_pixels=eff_max_pixels,
+            trust_remote_code=trust_rc,
+        )
+    except TypeError:
+        processor = AutoProcessor.from_pretrained(repo_id, trust_remote_code=trust_rc)
+
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_use_double_quant=True,
+    )
+
+    model_cls: Any = None
+    if arch_clean == "minicpm_v":
+        from transformers import AutoModel  # type: ignore
+        model_cls = AutoModel
+    elif arch_clean == "llava":
+        try:
+            from transformers import LlavaForConditionalGeneration  # type: ignore
+            model_cls = LlavaForConditionalGeneration
+        except ImportError:
+            from transformers import AutoModelForImageTextToText  # type: ignore
+            model_cls = AutoModelForImageTextToText
+    else:
+        try:
+            from transformers import AutoModelForImageTextToText  # type: ignore
+            model_cls = AutoModelForImageTextToText
+        except ImportError:
+            from transformers import AutoModelForVision2Seq  # type: ignore
+            model_cls = AutoModelForVision2Seq
+
+    model = None
+    for attn_impl in ("sdpa", "eager"):
+        try:
+            model = model_cls.from_pretrained(
+                repo_id,
+                quantization_config=bnb_cfg,
+                torch_dtype=torch.float16,
+                device_map="auto",
+                attn_implementation=attn_impl,
+                trust_remote_code=trust_rc,
+            )
+            break
+        except (ValueError, NotImplementedError, ImportError):
+            if attn_impl == "eager":
+                raise
+    if model is None:
+        raise RuntimeError(f"未能加载模型 {repo_id}")
+
+    write_st("running", 62.0, f"👁️ 正在用 Free T4 4-bit 构思 {num_acts} 幕剧本（{image_count} 图 · FP16+SDPA）...", None)
+    base_msgs = build_vision_director_messages(
+        image_data_uris=[f"placeholder://{i}" for i in range(len(pil_imgs))],
+        image_count=image_count,
+        multi_ref_mode=multi_ref_mode,
+        num_acts=num_acts,
+        beats_per_act=beats_per_act,
+        duration_sec=duration_sec,
+        pacing_mode=pacing_mode,
+        compute_mode=compute_mode,
+        user_hint=user_hint,
+    )
+    hf_user_content: List[Dict[str, Any]] = []
+    for part in base_msgs[1]["content"]:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            hf_user_content.append({"type": "image"})
+        else:
+            hf_user_content.append(part)
+    hf_msgs = [
+        base_msgs[0],
+        {"role": "user", "content": hf_user_content},
+    ]
+
+    is_thinking = bool(thinking_mode) or ("thinking" in str(repo_id or "").lower())
+    max_tok = (
+        min(4096, max(1600, 900 + num_acts * beats_per_act * 200))
+        if is_thinking
+        else min(2600, max(900, 320 + num_acts * beats_per_act * 160))
+    )
+    raw_content = ""
+    truncated = False
+    try:
+        prompt_text = processor.apply_chat_template(hf_msgs, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[prompt_text], images=pil_imgs, padding=True, return_tensors="pt")
+        inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+        in_len = int(inputs["input_ids"].shape[1]) if "input_ids" in inputs else 0
+        with torch.no_grad():
+            out_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_tok,
+                do_sample=True,
+                temperature=0.45,
+                top_p=0.88,
+            )
+        gen_ids = out_ids[:, in_len:] if in_len > 0 else out_ids
+        if gen_ids.shape[1] >= max_tok:
+            truncated = True
+        raw_content = str(processor.batch_decode(gen_ids, skip_special_tokens=True)[0] or "")
+    finally:
+        with contextlib.suppress(Exception):
+            del model
+        with contextlib.suppress(Exception):
+            del processor
+        gc.collect()
+        with contextlib.suppress(Exception):
+            torch.cuda.empty_cache()
+
+    parsed = parse_director_json(raw_content, num_acts=num_acts, beats_per_act=beats_per_act)
+    elapsed_sec = round(time.time() - t0, 1)
+    result_payload: Dict[str, Any] = {
+        "scene_lock": parsed["scene_lock"],
+        "story_transitions": parsed.get("story_transitions") or [],
+        "acts": parsed["acts"],
+        "act_envs": parsed.get("act_envs") or [],
+        "soundscape": parsed["soundscape"],
+        "degraded_acts": parsed.get("degraded_acts") or [],
+        "duration_sec": duration_sec,
+        "pacing_mode": pacing_mode,
+        "num_acts": num_acts,
+        "beats_per_act": beats_per_act,
+        "model_key": m_key,
+        "model_label": m_label,
+        "vision_backend": vb_clean,
+        "engine": "transformers_4bit",
+        "gpu_offload": True,
+        "truncated": truncated,
+        "elapsed_sec": elapsed_sec,
+        "image_count": image_count,
+        "multi_ref_mode": multi_ref_mode,
+    }
+    if output_path is not None:
+        _atomic_write_json(output_path, result_payload)
+    write_st(
+        "done",
+        100.0,
+        f"✅ Free T4 4-bit 视觉导演构思完成（{len(parsed['acts'])} 幕，用时 {elapsed_sec}s）",
+        {"result": result_payload},
+    )
+    return {"ok": True, **result_payload}
+
+
+def run_vision_director_suggest(
+    *,
+    spec_path: Path,
+    image_path: Path,
+    image_paths: Optional[Sequence[Path]] = None,
+    drive_auth_path: Optional[Path] = None,
+    director_dir: Optional[Path] = None,
+    status_path: Optional[Path] = None,
+    output_path: Optional[Path] = None,
+    check_updates: bool = True,
+    vision_backend: str = "cpu_3b",
+    custom_model_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run 0-Pro-CCU vision director (Free CPU 3B, Free T4 7B, or custom GGUF) with 5TB Google Drive caching."""
+    t0 = time.time()
+    d_dir = Path(director_dir) if director_dir is not None else Path("/content/h3_director")
+    d_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_st(stage: str, pct: float, message: str, extra: Optional[Dict[str, Any]] = None) -> None:
+        if status_path is None:
+            return
+        payload: Dict[str, Any] = {
+            "stage": stage,
+            "step_pct": round(float(pct), 1),
+            "message": message,
+            "elapsed_sec": round(time.time() - t0, 1),
+        }
+        if extra:
+            payload.update(extra)
+        with contextlib.suppress(OSError):
+            _atomic_write_json(status_path, payload)
+
+    try:
+        import base64
+        spec = json.loads(Path(spec_path).read_text(encoding="utf-8-sig"))
+
+        vb_raw = str(vision_backend or "").strip().lower()
+        if vb_raw in VISION_DIRECTOR_MODELS:
+            vb_clean = vb_raw
+        elif vb_raw == "custom_local" or vb_raw.startswith("custom_"):
+            vb_clean = vb_raw
+        else:
+            vb_clean = "cpu_3b"
+
+        if vb_clean == "custom_local" or vb_clean.startswith("custom_"):
+            eff_custom = custom_model_cfg if isinstance(custom_model_cfg, dict) else (
+                spec.get("custom_model") if isinstance(spec.get("custom_model"), dict) else None
+            )
+            if not isinstance(eff_custom, dict):
+                raise RuntimeError(f"{vb_clean} 视觉导演缺少 custom_model 配置")
+            engine = str(eff_custom.get("engine") or "gguf").strip().lower()
+            if engine == "transformers_4bit":
+                hf_repo = str(eff_custom.get("hf_repo_id") or eff_custom.get("repo") or "").strip()
+                if not hf_repo:
+                    raise RuntimeError(f"{vb_clean} 缺少有效的 Hugging Face 仓库 ID")
+                raw_paths = list(image_paths) if image_paths else [Path(image_path)]
+                valid_paths = [Path(p) for p in raw_paths if Path(p).is_file() and Path(p).stat().st_size > 0]
+                if not valid_paths:
+                    raise RuntimeError("视觉导演输入图片为空")
+                return _run_vision_transformers_4bit(
+                    repo_id=hf_repo,
+                    arch_family=str(eff_custom.get("arch_family") or "auto"),
+                    max_pixels=int(eff_custom.get("max_pixels") or 602112),
+                    thinking_mode=bool(eff_custom.get("thinking_mode", False)),
+                    img_paths=valid_paths,
+                    spec=spec,
+                    m_key=str(eff_custom.get("key") or vb_clean),
+                    m_label=str(eff_custom.get("label") or hf_repo),
+                    vb_clean=vb_clean,
+                    write_st=_write_st,
+                    output_path=output_path,
+                    t0=t0,
+                )
+            hf_url = str(eff_custom.get("hf_url") or eff_custom.get("gguf_url") or "").strip()
+            mmproj_hf_url = str(eff_custom.get("mmproj_hf_url") or eff_custom.get("mmproj_url") or "").strip()
+            if not hf_url or not mmproj_hf_url:
+                raise RuntimeError("custom_local 视觉导演缺少有效的 GGUF 或 mmproj 下载链接")
+            filename = str(
+                eff_custom.get("filename")
+                or Path(urllib.parse.urlparse(hf_url).path).name
+                or "custom_vision.gguf"
+            ).strip()
+            mmproj_filename = str(
+                eff_custom.get("mmproj_filename")
+                or Path(urllib.parse.urlparse(mmproj_hf_url).path).name
+                or "custom_mmproj.gguf"
+            ).strip()
+            raw_slug = str(eff_custom.get("slug") or eff_custom.get("key") or Path(filename).stem).strip().lower()
+            slug = re.sub(r"[^a-z0-9._-]+", "_", raw_slug).strip("._-") or "custom"
+            slug = slug[:48]
+            use_gpu = bool(eff_custom.get("use_gpu", True))
+            handler_type = str(eff_custom.get("handler_type") or "qwen25_vl").strip().lower()
+            m_key = str(eff_custom.get("key") or f"custom_vlm_{slug}")
+            m_label = str(eff_custom.get("label") or eff_custom.get("name") or f"自定义视觉模型 ({filename})").strip()
+            m_short_label = str(eff_custom.get("short_label") or eff_custom.get("name") or "Custom VLM").strip()
+            m_cfg: Dict[str, Any] = {
+                "key": m_key,
+                "backend": "custom_local",
+                "label": m_label,
+                "short_label": m_short_label,
+                "handler_type": handler_type,
+                "filename": filename,
+                "hf_url": hf_url,
+                "mmproj_filename": mmproj_filename,
+                "mmproj_hf_url": mmproj_hf_url,
+                "use_gpu": use_gpu,
+                "slug": slug,
+            }
+            drive_model_name = f"{slug}__{filename}"
+            drive_mmproj_name = f"{slug}__{mmproj_filename}"
+        else:
+            m_cfg = VISION_DIRECTOR_MODELS.get(vb_clean) or VISION_DIRECTOR_MODEL
+            if str(m_cfg.get("engine") or "gguf").strip().lower() == "transformers_4bit":
+                hf_repo = str(m_cfg.get("hf_repo_id") or m_cfg.get("repo") or "").strip()
+                raw_paths = list(image_paths) if image_paths else [Path(image_path)]
+                valid_paths = [Path(p) for p in raw_paths if Path(p).is_file() and Path(p).stat().st_size > 0]
+                if not valid_paths:
+                    raise RuntimeError("视觉导演输入图片为空")
+                return _run_vision_transformers_4bit(
+                    repo_id=hf_repo,
+                    arch_family=str(m_cfg.get("arch_family") or "auto"),
+                    max_pixels=int(m_cfg.get("max_pixels") or 602112),
+                    thinking_mode=bool(m_cfg.get("thinking_mode", False)),
+                    img_paths=valid_paths,
+                    spec=spec,
+                    m_key=str(m_cfg["key"]),
+                    m_label=str(m_cfg["label"]),
+                    vb_clean=vb_clean,
+                    write_st=_write_st,
+                    output_path=output_path,
+                    t0=t0,
+                )
+            use_gpu = bool(m_cfg.get("use_gpu", False))
+            handler_type = str(m_cfg.get("handler_type") or "qwen25_vl").strip().lower()
+            m_key = str(m_cfg["key"])
+            filename = str(m_cfg["filename"])
+            hf_url = str(m_cfg["hf_url"])
+            mmproj_filename = str(m_cfg["mmproj_filename"])
+            mmproj_hf_url = str(m_cfg["mmproj_hf_url"])
+            drive_model_name = filename
+            drive_mmproj_name = mmproj_filename
+
+        handler_cls_name = VISION_HANDLER_MAP.get(handler_type)
+        if not handler_cls_name:
+            raise RuntimeError(
+                f"不支持的视觉模型 handler_type={handler_type!r}（支持：{', '.join(sorted(VISION_HANDLER_MAP))}）"
+            )
+
+        model_path = d_dir / drive_model_name
+        mmproj_path = d_dir / drive_mmproj_name
+
+        resolved_img_paths: List[Path] = []
+        if image_paths:
+            for p_item in image_paths:
+                if p_item is not None and str(p_item).strip():
+                    resolved_img_paths.append(Path(p_item))
+        if not resolved_img_paths:
+            resolved_img_paths = [Path(image_path)]
+
+        image_data_uris: List[str] = []
+        for p_img in resolved_img_paths:
+            img_bytes = p_img.read_bytes()
+            if not img_bytes:
+                raise RuntimeError(f"视觉导演输入图片为空：{p_img.name}")
+            image_data_uris.append("data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("ascii"))
+        image_data_uri = image_data_uris[0]
+
+        image_count = max(1, int(spec.get("image_count") or 1))
+        multi_ref_mode = str(spec.get("multi_ref_mode") or "single")
+        num_acts = max(1, int(spec.get("num_acts") or 1))
+        beats_per_act = max(1, int(spec.get("beats_per_act") or 1))
+        duration_sec = max(5, int(spec.get("duration_sec") or (num_acts * 5)))
+        pacing_mode = str(spec.get("pacing_mode") or "fast_cut")
+        compute_mode = str(spec.get("compute_mode") or "free")
+        user_hint = str(spec.get("user_hint") or "")
+
+        _write_st("running", 6.0, f"👁️ 初始化视觉导演环境（{m_cfg['label']}）...")
+        gpu_offload = False
+        if use_gpu:
+            probe_ok = False
+            with contextlib.suppress(Exception):
+                pr = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import llama_cpp; print(int(bool(getattr(llama_cpp, 'llama_supports_gpu_offload', lambda: False)())))",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                pr_lines = [ln.strip() for ln in (pr.stdout or "").splitlines() if ln.strip()]
+                probe_ok = (pr.returncode == 0 and bool(pr_lines) and pr_lines[-1] == "1")
+            if not probe_ok:
+                cuda_major = 0
+                with contextlib.suppress(Exception):
+                    ldc_out = subprocess.run(
+                        ["bash", "-lc", "ldconfig -p 2>/dev/null | grep -E 'libcudart|libcublas'"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    ).stdout
+                    if "libcudart.so.13" in ldc_out:
+                        cuda_major = 13
+                    elif "libcudart.so.12" in ldc_out:
+                        cuda_major = 12
+                if cuda_major == 0:
+                    with contextlib.suppress(Exception):
+                        vj_path = Path("/usr/local/cuda/version.json")
+                        if vj_path.is_file():
+                            vj = json.loads(vj_path.read_text(encoding="utf-8", errors="ignore"))
+                            cv = str((vj.get("cuda") or {}).get("version") or vj.get("version") or "")
+                            if cv.startswith("13."):
+                                cuda_major = 13
+                            elif cv.startswith("12."):
+                                cuda_major = 12
+                if cuda_major == 0:
+                    with contextlib.suppress(Exception):
+                        smi_out = subprocess.run(
+                            ["nvidia-smi"],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        ).stdout
+                        m_cv = re.search(r"CUDA Version:\s*(\d+)\.", smi_out or "")
+                        if m_cv:
+                            cuda_major = int(m_cv.group(1))
+                whl_tag = "cu130" if cuda_major >= 13 else "cu124"
+                _write_st("running", 14.0, f"📦 安装 llama-cpp-python CUDA ({whl_tag}) 预编译 wheel...")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "-q",
+                        "--force-reinstall",
+                        "--only-binary=llama-cpp-python",
+                        "--no-cache-dir",
+                        "--extra-index-url",
+                        f"https://abetlen.github.io/llama-cpp-python/whl/{whl_tag}",
+                        "llama-cpp-python",
+                    ],
+                    check=True,
+                )
+            import llama_cpp as _lcpp  # type: ignore
+            from llama_cpp import Llama  # type: ignore
+            from llama_cpp import llama_chat_format as _lcpp_chat_fmt  # type: ignore
+            gpu_offload = bool(getattr(_lcpp, "llama_supports_gpu_offload", lambda: False)())
+            if not gpu_offload:
+                raise RuntimeError("Free T4 CUDA offload 未就绪，中止以避免静默 CPU 推理")
+        else:
+            try:
+                from llama_cpp import Llama  # type: ignore
+                from llama_cpp import llama_chat_format as _lcpp_chat_fmt  # type: ignore
+            except ImportError:
+                _write_st("running", 14.0, "📦 首次运行：安装 llama-cpp-python 预编译 CPU wheel...")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "-q",
+                        "--only-binary=llama-cpp-python",
+                        "--no-cache-dir",
+                        "--extra-index-url",
+                        "https://abetlen.github.io/llama-cpp-python/whl/cpu",
+                        "llama-cpp-python",
+                    ],
+                    check=True,
+                )
+                from llama_cpp import Llama  # type: ignore
+                from llama_cpp import llama_chat_format as _lcpp_chat_fmt  # type: ignore
+
+        chat_handler_cls = getattr(_lcpp_chat_fmt, handler_cls_name, None)
+        if chat_handler_cls is None:
+            raise RuntimeError(
+                f"当前 llama-cpp-python 未提供视觉处理器 {handler_cls_name}（handler_type={handler_type}）"
+            )
+
+        auth_obj = _consume_drive_auth(drive_auth_path) if drive_auth_path is not None else None
+        use_drive = bool(auth_obj and bool(auth_obj.get("allow_ckpt_cache", True)))
+        drive_helper: Optional[_DriveRestHelper] = None
+        director_folder_id: Optional[str] = None
+        upload_queue: List[Tuple[str, Path, Optional[str]]] = []
+        restored_any = False
+
+        if use_drive and auth_obj is not None:
+            try:
+                drive_helper = _DriveRestHelper(auth_obj)
+                director_folder_id = drive_helper.ensure_folder("director_gguf", drive_helper.root_folder_id)
+            except Exception as drv_exc:
+                _write_st("running", 20.0, f"⚠️ 网盘缓存检查跳过（将直连 HF）：{str(drv_exc)[:120]}")
+                drive_helper = None
+                director_folder_id = None
+
+        def _ensure_weight(drv_fname: str, url: str, dst: Path, pct_dl: float) -> None:
+            nonlocal restored_any
+            existing_id: Optional[str] = None
+            hit_valid = False
+            drive_lookup_ok = bool(drive_helper is not None and director_folder_id)
+            if drive_helper is not None and director_folder_id:
+                try:
+                    hit = drive_helper.find_child(drv_fname, director_folder_id)
+                    hit_id = str(hit.get("id") or "") if isinstance(hit, dict) else ""
+                    hit_size = int(hit.get("size") or 0) if isinstance(hit, dict) else 0
+                    if hit_id:
+                        existing_id = hit_id
+                    hit_valid = bool(hit_id and hit_size > 0)
+                    if hit_valid and check_updates and url:
+                        _, remote_size = _probe_hf_head(url)
+                        if remote_size > 0 and hit_size != remote_size:
+                            hit_valid = False
+                            if dst.is_file():
+                                with contextlib.suppress(OSError):
+                                    dst.unlink()
+                    if not (dst.is_file() and dst.stat().st_size > 0) and hit_valid:
+                        _write_st("running", pct_dl, f"☁️ 从 5TB 网盘恢复视觉模型 director_gguf/{drv_fname}...")
+                        drive_helper.download_file_parallel(hit_id, dst, hit_size)
+                        restored_any = True
+                except Exception:
+                    hit_valid = False
+                    drive_lookup_ok = False
+            if not (dst.is_file() and dst.stat().st_size > 0):
+                _write_st("running", pct_dl + 4.0, f"⬇️ 从 HuggingFace 拉取 {drv_fname}...")
+                _download_hf_file_to_ckpt(url, dst)
+                if drive_lookup_ok and drive_helper is not None and director_folder_id:
+                    upload_queue.append((drv_fname, dst, existing_id))
+            elif (not hit_valid) and drive_lookup_ok and drive_helper is not None and director_folder_id:
+                upload_queue.append((drv_fname, dst, existing_id))
+
+        _ensure_weight(drive_model_name, hf_url, model_path, 24.0)
+        _ensure_weight(drive_mmproj_name, mmproj_hf_url, mmproj_path, 38.0)
+
+        for weight_label, weight_path in (("GGUF 主模型", model_path), ("mmproj 视觉投影权重", mmproj_path)):
+            if not weight_path.is_file() or weight_path.stat().st_size < 4:
+                raise RuntimeError(f"{weight_label}文件缺失或为空：{weight_path.name}")
+            with weight_path.open("rb") as wf:
+                magic = wf.read(4)
+            if magic != b"GGUF":
+                raise RuntimeError(
+                    f"{weight_label}校验失败（非有效 GGUF 文件头，实际={magic!r}）：{weight_path.name}"
+                )
+
+        if use_gpu and "bf16" in mmproj_filename.lower():
+            _write_st(
+                "running",
+                52.0,
+                "⚠️ 检测到 BF16 mmproj，Turing T4 更推荐 Q8_0/F16 mmproj（将尝试继续加载）...",
+            )
+
+        hw_tag = str(m_cfg.get("short_label") or ("Free T4 7B GPU" if (use_gpu and gpu_offload) else "0-CCU CPU"))
+        _write_st("running", 55.0, f"👁️ 正在看图构思 {num_acts} 幕剧本（{image_count} 张图 · {hw_tag} 推理中）...")
+        messages = build_vision_director_messages(
+            image_data_uri=image_data_uri,
+            image_data_uris=image_data_uris,
+            image_count=image_count,
+            multi_ref_mode=multi_ref_mode,
+            num_acts=num_acts,
+            beats_per_act=beats_per_act,
+            duration_sec=duration_sec,
+            pacing_mode=pacing_mode,
+            compute_mode=compute_mode,
+            user_hint=user_hint,
+        )
+        n_threads = max(1, min(8, os.cpu_count() or 2))
+        chat_handler = chat_handler_cls(clip_model_path=str(mmproj_path), verbose=False)
+        llm_kwargs: Dict[str, Any] = {
+            "model_path": str(model_path),
+            "chat_handler": chat_handler,
+            "n_ctx": 8192 if (use_gpu and gpu_offload) else 6144,
+            "n_threads": n_threads,
+            "n_batch": 1024 if (use_gpu and gpu_offload) else 512,
+            "verbose": False,
+        }
+        if use_gpu and gpu_offload:
+            llm_kwargs["n_gpu_layers"] = -1
+        llm = Llama(**llm_kwargs)
+        max_tok = min(2600, max(900, 320 + num_acts * beats_per_act * 160))
+        try:
+            try:
+                completion = llm.create_chat_completion(
+                    messages=messages,
+                    temperature=0.45,
+                    top_p=0.88,
+                    repeat_penalty=1.15,
+                    max_tokens=max_tok,
+                    response_format={"type": "json_object"},
+                )
+            except (TypeError, ValueError, RuntimeError):
+                completion = llm.create_chat_completion(
+                    messages=messages,
+                    temperature=0.45,
+                    top_p=0.88,
+                    max_tokens=max_tok,
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                del llm
+            with contextlib.suppress(Exception):
+                del chat_handler
+            gc.collect()
+
+        choices = (completion or {}).get("choices") or []
+        raw_content = ""
+        truncated = False
+        if choices and isinstance(choices[0], dict):
+            if str(choices[0].get("finish_reason") or "").strip().lower() == "length":
+                truncated = True
+            msg_obj = choices[0].get("message") or {}
+            if isinstance(msg_obj, dict):
+                raw_content = str(msg_obj.get("content") or "")
+        parsed = parse_director_json(raw_content, num_acts=num_acts, beats_per_act=beats_per_act)
+
+        elapsed_sec = round(time.time() - t0, 1)
+        result_payload: Dict[str, Any] = {
+            "scene_lock": parsed["scene_lock"],
+            "acts": parsed["acts"],
+            "act_envs": parsed.get("act_envs") or [],
+            "soundscape": parsed["soundscape"],
+            "degraded_acts": parsed.get("degraded_acts") or [],
+            "duration_sec": duration_sec,
+            "pacing_mode": pacing_mode,
+            "num_acts": num_acts,
+            "beats_per_act": beats_per_act,
+            "story_transitions": parsed.get("story_transitions") or [],
+            "model_key": m_key,
+            "model_label": str(m_cfg["label"]),
+            "vision_backend": vb_clean,
+            "gpu_offload": bool(use_gpu and gpu_offload),
+            "elapsed_sec": elapsed_sec,
+            "image_count": image_count,
+            "multi_ref_mode": multi_ref_mode,
+            "restored_from_drive": restored_any,
+            "drive_cache_path": f"director_gguf/{drive_model_name}" if (use_drive and director_folder_id and restored_any) else "",
+        }
+        if truncated:
+            result_payload["truncated"] = True
+        if output_path is not None:
+            _atomic_write_json(output_path, result_payload)
+
+        if upload_queue and drive_helper is not None and director_folder_id:
+            _write_st("running", 90.0, "☁️ 剧本已生成，正在回写视觉模型至 5TB 网盘缓存...")
+            uploaded_count = 0
+            for drv_fname, dst, existing_id in upload_queue:
+                if dst.is_file():
+                    try:
+                        drive_helper.upload_file_resumable(
+                            dst, drv_fname, parent_id=director_folder_id, existing_file_id=existing_id
+                        )
+                        uploaded_count += 1
+                    except Exception:
+                        pass
+            if uploaded_count > 0:
+                result_payload["drive_uploaded"] = True
+                result_payload["drive_cache_path"] = f"director_gguf/{drive_model_name}"
+                if output_path is not None:
+                    _atomic_write_json(output_path, result_payload)
+
+        _write_st(
+            "done",
+            100.0,
+            f"✅ {hw_tag} 视觉导演构思完成（{len(parsed['acts'])} 幕，用时 {elapsed_sec}s）",
+            extra={"result": result_payload},
+        )
+        return {"ok": True, **result_payload}
+    except Exception as exc:
+        err_msg = str(exc)
+        _write_st("failed", 100.0, f"❌ 视觉导演失败：{err_msg}", extra={"error": err_msg})
+        return {"ok": False, "error": err_msg, "elapsed_sec": round(time.time() - t0, 1)}
 
 
 def run_director_suggest(
@@ -3544,6 +4969,11 @@ def run_director_suggest(
     beats_per_act: int = 4,
     model_key: str = "qwen3_4b_abliterated",
     existing_scene_lock: str = "",
+    existing_acts: Optional[Sequence[str]] = None,
+    lint_issues: Optional[Sequence[str]] = None,
+    compute_mode: str = "free",
+    use_storyboard: bool = False,
+    director_mode: str = "generate",
     drive_auth_path: Optional[Path] = None,
     director_dir: Optional[Path] = None,
     status_path: Optional[Path] = None,
@@ -3650,21 +5080,37 @@ def run_director_suggest(
             num_acts=num_acts,
             beats_per_act=beats_per_act,
             existing_scene_lock=existing_scene_lock,
+            existing_acts=existing_acts,
+            lint_issues=lint_issues,
+            compute_mode=compute_mode,
+            use_storyboard=use_storyboard,
+            director_mode=director_mode,
         )
         n_threads = max(1, min(8, os.cpu_count() or 2))
         llm = Llama(
             model_path=str(model_path),
-            n_ctx=4096,
+            n_ctx=6144,
             n_threads=n_threads,
             n_batch=512,
             verbose=False,
         )
-        completion = llm.create_chat_completion(
-            messages=messages,
-            temperature=0.72,
-            top_p=0.9,
-            max_tokens=1600,
-        )
+        max_tok = min(2800, max(1600, 320 + num_acts * beats_per_act * 130))
+        try:
+            completion = llm.create_chat_completion(
+                messages=messages,
+                temperature=0.5,
+                top_p=0.88,
+                repeat_penalty=1.1,
+                max_tokens=max_tok,
+                response_format={"type": "json_object"},
+            )
+        except TypeError:
+            completion = llm.create_chat_completion(
+                messages=messages,
+                temperature=0.5,
+                top_p=0.88,
+                max_tokens=max_tok,
+            )
         choices = (completion or {}).get("choices") or []
         raw_content = ""
         if choices and isinstance(choices[0], dict):
@@ -3677,7 +5123,13 @@ def run_director_suggest(
         result_payload: Dict[str, Any] = {
             "scene_lock": parsed["scene_lock"],
             "acts": parsed["acts"],
+            "act_envs": parsed.get("act_envs") or [],
             "soundscape": parsed["soundscape"],
+            "degraded_acts": parsed.get("degraded_acts") or [],
+            "duration_sec": duration_sec,
+            "pacing_mode": pacing_mode,
+            "num_acts": num_acts,
+            "beats_per_act": beats_per_act,
             "model_key": m_key,
             "model_label": str(m_cfg["label"]),
             "elapsed_sec": elapsed_sec,
@@ -3718,6 +5170,38 @@ def run_director_suggest(
 
 
 if __name__ == "__main__":
+    if "--vision-director-suggest" in sys.argv:
+        p_vd = argparse.ArgumentParser()
+        p_vd.add_argument("--vision-director-suggest", action="store_true")
+        p_vd.add_argument("--spec", required=True)
+        p_vd.add_argument("--image", required=True)
+        p_vd.add_argument("--images-json", default="")
+        p_vd.add_argument("--drive-auth", default="")
+        p_vd.add_argument("--director-dir", default="/content/h3_director")
+        p_vd.add_argument("--status", required=True)
+        p_vd.add_argument("--output", required=True)
+        p_vd.add_argument("--no-check-updates", action="store_true")
+        p_vd.add_argument("--vision-backend", default="cpu_3b")
+        vd_args = p_vd.parse_args()
+        _vd_images_list: Optional[List[Path]] = None
+        if str(vd_args.images_json or "").strip():
+            with contextlib.suppress(Exception):
+                _parsed_imgs = json.loads(vd_args.images_json)
+                if isinstance(_parsed_imgs, list) and _parsed_imgs:
+                    _vd_images_list = [Path(str(p)) for p in _parsed_imgs if str(p or "").strip()]
+        res_vd = run_vision_director_suggest(
+            spec_path=Path(vd_args.spec),
+            image_path=Path(vd_args.image),
+            image_paths=_vd_images_list,
+            drive_auth_path=Path(vd_args.drive_auth) if str(vd_args.drive_auth or "").strip() else None,
+            director_dir=Path(vd_args.director_dir),
+            status_path=Path(vd_args.status),
+            output_path=Path(vd_args.output),
+            check_updates=not bool(vd_args.no_check_updates),
+            vision_backend=str(vd_args.vision_backend or "cpu_3b"),
+        )
+        print(json.dumps(res_vd, ensure_ascii=False))
+        raise SystemExit(0 if res_vd.get("ok") else 1)
     if "--director-suggest" in sys.argv:
         p_dir = argparse.ArgumentParser()
         p_dir.add_argument("--director-suggest", action="store_true")
@@ -3728,12 +5212,25 @@ if __name__ == "__main__":
         p_dir.add_argument("--beats-per-act", type=int, default=4)
         p_dir.add_argument("--model-key", default="qwen3_4b_abliterated")
         p_dir.add_argument("--existing-scene-lock", default="")
+        p_dir.add_argument("--existing-acts-json", default="[]")
+        p_dir.add_argument("--lint-issues-json", default="[]")
+        p_dir.add_argument("--compute-mode", default="free")
+        p_dir.add_argument("--director-mode", default="generate")
+        p_dir.add_argument("--use-storyboard", action="store_true")
         p_dir.add_argument("--drive-auth", default="")
         p_dir.add_argument("--director-dir", default="/content/h3_director")
         p_dir.add_argument("--status", required=True)
         p_dir.add_argument("--output", required=True)
         p_dir.add_argument("--no-check-updates", action="store_true")
         d_args = p_dir.parse_args()
+        try:
+            _ex_acts = json.loads(d_args.existing_acts_json) if str(d_args.existing_acts_json or "").strip() else []
+        except Exception:
+            _ex_acts = []
+        try:
+            _l_issues = json.loads(d_args.lint_issues_json) if str(d_args.lint_issues_json or "").strip() else []
+        except Exception:
+            _l_issues = []
         res_dir = run_director_suggest(
             idea=d_args.idea,
             duration_sec=int(d_args.duration_sec),
@@ -3742,6 +5239,11 @@ if __name__ == "__main__":
             beats_per_act=int(d_args.beats_per_act),
             model_key=d_args.model_key,
             existing_scene_lock=d_args.existing_scene_lock,
+            existing_acts=_ex_acts if isinstance(_ex_acts, list) else [],
+            lint_issues=_l_issues if isinstance(_l_issues, list) else [],
+            compute_mode=d_args.compute_mode,
+            use_storyboard=bool(d_args.use_storyboard),
+            director_mode=d_args.director_mode,
             drive_auth_path=Path(d_args.drive_auth) if str(d_args.drive_auth or "").strip() else None,
             director_dir=Path(d_args.director_dir),
             status_path=Path(d_args.status),

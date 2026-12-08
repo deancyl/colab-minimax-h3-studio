@@ -88,6 +88,122 @@ const GPU_CCU_RATE_PER_HR = {
 };
 const A100_CLASS_REL_MULT = { A100: 1.0, G4: 1.35, H100: 0.68 };
 
+const GPU_PRESET_MATRIX = {
+  free_t4: [
+    {
+      key: "speed",
+      title: "极速验证",
+      badge: "480p · 4步",
+      meta: "832×480 · Euler · CFG 1 · 单模型锁定 · ~5–6m/5s",
+      label: "极速验证（480p · 4步 · Euler · CFG 1）",
+      defaultSelected: false,
+    },
+    {
+      key: "balanced",
+      title: "均衡稳拍",
+      badge: "推荐 · 480p 6步",
+      meta: "832×480 · Euler · CFG 1 · 单模型锁定 · ~8–10m/5s",
+      label: "均衡稳拍（480p · 6步 · Euler · CFG 1）",
+      defaultSelected: true,
+    },
+    {
+      key: "director_cut",
+      title: "导演正反打",
+      badge: "双机位 · 480p 6步",
+      meta: "832×480 · Euler · CFG 1 · 单模型锁定 · 正反打切镜 · ~9–11m/5s",
+      label: "导演正反打（480p · 6步 · 双机位切镜）",
+      defaultSelected: false,
+    },
+  ],
+  l4: [
+    {
+      key: "speed",
+      title: "L4 极速草稿",
+      badge: "480p · 4步",
+      meta: "832×480 · 14B HyperFlow · Euler · CFG 1 · ~2–3m/5s",
+      label: "L4 极速草稿（480p · 4步 · Euler）",
+      defaultSelected: false,
+    },
+    {
+      key: "quality_480p",
+      title: "L4 高清快出",
+      badge: "推荐 · 480p→960p",
+      meta: "832×480 2×超分 · 8步 · Euler · CFG 1 · ~4–5m/5s",
+      label: "L4 高清快出（480p 8步 + 2×超分至960p）",
+      defaultSelected: true,
+    },
+    {
+      key: "quality",
+      title: "L4 原生 720p",
+      badge: "720p · 6+3步",
+      meta: "1280×720 · 14B · Euler · CFG 1 · ~7–9m/5s",
+      label: "L4 原生 720p（1280×720 · 6+3步 · CFG 1）",
+      defaultSelected: false,
+    },
+  ],
+  a100_40g: [
+    {
+      key: "balanced",
+      title: "A100 40G 均衡稳拍",
+      badge: "Profile 3 · 480p",
+      meta: "832×480 · 8步 · Euler · CFG 1 · Profile 3 · ~2–3m/5s",
+      label: "A100 40G 均衡稳拍（480p · 8步 · Profile 3）",
+      defaultSelected: false,
+    },
+    {
+      key: "quality_480p",
+      title: "A100 40G 高清超分",
+      badge: "推荐 · 480p→960p",
+      meta: "832×480 2×超分 · 8步 · Euler · CFG 1 · ~3–4m/5s",
+      label: "A100 40G 高清超分（480p 8步 + 2×超分）",
+      defaultSelected: true,
+    },
+    {
+      key: "quality",
+      title: "A100 40G 原生 720p",
+      badge: "720p · 旗舰",
+      meta: "1280×720 · 8步 · Euler · CFG 1 · ~5–6m/5s",
+      label: "A100 40G 原生 720p（1280×720 · 8步 · CFG 1）",
+      defaultSelected: false,
+    },
+  ],
+  a100_80g: [
+    {
+      key: "speed",
+      title: "80G 极速预览",
+      badge: "Profile 1 · 480p",
+      meta: "832×480 · 6步 · Euler · CFG 1 · Profile 1 全常驻 · ~1m/5s",
+      label: "80G 极速预览（480p · 6步 · Profile 1）",
+      defaultSelected: false,
+    },
+    {
+      key: "quality_480p",
+      title: "80G 高清超分",
+      badge: "480p→960p · 8步",
+      meta: "832×480 2×超分 · 8步 · Euler · CFG 1 · Profile 1 · ~2m/5s",
+      label: "80G 高清超分（480p 8步 + 2×超分 · Profile 1）",
+      defaultSelected: false,
+    },
+    {
+      key: "quality",
+      title: "80G 原生 720p 无损",
+      badge: "推荐 · 16+步零LoRA",
+      meta: "1280×720 · 16+步 · res_multistep · CFG 1 · 零LoRA · Profile 1 · ~3–4m/5s",
+      label: "80G 原生 720p 无损（res_multistep · 16+步 · 零LoRA）",
+      defaultSelected: true,
+    },
+  ],
+};
+
+function getActiveGpuTierKey() {
+  if (state.mode !== "pro") return "free_t4";
+  const gpu = ($("gpuSelect") && $("gpuSelect").value) || "L4";
+  if (gpu === "T4") return "free_t4";
+  if (gpu === "L4") return "l4";
+  if (gpu === "H100") return "a100_80g";
+  return "a100_40g";
+}
+
 function isA100ClassSelection() {
   if (state.mode !== "pro") return false;
   const gpu = ($("gpuSelect") && $("gpuSelect").value) || "L4";
@@ -100,22 +216,69 @@ function isL4Selection() {
   return gpu === "L4";
 }
 
+function renderPresetTierCards() {
+  const host = $("presetTierCards");
+  const sel = $("presetSelect");
+  if (!host || !sel) return;
+  const tierKey = getActiveGpuTierKey();
+  const tiers = GPU_PRESET_MATRIX[tierKey] || GPU_PRESET_MATRIX.free_t4;
+  const currentVal = sel.value || (tiers.find((t) => t.defaultSelected) || tiers[0]).key;
+  host.replaceChildren();
+  for (const item of tiers) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = item.key === currentVal;
+    btn.className = isActive ? "preset-tier-card active" : "preset-tier-card";
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", isActive ? "true" : "false");
+    btn.setAttribute("data-preset-key", item.key);
+    btn.setAttribute("data-gpu-tier", tierKey);
+
+    const head = document.createElement("div");
+    head.className = "preset-tier-head";
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = item.title;
+    const badgeSpan = document.createElement("span");
+    badgeSpan.className = "preset-tier-badge";
+    badgeSpan.textContent = item.badge;
+    head.appendChild(titleSpan);
+    head.appendChild(badgeSpan);
+
+    const meta = document.createElement("div");
+    meta.className = "preset-tier-meta";
+    meta.textContent = item.meta;
+
+    btn.appendChild(head);
+    btn.appendChild(meta);
+    btn.addEventListener("click", () => {
+      if (sel.value !== item.key) {
+        sel.value = item.key;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        renderPresetTierCards();
+      }
+    });
+    host.appendChild(btn);
+  }
+}
+
 function syncPresetOptionLabels() {
   const sel = $("presetSelect");
-  if (!sel || !state.presets || Object.keys(state.presets).length === 0) return;
-  const useA100 = isA100ClassSelection();
-  const useL4 = isL4Selection();
-  for (const opt of sel.options) {
-    const info = state.presets[opt.value];
-    if (!info) continue;
-    if (useA100 && info.a100_label) {
-      opt.textContent = info.a100_label;
-    } else if (useL4 && info.l4_label) {
-      opt.textContent = info.l4_label;
-    } else {
-      opt.textContent = info.label || opt.value;
-    }
+  if (!sel) return;
+  const tierKey = getActiveGpuTierKey();
+  const tiers = GPU_PRESET_MATRIX[tierKey] || GPU_PRESET_MATRIX.free_t4;
+  const prevVal = sel.value || "";
+  sel.replaceChildren();
+  for (const item of tiers) {
+    const opt = document.createElement("option");
+    opt.value = item.key;
+    opt.textContent = item.label;
+    sel.appendChild(opt);
   }
+  const hasPrev = tiers.some((t) => t.key === prevVal);
+  const defItem = tiers.find((t) => t.defaultSelected) || tiers[0];
+  sel.value = hasPrev ? prevVal : defItem.key;
+  renderPresetTierCards();
 }
 
 function $(id) {
@@ -248,6 +411,21 @@ function parseActToBeats(rawText, beatsPerAct) {
       }
     } else if (text.includes("\n")) {
       rawParts = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    } else if (count > 1) {
+      const sents = text
+        .split(/(?<=[。！？；.!?;])\s*|\s*;\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (sents.length >= 2) {
+        const grouped = new Array(count).fill("");
+        sents.forEach((seg, sIdx) => {
+          const bucket = Math.min(count - 1, Math.floor((sIdx * count) / sents.length));
+          grouped[bucket] = grouped[bucket] ? `${grouped[bucket]} ${seg}` : seg;
+        });
+        rawParts = grouped.filter(Boolean);
+      } else {
+        rawParts = [text];
+      }
     } else {
       rawParts = [text];
     }
@@ -329,6 +507,7 @@ function renderBeatTimelineForAct(box, idx, beatsPerAct) {
       );
       markDirectorScriptDirtyIfWaiting();
       checkHallucinationWarning();
+      checkSingleBeatGuard();
     });
 
     row.appendChild(badge);
@@ -363,6 +542,12 @@ function ensureActFields(minCount) {
       head.appendChild(lbl);
       head.appendChild(rawBtn);
 
+      const envInp = document.createElement("input");
+      envInp.type = "text";
+      envInp.className = "act-env-input pro-only-control";
+      envInp.setAttribute("data-act", String(idx));
+      envInp.placeholder = `可选：第 ${idx} 幕独立环境（留空则沿用全局锁）`;
+
       const ta = document.createElement("textarea");
       ta.id = `act${idx}Input`;
       ta.name = `act_${idx}`;
@@ -381,12 +566,79 @@ function ensureActFields(minCount) {
       timeline.hidden = true;
 
       box.appendChild(head);
+      box.appendChild(envInp);
       box.appendChild(ta);
       box.appendChild(timeline);
       grid.appendChild(box);
     }
   }
 }
+
+window.H3AppBridge = {
+  applyActsAndSyncTimeline(actsArr, actEnvsArr, metaObj) {
+    const arr = Array.isArray(actsArr) ? actsArr : [];
+    const envArr = Array.isArray(actEnvsArr) ? actEnvsArr : [];
+    const meta = metaObj && typeof metaObj === "object" ? metaObj : {};
+
+    // 1. Sync pacing_mode first so duration -> actsCount mapping matches the generated script
+    const pmSel = $("pacingModeSelect");
+    let targetPm = String(meta.pacing_mode || "").trim().toLowerCase();
+    if (!targetPm && arr.length > 0) {
+      const hasBeats = arr.some((s) => String(s || "").includes("||"));
+      if (Number(meta.beats_per_act) === 1 || (!hasBeats && arr.length >= 2)) {
+        targetPm = "fast_cut";
+      }
+    }
+    if (pmSel && targetPm && ["narrative", "film_6", "fast_cut"].includes(targetPm)) {
+      pmSel.value = targetPm;
+      document.querySelectorAll("#scenarioCards .scenario-card").forEach((card) => {
+        const sc = card.getAttribute("data-scenario");
+        const isFast = targetPm === "fast_cut";
+        card.classList.toggle("active", isFast ? sc === "drama_fast" : sc === "continuous");
+      });
+    }
+
+    // 2. Sync duration_sec radio so updateActVisibility() exposes every backfilled act (up to 60s / 12 acts)
+    let targetDur = Number(meta.duration_sec) || 0;
+    const curPm = pmSel ? pmSel.value : "fast_cut";
+    if (![5, 15, 30, 60].includes(targetDur) && arr.length > 0) {
+      const perActSec = curPm === "fast_cut" ? 5 : curPm === "film_6" ? 10 : 15;
+      const neededSec = arr.length * perActSec;
+      targetDur = neededSec <= 5 ? 5 : neededSec <= 15 ? 15 : neededSec <= 30 ? 30 : 60;
+    }
+    if ([5, 15, 30, 60].includes(targetDur)) {
+      const durRadio = document.querySelector(`input[name="duration_sec"][value="${targetDur}"]`);
+      if (durRadio && !durRadio.checked) {
+        durRadio.checked = true;
+        durRadio.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+
+    const { actsCount } = getEffectiveActPlan();
+    const targetCnt = Math.min(12, Math.max(actsCount, arr.length, 4));
+    ensureActFields(targetCnt);
+    const grid = $("actsGrid");
+    for (let idx = 0; idx < 12; idx += 1) {
+      const ta = $(`act${idx + 1}Input`);
+      if (ta) ta.value = arr[idx] || "";
+      if (grid && envArr.length > 0) {
+        const box = grid.querySelector(`.act-field[data-act="${idx + 1}"]`);
+        const envInp = box ? box.querySelector(".act-env-input") : null;
+        if (envInp) envInp.value = envArr[idx] || "";
+      }
+    }
+    updateActVisibility();
+    checkHallucinationWarning();
+    window.requestAnimationFrame(autoResizeAllVisibleTextareas);
+  },
+  setHistoryFilter(filterKey) {
+    state.historyFilter = filterKey === "aux" ? "aux" : "video";
+    renderJobHistory();
+  },
+  reloadJobs() {
+    return loadJobs();
+  },
+};
 
 function getVisibleActInputs() {
   const { actsCount } = getEffectiveActPlan();
@@ -406,12 +658,7 @@ function updateActVisibility() {
   if (grid) {
     grid.classList.toggle("single-col", beatsPerAct > 1);
   }
-  const unitLabel =
-    beatsPerAct === 1
-      ? "镜（5s 独立动作）"
-      : beatsPerAct === 2
-        ? "镜（10s · PW 2拍时间轴）"
-        : "幕（15s · PW 4拍时间轴）";
+  const secPerAct = Math.max(5, Math.round(dur / Math.max(1, actsCount)));
 
   document.querySelectorAll("#actsGrid .act-field").forEach((box) => {
     const idx = parseInt(box.getAttribute("data-act") || "1", 10);
@@ -419,7 +666,14 @@ function updateActVisibility() {
     box.hidden = !visible;
     const lbl = box.querySelector("label");
     if (lbl && visible) {
-      lbl.textContent = `第 ${idx} ${unitLabel}`;
+      const tStart = (idx - 1) * secPerAct;
+      const tEnd = idx * secPerAct;
+      lbl.textContent =
+        beatsPerAct === 1
+          ? `第 ${idx} 镜（${tStart}–${tEnd}s · 独立动作）`
+          : beatsPerAct === 2
+            ? `第 ${idx} 镜（${tStart}–${tEnd}s · PW 2拍时间轴）`
+            : `第 ${idx} 幕（${tStart}–${tEnd}s · PW 4拍时间轴）`;
     }
     const ta = $(`act${idx}Input`);
     const timeline = box.querySelector(".beat-timeline");
@@ -466,6 +720,8 @@ function updateActVisibility() {
     splitBtn.hidden = beatsPerAct <= 1;
   }
   updateEtaBadge();
+  checkSingleBeatGuard();
+  syncScenarioCards();
   window.requestAnimationFrame(autoResizeAllVisibleTextareas);
 }
 
@@ -487,9 +743,10 @@ function updateEtaBadge() {
   const { dur, actsCount, beatsPerAct } = getEffectiveActPlan();
   const presetKey = $("presetSelect").value || "balanced";
   const audPreset = ($("auditionPresetSelect") && $("auditionPresetSelect").value) || "balanced";
-  const preset = state.presets[presetKey] || { label: presetKey, t4_min_per_5s: 9.0 };
+  const fallbackMinPer5s = presetKey === "speed" ? 5.5 : (presetKey === "director_cut" ? 10.0 : 9.0);
+  const preset = state.presets[presetKey] || { label: presetKey, t4_min_per_5s: fallbackMinPer5s };
   const audPresetObj = state.presets[audPreset] || { t4_min_per_5s: audPreset === "speed" ? 5.5 : 9.0 };
-  const gpu = state.mode === "free" ? "T4" : ($("gpuSelect").value || "L4");
+  const gpu = state.mode === "pro" ? ($("gpuSelect").value || "L4") : "T4";
   const isA100Class = isA100ClassSelection();
   const isL4Pro = isL4Selection();
   const isMicroSliced = state.mode === "free" && (presetKey === "quality" || presetKey === "quality_480p") && dur > 5;
@@ -566,6 +823,7 @@ function updateEtaBadge() {
 
 function renderModeControls() {
   const isPro = state.mode === "pro";
+  const isHybrid = state.mode === "hybrid";
   $("freeGpuBox").hidden = isPro;
   $("proGpuBox").hidden = !isPro;
 
@@ -573,13 +831,17 @@ function renderModeControls() {
   const noticeText = $("modeNoticeText");
   const fullDesc = isPro
     ? "警告：Pro 模式下将消耗所选账号的 CCU 算力单元！停留在试镜选帧超过 3 分钟或全部连拍结束时，系统会自动 stop_runtime 止损。"
-    : "免费模式已隔离保护：仅使用 Free 账号并锁定 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。";
+    : isHybrid
+      ? "Free→Pro 混合省钱模式：Free 抢卡限 2 轮/3 分钟硬熔断，超时可一键切 Pro 补图或复用历史定妆图，兼顾零成本试水与稳定出片。"
+      : "免费模式已隔离保护：仅使用 Free 账号并锁定 T4；遇到 503 时自动轮流+分级退避重试抢卡并 150s 保活，绝不误扣 Pro 账号。";
   const shortDesc = isPro
     ? "Pro 消耗 CCU · 试镜闲置 3m/完片自动止损"
-    : "Free 隔离锁定 T4 · 自动多号接力 0 扣费";
+    : isHybrid
+      ? "Free 抢卡限 2 轮/3 分钟硬熔断，超时可一键切 Pro 补图或复用历史定妆图"
+      : "Free 隔离锁定 T4 · 自动多号接力 0 扣费";
 
   if (notice) {
-    notice.className = isPro ? "info-capsule pro" : "info-capsule free";
+    notice.className = isPro ? "info-capsule pro" : (isHybrid ? "info-capsule hybrid" : "info-capsule free");
     notice.title = fullDesc;
     const tip = notice.querySelector(".help-tip");
     if (tip) tip.title = fullDesc;
@@ -589,9 +851,16 @@ function renderModeControls() {
   } else if (notice) {
     notice.textContent = shortDesc;
   }
+  const freeBanner = $("freeWorkflowBanner");
+  if (freeBanner) freeBanner.hidden = isPro;
+  const freeRefTip = $("freeRefTip");
+  if (freeRefTip && $("refImageInput")) {
+    freeRefTip.hidden = !($("refImageInput").files[0] && !isPro);
+  }
   syncPresetOptionLabels();
   renderAccountList();
   updateEtaBadge();
+  if (typeof checkHallucinationWarning === "function") checkHallucinationWarning();
 }
 
 function renderAccountList() {
@@ -964,11 +1233,12 @@ function maybeBackfillTemplateActsOnExpand() {
 function restoreJobPrompts(job) {
   if (!job) return;
   if (job.job_type === "director_suggest" || job.job_type === "drive_prewarm") return;
-  if (job.mode && (job.mode === "free" || job.mode === "pro")) {
-    const modeRadio = document.querySelector(`input[name="compute_mode"][value="${job.mode}"]`);
+  const restoredMode = String(job.compute_mode || job.mode || "").toLowerCase();
+  if (restoredMode === "free" || restoredMode === "pro" || restoredMode === "hybrid") {
+    const modeRadio = document.querySelector(`input[name="compute_mode"][value="${restoredMode}"]`);
     if (modeRadio) {
       modeRadio.checked = true;
-      state.mode = job.mode;
+      state.mode = restoredMode;
       renderModeControls();
     }
   }
@@ -1042,6 +1312,7 @@ function restoreJobPrompts(job) {
   if ($("goalAutoAnchorCheck") && job.goal_auto_anchor !== undefined) {
     $("goalAutoAnchorCheck").checked = Boolean(job.goal_auto_anchor);
   }
+  syncSimpleAutoFinishFromGoal();
   if ($("goalMaxHoursSelect") && job.goal_max_hours !== undefined) {
     const mh = String(job.goal_max_hours);
     if ([...$("goalMaxHoursSelect").options].some((o) => o.value === mh)) {
@@ -1061,6 +1332,33 @@ function restoreJobPrompts(job) {
 }
 
 function applyTemplate(key) {
+  if ($("blueprintSelect")) $("blueprintSelect").value = "";
+  if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.clearActEnvs === "function") {
+    window.H3WorkbenchUx.clearActEnvs();
+  }
+  const pmCur = $("pacingModeSelect") ? String($("pacingModeSelect").value || "") : "";
+  const fastCutMap = {
+    drama_rain: "rain_reunion_fastcut",
+    drama_chase: "cyber_chase_fastcut",
+  };
+  const mappedBpKey = pmCur === "fast_cut" ? fastCutMap[key] : "";
+  const bp = mappedBpKey && state.h3Blueprints ? state.h3Blueprints[mappedBpKey] : null;
+  if (bp) {
+    state.activeTemplateKey = key;
+    $("sceneLockInput").value = bp.scene_lock || "";
+    const actsArr = Array.isArray(bp.acts) ? bp.acts : [];
+    const { actsCount } = getEffectiveActPlan();
+    const targetCnt = Math.max(actsCount, actsArr.length);
+    ensureActFields(targetCnt);
+    for (let idx = 0; idx < 12; idx += 1) {
+      const ta = $(`act${idx + 1}Input`);
+      if (ta) ta.value = actsArr[idx] || "";
+    }
+    $("soundscapeInput").value = bp.soundscape || "";
+    updateActVisibility();
+    checkHallucinationWarning();
+    return;
+  }
   const tpl = state.templates[key];
   if (!tpl) return;
   state.activeTemplateKey = key;
@@ -1093,21 +1391,21 @@ function autoSplitBeatsForVisibleActs() {
     if (beatsPerAct === 2) {
       ta.value =
         `[0-5s] 起手建置并自然展开动作：${raw} || ` +
-        `[5-10s] 动作推向表情特写高潮并平稳定格收尾：${raw}`;
+        `[5-10s] 动作推向表情近景高潮并保持衣摆与光影持续流动：${raw}`;
     } else {
       ta.value =
-        `[0-4s] 起手建置，交代全景与起始姿态并启动动作：${raw} || ` +
-        `[4-8s] 动作顺畅推进，加大肢体幅度与镜头轻微跟移：${raw} || ` +
-        `[8-12s] 镜头略微推近至中近景特写，呈现表情与动作高潮：${raw} || ` +
-        `[12-15s] 镜头平稳拉开回归完整构图，稳稳定格在清晰终态姿态：${raw}`;
+        `[0-4s] 起手建置，交代中景与起始姿态并启动连续动作：${raw} || ` +
+        `[4-8s] 动作顺畅推进，加大肢体幅度与镜头平滑跟移：${raw} || ` +
+        `[8-12s] 镜头缓推至中近景，呈现表情与动作高潮：${raw} || ` +
+        `[12-15s] 镜头持续缓拉保持呼吸与光影流动自然收束：${raw}`;
     }
     expandedCount += 1;
   }
   if (expandedCount === 0 && inputs[0] && !inputs[0].value.trim()) {
     inputs[0].value =
       beatsPerAct === 2
-        ? "[0-5s] 起手建置并展开核心动作 || [5-10s] 推近特写高潮并平稳定格收尾"
-        : "[0-4s] 起手建置并启动动作 || [4-8s] 动作幅度推进与镜头跟移 || [8-12s] 中近景特写高潮表现 || [12-15s] 镜头拉开定格清晰终态";
+        ? "[0-5s] 起手建置并展开核心动作 || [5-10s] 推近近景高潮并保持衣摆与光影持续流动"
+        : "[0-4s] 起手建置并启动动作 || [4-8s] 动作幅度推进与镜头跟移 || [8-12s] 中近景特写高潮表现 || [12-15s] 镜头缓拉保持光影流动自然收束";
   }
   updateActVisibility();
   checkHallucinationWarning();
@@ -1131,6 +1429,21 @@ function checkHallucinationWarning() {
       tips.push("检测到静态生图/摆拍词汇（如 photograph / leans her back），容易让视频人物站在原地不动，建议删除并把动态动作写进下方各幕输入框");
     }
     const { beatsPerAct } = getEffectiveActPlan();
+    const pmCur = $("pacingModeSelect") ? String($("pacingModeSelect").value || "narrative") : "narrative";
+    const pkCur = $("presetSelect") ? String($("presetSelect").value || "balanced") : "balanced";
+    const freezeWordRe = /(定格|收力停住|停住不动|戛然而止|并肩站立|原地站立|原地不动|平稳收尾|平静收尾|对峙|freeze\s+frame|hold\s+still|standing\s+still)/i;
+    const hitFreezeIdx = actTexts.findIndex((t) => t && freezeWordRe.test(t));
+    if (hitFreezeIdx >= 0) {
+      tips.push(`第 ${hitFreezeIdx + 1} 幕含易触发 PPT 静止的冻结词（如「定格/停住/对峙/平稳收尾」），请点击上方「🧹 一键去冻结/浮空词」替换`);
+    }
+    const antiGravRe = /(腾空|半空连招|空中翻转|倒悬|悬浮打斗|mid-air\s+combo|floating\s+in\s+mid-air|aerial\s+flip)/i;
+    const hitAntiIdx = actTexts.findIndex((t) => t && antiGravRe.test(t));
+    if (hitAntiIdx >= 0) {
+      tips.push(`第 ${hitAntiIdx + 1} 幕含反重力浮空词（如「腾空/半空连招」），在 4~6 步模型上易出现漂浮穿模，建议改为贴地连贯动作`);
+    }
+    if (pmCur !== "fast_cut" && pkCur === "speed") {
+      tips.push("多滑窗长镜（15s）叠加 4 步极速档（speed）极易触发尾窗冻结，动作/剧情戏强烈建议切至「MV 快切（5s/镜）」+「标准清晰（6步）」");
+    }
     const repeatWordRe = /(一直|不断重复|反复|原地踏步|循环|continuously|repeatedly|looping|same pose|stay still)/i;
     const hitRepeatIdx = actTexts.findIndex((t) => t && repeatWordRe.test(t));
     if (hitRepeatIdx >= 0) {
@@ -1140,6 +1453,32 @@ function checkHallucinationWarning() {
     const uniqueActs = new Set(nonEmptyActs.map((t) => t.toLowerCase().replace(/\s+/g, "")));
     if (nonEmptyActs.length >= 2 && uniqueActs.size < nonEmptyActs.length) {
       tips.push("检测到多幕动作描述完全相同，容易导致不同分幕画面雷同，建议为每幕写出不同的动作变化与景别推进");
+    }
+    const shortVerbRe = /(\b(?:raises?\s+(?:her|his|their|a|the)\s+(?:hand|arm|cross|sword|blade|weapon)|opens?\s+(?:her|his|their)\s+eyes|blinks?|nods?|smiles?\s+briefly|holds?\s+up)\b|抬起手|举起|睁开眼|点点头|微微一笑)/i;
+    const contCueRe = /(\b(?:walk|walks|walking|run|runs|running|sprint|sprints|stride|strides|track|tracks|tracking|orbit|orbits|arc|arcs|push|pushes|pull|pulls|pan|pans|dolly|sway|sways|drift|drifts|flow|flows|sweep|sweeps|across|along|throughout|steadily|surge|surges|pivot|pivots|slide|slides)\b|向前走|奔跑|迈步|跟拍|推进|拉远|环绕|摇镜|缓移|飘动|挥舞)/i;
+    const hitShortIdx = actTexts.findIndex((t) => t && shortVerbRe.test(t) && !contCueRe.test(t));
+    if (hitShortIdx >= 0) {
+      tips.push(`第 ${hitShortIdx + 1} 幕仅含约 1 秒瞬时姿势词且缺少持续位移或运镜，5 秒后半段易进入静态定格，建议补充连续走位或平滑运镜`);
+    }
+    const isFreeLike = state.mode !== "pro";
+    const useSb = Boolean($("useStoryboardCheck") && $("useStoryboardCheck").checked);
+    if (isFreeLike && !useSb && actTexts.length >= 2) {
+      const shotMatchers = [
+        ["远/全景", /(\b(?:wide\s+shot|long\s+shot|establishing\s+shot|full\s+shot)\b|全景|远景|大远景)/i],
+        ["中景", /(\bmedium\s+(?:full\s+|two-?)?shot\b|中景|中全景)/i],
+        ["特写", /(\b(?:tight\s+|extreme\s+)?close-?up\b|特写|近景)/i],
+        ["过肩", /(\bover-?the-?shoulder\b|过肩)/i],
+      ];
+      const actShots = actTexts.map((t) => {
+        const hitM = shotMatchers.find(([, re]) => t && re.test(t));
+        return hitM ? hitM[0] : "";
+      });
+      for (let si = 1; si < actShots.length; si += 1) {
+        if (actShots[si - 1] && actShots[si] && actShots[si - 1] !== actShots[si]) {
+          tips.push(`Free 尾帧连拍模式下，第 ${si}→${si + 1} 幕景别跳变（${actShots[si - 1]}→${actShots[si]}）易引发首秒闪切后定格；建议保持相邻幕相近景别，或改用分镜/起止帧切镜`);
+          break;
+        }
+      }
     }
     if (beatsPerAct >= 2) {
       const singleLineActs = actTexts.filter(
@@ -1154,6 +1493,7 @@ function checkHallucinationWarning() {
       }
     }
     if (tips.length > 0) {
+      lintEl.className = "alert-box warn";
       lintEl.textContent = `💡 防雷同提示：${tips.join("；")}。`;
       lintEl.hidden = false;
     } else {
@@ -1167,6 +1507,11 @@ function updateUploadControls() {
   $("refImageName").textContent = refFile ? `已选定妆图：${refFile.name}` : "未选择定妆图";
   $("btnClearRef").hidden = !refFile;
   $("btnSkipAudition").disabled = !refFile;
+  const freeRefTip = $("freeRefTip");
+  if (freeRefTip) freeRefTip.hidden = !(refFile && state.mode !== "pro");
+  if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.refreshFlowUi === "function") {
+    window.H3WorkbenchUx.refreshFlowUi();
+  }
 
   const bgmFile = $("bgmAudioInput").files[0] || null;
   $("bgmAudioName").textContent = bgmFile ? `已选配乐：${bgmFile.name}` : "不上传则由模型自动生成背景音";
@@ -1476,6 +1821,96 @@ function renderJobLogsIncremental(job) {
   }
 }
 
+function hasAnchorRef(job) {
+  if (!job) return false;
+  if (job.anchor_ref) return true;
+  const aud = job.audition || {};
+  return Boolean(aud.anchor_ref || aud.anchor_path || aud.selected_anchor || aud.anchor_url);
+}
+
+function getAnchorCandidateJobs(currentJobId = "") {
+  const out = [];
+  const seen = new Set();
+  for (const j of state.jobs || []) {
+    if (!j || !j.job_id || seen.has(j.job_id)) continue;
+    if (hasAnchorRef(j)) {
+      seen.add(j.job_id);
+      out.push(j);
+    }
+  }
+  if (currentJobId && !seen.has(currentJobId) && state.activeJob && state.activeJob.job_id === currentJobId && hasAnchorRef(state.activeJob)) {
+    out.unshift(state.activeJob);
+  }
+  return out;
+}
+
+async function triggerHybridHandoffPro(jobId, opts = {}) {
+  if (!jobId) return;
+  showFormError("");
+  const payload = {
+    target_gpu: opts.targetGpu || "l4",
+    auto_start: opts.autoStart !== false,
+  };
+  if (opts.reuseAnchorJobId) {
+    payload.reuse_anchor_job_id = opts.reuseAnchorJobId;
+  }
+  const btn = opts.triggerBtn || null;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/handoff-pro`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const nextJob = (res && (res.job || res.pro_job)) || res;
+    if (nextJob && nextJob.job_id) {
+      renderActiveJob(nextJob);
+    }
+    await Promise.all([loadJobs(), loadAccounts(false)]);
+  } catch (err) {
+    showFormError(`混合流切换 Pro 失败: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderHybridFallbackBar(job) {
+  const bar = $("hybridFallbackBar");
+  if (!bar) return;
+  const fb = job && job.hybrid_fallback;
+  const triggered = Boolean(fb && fb.triggered);
+  bar.hidden = !triggered;
+  if (!triggered) return;
+
+  const reasonEl = $("hybridFallbackReason");
+  if (reasonEl) {
+    const reasonTxt = fb.reason || fb.message || "Free 抢卡已达 2 轮/3 分钟硬熔断上限，可直接切 Pro L4 继续出片。";
+    reasonEl.textContent = reasonTxt;
+  }
+  const sel = $("hybridReuseAnchorSelect");
+  if (sel) {
+    const prev = sel.value;
+    const candidates = getAnchorCandidateJobs(job.job_id);
+    sel.replaceChildren();
+    const defOpt = document.createElement("option");
+    defOpt.value = job.job_id;
+    defOpt.textContent = hasAnchorRef(job)
+      ? `当前任务定妆图 (${job.title || job.job_id})`
+      : `当前任务 (${job.title || job.job_id})`;
+    sel.appendChild(defOpt);
+    for (const cj of candidates) {
+      if (cj.job_id === job.job_id) continue;
+      const opt = document.createElement("option");
+      opt.value = cj.job_id;
+      opt.textContent = `历史定妆：${cj.title || cj.job_id}`;
+      sel.appendChild(opt);
+    }
+    if ([...sel.options].some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
+  }
+}
+
 function renderActiveJob(job) {
   const card = $("activeJobCard");
   if (!job) {
@@ -1567,6 +2002,8 @@ function renderActiveJob(job) {
     gwBar.hidden = true;
     if (btnInt412) btnInt412.hidden = true;
   }
+
+  renderHybridFallbackBar(job);
 
   const wlBanner = $("warmLeaseBanner");
   if (wlBanner) {
@@ -1793,8 +2230,28 @@ function renderJobHistory() {
   }
 
   const isAuxJob = (j) => Boolean(j && (j.job_type === "drive_prewarm" || j.job_type === "director_suggest"));
-  const paused = state.jobs.find((j) => j.state === "paused" && !isAuxJob(j));
-  if (paused) {
+  const videoJobs = state.jobs.filter((j) => !isAuxJob(j));
+  const auxJobs = state.jobs.filter((j) => isAuxJob(j));
+  const cntV = $("histCountVideo");
+  const cntA = $("histCountAux");
+  if (cntV) cntV.textContent = String(videoJobs.length);
+  if (cntA) cntA.textContent = String(auxJobs.length);
+  const activeFilter = state.historyFilter === "aux" ? "aux" : "video";
+  const tabV = $("histTabVideo");
+  const tabA = $("histTabAux");
+  if (tabV) {
+    tabV.classList.toggle("active", activeFilter === "video");
+    tabV.setAttribute("aria-selected", activeFilter === "video" ? "true" : "false");
+  }
+  if (tabA) {
+    tabA.classList.toggle("active", activeFilter === "aux");
+    tabA.setAttribute("aria-selected", activeFilter === "aux" ? "true" : "false");
+  }
+
+  const paused = videoJobs.find((j) => j.state === "paused");
+  const visibleJobs = activeFilter === "aux" ? auxJobs : videoJobs;
+  const pausedAlreadyTop = Boolean(paused && visibleJobs.length > 0 && visibleJobs[0].job_id === paused.job_id);
+  if (paused && !pausedAlreadyTop) {
     $("resumeBanner").hidden = false;
     $("resumeBannerText").textContent = `${paused.title} (${paused.duration_sec}s · ${paused.progress_pct}%)`;
     $("btnResumeBanner").setAttribute("data-job-id", paused.job_id);
@@ -1802,17 +2259,82 @@ function renderJobHistory() {
     $("resumeBanner").hidden = true;
   }
 
-  for (const j of state.jobs) {
+  if (visibleJobs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "hint";
+    empty.textContent = activeFilter === "aux" ? "暂无 AI 导演或网盘预热记录。" : "暂无视频生成任务，请在左侧创建。";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const j of visibleJobs) {
     const row = document.createElement("div");
     row.className = "history-item";
     const left = document.createElement("div");
     const title = document.createElement("strong");
     title.textContent = `${j.title || j.job_id} (${j.duration_sec}s · ${String(j.mode || "free").toUpperCase()} · ${j.gpu})`;
     const sub = document.createElement("div");
-    sub.className = "hint";
-    sub.textContent = `${j.created_at || ""} · ${j.status_text || ""}`;
+    sub.className = "hint history-item-sub";
+    let statusBrief = String(j.status_text || "").trim();
+    if (statusBrief.includes("冷却期") || statusBrief.includes("暂不盲打 /assign")) {
+      statusBrief = "免费算力池冷却中，断点已保留，稍后可续拍（点「查看」看日志）";
+    } else if (statusBrief.length > 90) {
+      statusBrief = statusBrief.slice(0, 88) + "…";
+    }
+    sub.textContent = `${j.created_at || ""} · ${statusBrief}`;
     left.appendChild(title);
     left.appendChild(sub);
+
+    if (j.hybrid_fallback && j.hybrid_fallback.triggered) {
+      const fbRow = document.createElement("div");
+      fbRow.className = "history-hybrid-bar";
+      const fbLabel = document.createElement("span");
+      fbLabel.className = "hint";
+      fbLabel.style.margin = "0";
+      fbLabel.textContent = "⚡ 混合流已触发 2轮/3m 熔断：";
+      fbRow.appendChild(fbLabel);
+
+      const btnL4 = document.createElement("button");
+      btnL4.type = "button";
+      btnL4.className = "btn xs primary";
+      btnL4.textContent = "一键切 Pro L4 补图并出片";
+      btnL4.addEventListener("click", () => {
+        triggerHybridHandoffPro(j.job_id, { targetGpu: "l4", autoStart: true, triggerBtn: btnL4 });
+      });
+      fbRow.appendChild(btnL4);
+
+      const anchorJobs = getAnchorCandidateJobs(j.job_id);
+      const reuseSel = document.createElement("select");
+      reuseSel.className = "hybrid-anchor-select";
+      reuseSel.setAttribute("aria-label", "选择复用定妆图的任务");
+      const curOpt = document.createElement("option");
+      curOpt.value = j.job_id;
+      curOpt.textContent = "当前任务定妆图";
+      reuseSel.appendChild(curOpt);
+      for (const aj of anchorJobs) {
+        if (aj.job_id === j.job_id) continue;
+        const opt = document.createElement("option");
+        opt.value = aj.job_id;
+        opt.textContent = `复用：${aj.title || aj.job_id}`;
+        reuseSel.appendChild(opt);
+      }
+      fbRow.appendChild(reuseSel);
+
+      const btnReuse = document.createElement("button");
+      btnReuse.type = "button";
+      btnReuse.className = "btn xs";
+      btnReuse.textContent = "复用已有定妆图直进 Pro";
+      btnReuse.addEventListener("click", () => {
+        triggerHybridHandoffPro(j.job_id, {
+          targetGpu: "l4",
+          reuseAnchorJobId: reuseSel.value || j.job_id,
+          autoStart: true,
+          triggerBtn: btnReuse,
+        });
+      });
+      fbRow.appendChild(btnReuse);
+      left.appendChild(fbRow);
+    }
 
     const right = document.createElement("div");
     right.style.display = "flex";
@@ -1841,7 +2363,7 @@ function renderJobHistory() {
       if (hasCompletedAct || j.phase === "production" || j.drive_cache || (j.audition && j.audition.mp4_path)) {
         const resBtn = document.createElement("button");
         resBtn.type = "button";
-        resBtn.className = "btn small primary";
+        resBtn.className = "btn small";
         resBtn.textContent = "断点续拍";
         resBtn.addEventListener("click", () => {
           const crossMode = j.mode && j.mode !== state.mode;
@@ -2019,6 +2541,24 @@ async function loadPresets() {
     }
   }
   state.templates = data.templates || {};
+  state.h3Blueprints = data.h3_blueprints || {};
+  const bpSelInit = $("blueprintSelect");
+  if (bpSelInit) {
+    const curBp = bpSelInit.value || "";
+    bpSelInit.replaceChildren();
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "⚡ 载入 H3 实测快切蓝图（0 AI 直出）";
+    bpSelInit.appendChild(defOpt);
+    for (const bp of Object.values(state.h3Blueprints)) {
+      if (!bp || !bp.key) continue;
+      const opt = document.createElement("option");
+      opt.value = bp.key;
+      opt.textContent = bp.name || bp.key;
+      bpSelInit.appendChild(opt);
+    }
+    if (curBp && state.h3Blueprints[curBp]) bpSelInit.value = curBp;
+  }
   if (data.director_models && typeof data.director_models === "object") {
     state.directorModels = data.director_models;
     const dSel = $("directorModelSelect");
@@ -2064,8 +2604,12 @@ async function loadPresets() {
     applyDrivePreferences(data.drive_preferences);
   }
 
-  if (!$("sceneLockInput").value.trim() && state.templates.dance) {
-    applyTemplate("dance");
+  if (!$("sceneLockInput").value.trim()) {
+    if (state.templates.drama_rain) {
+      applyTemplate("drama_rain");
+    } else if (state.templates.dance) {
+      applyTemplate("dance");
+    }
   }
   updateActVisibility();
 }
@@ -2130,7 +2674,10 @@ async function loadJobs() {
     updateGlobalActiveGuardBanner();
     checkAutoResumeBanner();
     const liveDirector = state.jobs.find(
-      (j) => j.job_type === "director_suggest" && (j.state === "running" || j.state === "waiting_gpu")
+      (j) =>
+        j.job_type === "director_suggest" &&
+        (j.state === "running" || j.state === "waiting_gpu") &&
+        j.job_id !== window.__H3_INLINE_DIRECTOR_JOB_ID
     );
     if (!state.directorJobId && liveDirector) {
       state.directorJobId = liveDirector.job_id;
@@ -2205,23 +2752,35 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   const acts = getVisibleActInputs().map((ta) => ta.value.trim());
 
   const fd = new FormData();
-  fd.append("mode", state.mode);
+  const compatMode = state.mode === "pro" ? "pro" : "free";
+  fd.append("mode", compatMode);
+  fd.append("compute_mode", state.mode);
   fd.append("accounts_json", JSON.stringify(accounts));
   fd.append("account_tiers_json", JSON.stringify(tiers));
-  fd.append("gpu", state.mode === "free" ? "T4" : ($("gpuSelect").value || "L4"));
+  fd.append("gpu", state.mode === "pro" ? ($("gpuSelect").value || "L4") : "T4");
   fd.append("high_mem", state.mode === "pro" && $("highMemCheck").checked ? "true" : "false");
   fd.append("duration_sec", String(getSelectedDuration()));
   fd.append("pacing_mode", getSelectedPacingMode());
   fd.append("preset_key", $("presetSelect").value || "balanced");
   fd.append("scene_lock", sceneLock);
   fd.append("acts_json", JSON.stringify(acts));
+  if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.collectActEnvs === "function") {
+    const actEnvs = window.H3WorkbenchUx.collectActEnvs();
+    if (actEnvs.length > 0) fd.append("act_envs_json", JSON.stringify(actEnvs));
+  }
   fd.append("soundscape", $("soundscapeInput").value.trim());
   fd.append("seed", String(parseInt($("seedInput").value || "2028", 10) || 2028));
   fd.append("title", $("titleInput").value.trim());
-  fd.append("skip_audition", skipAudition ? "true" : "false");
+  const multiRefFiles =
+    window.H3WorkbenchUx && typeof window.H3WorkbenchUx.getRefFiles === "function"
+      ? window.H3WorkbenchUx.getRefFiles()
+      : (refFile ? [refFile] : []);
+  const isMultiRefSubmit = multiRefFiles.length >= 2;
+  fd.append("skip_audition", (skipAudition || isMultiRefSubmit) ? "true" : "false");
   fd.append("wait_policy", $("waitPolicySelect").value || "balanced_15m");
   fd.append("audition_preset", ($("auditionPresetSelect") && $("auditionPresetSelect").value) || "balanced");
   fd.append("audition_mode", ($("auditionModeSelect") && $("auditionModeSelect").value) || "t2i");
+  fd.append("audition_candidates", ($("auditionCandidatesSelect") && $("auditionCandidatesSelect").value) || "2");
   fd.append("use_storyboard", $("useStoryboardCheck") ? ($("useStoryboardCheck").checked ? "true" : "false") : "true");
   fd.append("auto_preview", $("autoPreviewCheck") ? ($("autoPreviewCheck").checked ? "true" : "false") : "true");
   fd.append("drive_cache", $("driveCacheCheck") ? ($("driveCacheCheck").checked ? "true" : "false") : "true");
@@ -2234,10 +2793,23 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   if ($("goalMaxHoursSelect")) fd.append("goal_max_hours", $("goalMaxHoursSelect").value || "6");
   if ($("goalMinCcuInput")) fd.append("goal_min_ccu_guard", $("goalMinCcuInput").value || "15");
   if (state.reuseWarmJobId) fd.append("reuse_warm_job_id", state.reuseWarmJobId);
-  if (refFile) fd.append("ref_image", refFile);
+  if (isMultiRefSubmit) {
+    const mrCfg =
+      window.H3WorkbenchUx && typeof window.H3WorkbenchUx.getMultiRefConfig === "function"
+        ? window.H3WorkbenchUx.getMultiRefConfig()
+        : { mode: "chain", aspect: "auto" };
+    fd.append("multi_ref_mode", mrCfg.mode || "chain");
+    fd.append("multi_ref_aspect", mrCfg.aspect || "auto");
+    multiRefFiles.forEach((f) => fd.append("ref_images", f));
+  } else if (multiRefFiles.length === 1) {
+    fd.append("ref_image", multiRefFiles[0]);
+  } else if (refFile) {
+    fd.append("ref_image", refFile);
+  }
   const bgmFile = $("bgmAudioInput").files[0] || null;
   if (bgmFile) fd.append("bgm_audio", bgmFile);
 
+  requestNotificationPermissionIfNeeded();
   const btnStart = $("btnStartAudition");
   const btnSkip = $("btnSkipAudition");
   btnStart.disabled = true;
@@ -2433,6 +3005,123 @@ function openInterrupt412Dialog(accounts412) {
   cDlg.showModal();
 }
 
+function requestNotificationPermissionIfNeeded() {
+  if ("Notification" in window && Notification.permission === "default") {
+    try {
+      const p = Notification.requestPermission();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {}
+  }
+}
+
+function checkSingleBeatGuard() {
+  const warnEl = $("singleBeatWarn");
+  if (!warnEl) return;
+  const pacing = ($("pacingModeSelect") && $("pacingModeSelect").value) || "narrative";
+  const dur = typeof getSelectedDuration === "function" ? getSelectedDuration() : 15;
+  if (pacing !== "narrative" || dur < 15) {
+    warnEl.hidden = true;
+    return;
+  }
+  let hasSingle = false;
+  for (let i = 1; i <= 4; i++) {
+    const box = document.querySelector(`.act-field[data-act="${i}"]`);
+    const ta = $(`act${i}Input`);
+    if (box && !box.hidden && ta) {
+      const v = (ta.value || "").trim();
+      if (v.length >= 6 && !v.includes("||")) {
+        hasSingle = true;
+        break;
+      }
+    }
+  }
+  warnEl.hidden = !hasSingle;
+}
+
+function syncSimpleAutoFinishFromGoal() {
+  const simpleAuto = $("simpleAutoFinishCheck");
+  const autoOn = Boolean(
+    $("goalModeCheck") && $("goalModeCheck").checked &&
+    $("goalAutoAnchorCheck") && $("goalAutoAnchorCheck").checked
+  );
+  if (simpleAuto) {
+    simpleAuto.checked = autoOn;
+  }
+  if (typeof window._syncStartLabel === "function") window._syncStartLabel();
+}
+
+function syncScenarioCards() {
+  const cards = document.querySelectorAll("#scenarioCards .scenario-card");
+  if (!cards.length) return;
+  const isRemixActive = Boolean(document.querySelector('.workbench-tab.active[data-tab="remix"]'));
+  const dur = typeof getSelectedDuration === "function" ? getSelectedDuration() : 15;
+  const pacing = ($("pacingModeSelect") && $("pacingModeSelect").value) || "narrative";
+  let activeSc = "";
+  if (isRemixActive) {
+    activeSc = "remix";
+  } else if (dur >= 30 && pacing === "fast_cut") {
+    activeSc = "drama_fast";
+  } else if (pacing === "narrative" || dur <= 15) {
+    activeSc = "continuous";
+  }
+  cards.forEach((c) => {
+    c.classList.toggle("active", c.getAttribute("data-scenario") === activeSc);
+  });
+}
+
+function renderRemixFrames(frames) {
+  const list = Array.isArray(frames) ? frames : (state.remixExtractedFrames || []);
+  const grid = $("remixFramesGrid");
+  const submitRow = $("remixSubmitRow");
+  if (grid) {
+    grid.replaceChildren();
+    list.forEach((fr, idx) => {
+      const card = document.createElement("div");
+      card.className = "remix-frame-card";
+
+      const title = document.createElement("div");
+      title.className = "remix-frame-title";
+      title.textContent = `关键帧 #${fr.index}（${fr.timestamp}s）`;
+
+      const img = document.createElement("img");
+      img.className = "remix-frame-img";
+      img.src = String(fr.url || "");
+      img.alt = `关键帧 ${fr.index}`;
+
+      const actions = document.createElement("div");
+      actions.className = "remix-frame-actions";
+
+      const dlLink = document.createElement("a");
+      dlLink.className = "btn xs";
+      dlLink.href = `${String(fr.url || "")}?download=1`;
+      dlLink.setAttribute("download", "");
+      dlLink.textContent = "下载原帧";
+
+      const replaceLbl = document.createElement("label");
+      replaceLbl.className = "hint";
+      replaceLbl.style.margin = "0";
+      replaceLbl.textContent = "替换新主角图：";
+
+      const replaceInput = document.createElement("input");
+      replaceInput.type = "file";
+      replaceInput.id = `remixReplace${idx + 1}`;
+      replaceInput.accept = "image/png,image/jpeg,image/webp";
+      replaceLbl.appendChild(replaceInput);
+
+      actions.appendChild(dlLink);
+      actions.appendChild(replaceLbl);
+
+      card.appendChild(title);
+      card.appendChild(img);
+      card.appendChild(actions);
+      grid.appendChild(card);
+    });
+    grid.hidden = list.length === 0;
+  }
+  if ($("remixFramesEmpty")) $("remixFramesEmpty").hidden = list.length > 0;
+  if (submitRow) submitRow.hidden = list.length < 2;
+}
+
 function wireEvents() {
   document.querySelectorAll('input[name="compute_mode"]').forEach((r) => {
     r.addEventListener("change", () => {
@@ -2449,9 +3138,33 @@ function wireEvents() {
     markSpecFormEditedByUser();
   });
   $("presetSelect").addEventListener("change", () => {
+    renderPresetTierCards();
     updateEtaBadge();
     markSpecFormEditedByUser();
+    checkHallucinationWarning();
   });
+  if ($("btnHybridHandoffL4")) {
+    $("btnHybridHandoffL4").addEventListener("click", () => {
+      if (!state.activeJobId) return;
+      triggerHybridHandoffPro(state.activeJobId, {
+        targetGpu: "l4",
+        autoStart: true,
+        triggerBtn: $("btnHybridHandoffL4"),
+      });
+    });
+  }
+  if ($("btnHybridReuseAnchorPro")) {
+    $("btnHybridReuseAnchorPro").addEventListener("click", () => {
+      if (!state.activeJobId) return;
+      const reuseId = ($("hybridReuseAnchorSelect") && $("hybridReuseAnchorSelect").value) || state.activeJobId;
+      triggerHybridHandoffPro(state.activeJobId, {
+        targetGpu: "l4",
+        reuseAnchorJobId: reuseId,
+        autoStart: true,
+        triggerBtn: $("btnHybridReuseAnchorPro"),
+      });
+    });
+  }
   if ($("auditionPresetSelect")) {
     $("auditionPresetSelect").addEventListener("change", () => {
       updateEtaBadge();
@@ -2515,6 +3228,7 @@ function wireEvents() {
   document.querySelectorAll(".workbench-tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
       switchWorkbenchTab(tabBtn.getAttribute("data-tab") || "script");
+      syncScenarioCards();
     });
   });
 
@@ -2886,8 +3600,6 @@ function wireEvents() {
     $("btnRemixExtract").addEventListener("click", async () => {
       const fileInput = $("remixVideoInput");
       const stEl = $("remixExtractStatus");
-      const grid = $("remixFramesGrid");
-      const submitRow = $("remixSubmitRow");
       const vid = fileInput && fileInput.files && fileInput.files[0];
       if (!vid) {
         showFormError("请先选择要二创的源视频文件（MP4/WebM/MOV）。");
@@ -2904,53 +3616,7 @@ function wireEvents() {
         state.remixStagingId = res.staging_id || "";
         state.remixExtractedFrames = Array.isArray(res.frames) ? res.frames : [];
         if (stEl) stEl.textContent = `已提取 ${state.remixExtractedFrames.length} 帧（源时长 ${res.duration_sec}s），可按需替换任意主角帧`;
-        if (grid) {
-          grid.replaceChildren();
-          state.remixExtractedFrames.forEach((fr, idx) => {
-            const card = document.createElement("div");
-            card.className = "remix-frame-card";
-
-            const title = document.createElement("div");
-            title.className = "remix-frame-title";
-            title.textContent = `关键帧 #${fr.index}（${fr.timestamp}s）`;
-
-            const img = document.createElement("img");
-            img.className = "remix-frame-img";
-            img.src = String(fr.url || "");
-            img.alt = `关键帧 ${fr.index}`;
-
-            const actions = document.createElement("div");
-            actions.className = "remix-frame-actions";
-
-            const dlLink = document.createElement("a");
-            dlLink.className = "btn xs";
-            dlLink.href = `${String(fr.url || "")}?download=1`;
-            dlLink.setAttribute("download", "");
-            dlLink.textContent = "下载原帧";
-
-            const replaceLbl = document.createElement("label");
-            replaceLbl.className = "hint";
-            replaceLbl.style.margin = "0";
-            replaceLbl.textContent = "替换新主角图：";
-
-            const replaceInput = document.createElement("input");
-            replaceInput.type = "file";
-            replaceInput.id = `remixReplace${idx + 1}`;
-            replaceInput.accept = "image/png,image/jpeg,image/webp";
-            replaceLbl.appendChild(replaceInput);
-
-            actions.appendChild(dlLink);
-            actions.appendChild(replaceLbl);
-
-            card.appendChild(title);
-            card.appendChild(img);
-            card.appendChild(actions);
-            grid.appendChild(card);
-          });
-          grid.hidden = false;
-        }
-        if ($("remixFramesEmpty")) $("remixFramesEmpty").hidden = state.remixExtractedFrames.length > 0;
-        if (submitRow) submitRow.hidden = state.remixExtractedFrames.length < 2;
+        renderRemixFrames(state.remixExtractedFrames);
       } catch (err) {
         if (stEl) stEl.textContent = `提取失败：${err.message}`;
         showFormError(`提取关键帧失败：${err.message}`);
@@ -2997,11 +3663,17 @@ function wireEvents() {
     fd.append("seed", String(parseInt($("seedInput").value || "2028", 10) || 2028));
     fd.append("title", ($("titleInput").value || "").trim() || "remix_bridge");
     fd.append("skip_audition", "true");
+    fd.append("wait_policy", ($("waitPolicySelect") && $("waitPolicySelect").value) || "balanced_15m");
+    fd.append("auto_preview", $("autoPreviewCheck") ? ($("autoPreviewCheck").checked ? "true" : "false") : "true");
     fd.append("drive_cache", $("driveCacheCheck") ? ($("driveCacheCheck").checked ? "true" : "false") : "true");
     fd.append("drive_cache_account", ($("driveCacheAccountSelect") && $("driveCacheAccountSelect").value) || "auto");
     fd.append("drive_check_updates", $("driveCheckUpdatesCheck") ? ($("driveCheckUpdatesCheck").checked ? "true" : "false") : "true");
     if (forceInterrupt) fd.append("force_interrupt", "true");
     if (allowParallel) fd.append("allow_parallel", "true");
+    if ($("goalModeCheck")) fd.append("goal_mode", $("goalModeCheck").checked ? "true" : "false");
+    if ($("goalAutoAnchorCheck")) fd.append("goal_auto_anchor", $("goalAutoAnchorCheck").checked ? "true" : "false");
+    if ($("goalMaxHoursSelect")) fd.append("goal_max_hours", $("goalMaxHoursSelect").value || "6");
+    if ($("goalMinCcuInput")) fd.append("goal_min_ccu_guard", $("goalMinCcuInput").value || "15");
     if (state.reuseWarmJobId) fd.append("reuse_warm_job_id", state.reuseWarmJobId);
     const bgmFile = $("bgmAudioInput").files[0] || null;
     if (bgmFile) fd.append("bgm_audio", bgmFile);
@@ -3011,6 +3683,7 @@ function wireEvents() {
         fd.append(`remix_frame_${i}`, inp.files[0]);
       }
     }
+    requestNotificationPermissionIfNeeded();
     const btn = $("btnStartRemix");
     btn.disabled = true;
     try {
@@ -3256,6 +3929,12 @@ function wireEvents() {
   if ($("goalModeCheck")) {
     $("goalModeCheck").addEventListener("change", () => {
       syncGoalWaitPolicyLink($("goalModeCheck").checked, false);
+      syncSimpleAutoFinishFromGoal();
+    });
+  }
+  if ($("goalAutoAnchorCheck")) {
+    $("goalAutoAnchorCheck").addEventListener("change", () => {
+      syncSimpleAutoFinishFromGoal();
     });
   }
   if ($("btnGoalManualStop")) {
@@ -3355,39 +4034,62 @@ async function boot() {
   loadDriveStatus();
   window.setInterval(loadHealth, 60000);
 
+  state.pollInFlight = false;
+  state.lastNotifiedCompletedId = "";
   state.pollTimer = window.setInterval(async () => {
-    const prevState = state.activeJob ? state.activeJob.state : "";
-    const prevWarm = Boolean(state.activeJob && state.activeJob.warm_lease && state.activeJob.warm_lease.active);
-    let newState = prevState;
-    let newWarm = prevWarm;
-    if (state.activeJobId) {
-      try {
-        const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
-        if (res && res.job) {
-          renderActiveJob(res.job);
-          newState = res.job.state;
-          newWarm = Boolean(res.job.warm_lease && res.job.warm_lease.active);
+    if (state.pollInFlight) return;
+    state.pollInFlight = true;
+    try {
+      const prevJobId = state.activeJob ? state.activeJob.job_id : "";
+      const prevState = state.activeJob ? state.activeJob.state : "";
+      const prevWarm = Boolean(state.activeJob && state.activeJob.warm_lease && state.activeJob.warm_lease.active);
+      let newState = prevState;
+      let newWarm = prevWarm;
+      if (state.activeJobId) {
+        try {
+          const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
+          if (res && res.job) {
+            renderActiveJob(res.job);
+            newState = res.job.state;
+            newWarm = Boolean(res.job.warm_lease && res.job.warm_lease.active);
+            if (
+              prevJobId === res.job.job_id &&
+              prevState &&
+              prevState !== "completed" &&
+              newState === "completed" &&
+              state.lastNotifiedCompletedId !== res.job.job_id
+            ) {
+              state.lastNotifiedCompletedId = res.job.job_id;
+              if ("Notification" in window && Notification.permission === "granted") {
+                try {
+                  new Notification("Colab MiniMax-H3 Studio", { body: "🎉 你的视频已生成完毕，点击查看并下载！" });
+                } catch {}
+              }
+            }
+          }
+        } catch {
+          // Ignore transient poll error
         }
-      } catch {
-        // Ignore transient poll error
       }
-    }
-    let directorLive = false;
-    if (state.directorJobId && state.directorJobId !== state.activeJobId) {
-      try {
-        const dRes = await apiJson(`/api/jobs/${encodeURIComponent(state.directorJobId)}`);
-        if (dRes && dRes.job) {
-          syncDirectorJobState(dRes.job);
-          directorLive = dRes.job.state === "running" || dRes.job.state === "waiting_gpu";
+      let directorLive = false;
+      if (state.directorJobId && state.directorJobId !== state.activeJobId) {
+        try {
+          const dRes = await apiJson(`/api/jobs/${encodeURIComponent(state.directorJobId)}`);
+          if (dRes && dRes.job) {
+            syncDirectorJobState(dRes.job);
+            directorLive = dRes.job.state === "running" || dRes.job.state === "waiting_gpu";
+          }
+        } catch {
+          // Ignore transient poll error
         }
-      } catch {
-        // Ignore transient poll error
       }
-    }
-    const isLive =
-      newState === "running" || newState === "waiting_gpu" || (newState === "awaiting_anchor" || newState === "awaiting_storyboard") || directorLive;
-    if (isLive || newState !== prevState || newWarm !== prevWarm) {
-      await loadJobs();
+      const isLive =
+        newState === "running" || newState === "waiting_gpu" || (newState === "awaiting_anchor" || newState === "awaiting_storyboard") || directorLive;
+      if (isLive || newState !== prevState || newWarm !== prevWarm) {
+        await loadJobs();
+      }
+    } finally {
+      state.pollInFlight = false;
     }
   }, 2500);
 }
@@ -3583,15 +4285,212 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   const audModeSel = $("auditionModeSelect");
+  const audCandSel = $("auditionCandidatesSelect");
   const btnStart = $("btnStartAudition");
   if (audModeSel && btnStart) {
     const syncStartLabel = () => {
-      btnStart.textContent = audModeSel.value === "t2i"
-        ? "第 1 步：文生图生成 4 张角色定妆照（极速）"
-        : "第 1 步：5 秒快速试镜（先看主角与画风）";
+      if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.refreshFlowUi === "function") {
+        window.H3WorkbenchUx.refreshFlowUi();
+        return;
+      }
+      const autoOn = Boolean(
+        ($("simpleAutoFinishCheck") && $("simpleAutoFinishCheck").checked) ||
+        ($("goalModeCheck") && $("goalModeCheck").checked && $("goalAutoAnchorCheck") && $("goalAutoAnchorCheck").checked)
+      );
+      btnStart.textContent = autoOn ? "开始全自动生成" : "先拍 5s 样片（确认后出全片）";
     };
     audModeSel.addEventListener("change", syncStartLabel);
+    if (audCandSel) audCandSel.addEventListener("change", syncStartLabel);
+    window._syncStartLabel = syncStartLabel;
     syncStartLabel();
+  }
+
+  // --- Novice Simple Mode vs Pro Mode Toggle ---
+  const btnUiMode = $("btnUiModeToggle");
+  const applyUiMode = (mode) => {
+    const isSimple = mode !== "pro";
+    document.body.classList.toggle("ui-simple", isSimple);
+    try { localStorage.setItem("h3_ui_mode", isSimple ? "simple" : "pro"); } catch {}
+    if (btnUiMode) {
+      btnUiMode.textContent = isSimple ? "极简模式 · 切专业" : "专业模式 · 切极简";
+    }
+    if (typeof window._syncStartLabel === "function") window._syncStartLabel();
+  };
+  let savedUiMode = "simple";
+  try { savedUiMode = localStorage.getItem("h3_ui_mode") || "simple"; } catch {}
+  applyUiMode(savedUiMode);
+  if (btnUiMode) {
+    btnUiMode.addEventListener("click", () => {
+      applyUiMode(document.body.classList.contains("ui-simple") ? "pro" : "simple");
+    });
+  }
+
+  // --- 3-Light Readiness Bar ---
+  const setReadyLight = (dotId, textId, level, text) => {
+    const dot = $(dotId);
+    const lbl = $(textId);
+    if (dot) dot.className = `ready-dot ${level}`;
+    if (lbl) lbl.textContent = text;
+  };
+  const syncReadinessFromState = () => {
+    const modeAccts = (state.accounts || []).filter((a) => (a.tier || "free") === state.mode);
+    if (modeAccts.length > 0) {
+      setReadyLight("readyAccountDot", "readyAccountText", "ok", `① Google 账号就绪（${modeAccts.length} 个）`);
+    } else {
+      setReadyLight("readyAccountDot", "readyAccountText", "err", "① 未绑定可用账号（请点右上角登录）");
+    }
+    if (state.driveStatus && state.driveStatus.enabled) {
+      setReadyLight("readyCacheDot", "readyCacheText", "ok", `③ 加速缓存就绪（剩余 ${state.driveStatus.storage_free_gb || "?"}GB）`);
+    } else if (state.driveStatus) {
+      setReadyLight("readyCacheDot", "readyCacheText", "warn", "③ 加速缓存未启用（可直连拍片，稍慢）");
+    }
+  };
+  const probeCloudReadiness = async () => {
+    try {
+      const res = await apiJson("/api/colab-mcp/status");
+      if (res && res.reachable) {
+        setReadyLight("readyNetDot", "readyNetText", "ok", `② 云端通道通畅（${res.elapsed_ms || 0}ms）`);
+      } else {
+        setReadyLight("readyNetDot", "readyNetText", "warn", "② 云端通道受限（请检查代理或网络）");
+      }
+    } catch {
+      setReadyLight("readyNetDot", "readyNetText", "warn", "② 云端通道探测超时（请检查代理）");
+    }
+  };
+  probeCloudReadiness();
+  setInterval(syncReadinessFromState, 2500);
+  setTimeout(syncReadinessFromState, 1200);
+
+  // --- 3 Scenario Cards Auto-Linkage ---
+  document.querySelectorAll("#scenarioCards .scenario-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      const sc = card.getAttribute("data-scenario") || "drama_fast";
+      document.querySelectorAll("#scenarioCards .scenario-card").forEach((c) => c.classList.toggle("active", c === card));
+      if (sc === "remix") {
+        if ($("pacingModeSelect")) $("pacingModeSelect").value = "fast_cut";
+        switchWorkbenchTab("remix");
+        return;
+      }
+      const dur30 = $("dur30");
+      if (dur30 && !dur30.checked) {
+        dur30.checked = true;
+        dur30.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      if (sc === "drama_fast") {
+        if ($("pacingModeSelect")) {
+          $("pacingModeSelect").value = "fast_cut";
+          $("pacingModeSelect").dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        if ($("auditionModeSelect")) $("auditionModeSelect").value = "t2i";
+        if ($("auditionCandidatesSelect")) $("auditionCandidatesSelect").value = "2";
+        if ($("useStoryboardCheck")) $("useStoryboardCheck").checked = false;
+      } else if (sc === "continuous") {
+        if ($("pacingModeSelect")) {
+          $("pacingModeSelect").value = "narrative";
+          $("pacingModeSelect").dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        if ($("auditionModeSelect")) $("auditionModeSelect").value = "t2i";
+        if ($("auditionCandidatesSelect")) $("auditionCandidatesSelect").value = "2";
+        if ($("useStoryboardCheck")) $("useStoryboardCheck").checked = false;
+      }
+      if (typeof window._syncStartLabel === "function") window._syncStartLabel();
+      checkSingleBeatGuard();
+    });
+  });
+
+  // --- Quick One-Sentence Idea Bar & Single-Beat Guard ---
+  const triggerDirectorWithIdea = (ideaText) => {
+    const clean = String(ideaText || "").trim();
+    if (!clean) return;
+    switchWorkbenchTab("director");
+    if ($("directorIdeaInput")) $("directorIdeaInput").value = clean;
+    if ($("btnDirectorSuggest") && !$("btnDirectorSuggest").disabled) {
+      $("btnDirectorSuggest").click();
+    }
+  };
+  if ($("btnQuickIdeaGo") && $("quickIdeaInput")) {
+    $("btnQuickIdeaGo").addEventListener("click", () => {
+      triggerDirectorWithIdea($("quickIdeaInput").value);
+    });
+  }
+  syncScenarioCards();
+  for (let i = 1; i <= 4; i++) {
+    const ta = $(`act${i}Input`);
+    if (ta) ta.addEventListener("input", checkSingleBeatGuard);
+  }
+  if ($("pacingModeSelect")) $("pacingModeSelect").addEventListener("change", checkSingleBeatGuard);
+  if ($("btnSingleBeatExpand")) {
+    $("btnSingleBeatExpand").addEventListener("click", () => {
+      const parts = [];
+      const lock = ($("sceneLockInput") && $("sceneLockInput").value.trim()) || "";
+      if (lock) parts.push(`场景与主角：${lock}`);
+      for (let i = 1; i <= 4; i++) {
+        const ta = $(`act${i}Input`);
+        if (ta && ta.value.trim()) parts.push(`第${i}幕：${ta.value.trim()}`);
+      }
+      triggerDirectorWithIdea(parts.join("\n"));
+    });
+  }
+
+  // --- Simple Auto-Finish Switch Sync ---
+  const simpleAuto = $("simpleAutoFinishCheck");
+  const syncAutoFinish = () => {
+    if (!simpleAuto) return;
+    const on = Boolean(simpleAuto.checked);
+    if ($("goalModeCheck")) {
+      $("goalModeCheck").checked = on;
+    }
+    if ($("goalAutoAnchorCheck")) {
+      $("goalAutoAnchorCheck").checked = on;
+    }
+    syncGoalWaitPolicyLink(on, false);
+    if (typeof window._syncStartLabel === "function") window._syncStartLabel();
+  };
+  if (simpleAuto) {
+    simpleAuto.addEventListener("change", syncAutoFinish);
+    if (document.body.classList.contains("ui-simple")) {
+      syncAutoFinish();
+    } else {
+      syncSimpleAutoFinishFromGoal();
+    }
+  }
+
+  // --- Final Output Closed-Loop Buttons ---
+  if ($("btnFinalToRemix")) {
+    $("btnFinalToRemix").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      const btn = $("btnFinalToRemix");
+      btn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append("source_job_id", state.activeJobId);
+        fd.append("count", "3");
+        const res = await apiJson("/api/remix/extract-frames", { method: "POST", body: fd });
+        state.remixStagingId = res.staging_id || "";
+        state.remixExtractedFrames = Array.isArray(res.frames) ? res.frames : [];
+        renderRemixFrames(state.remixExtractedFrames);
+        switchWorkbenchTab("remix");
+        syncScenarioCards();
+        if ($("remixExtractStatus")) {
+          $("remixExtractStatus").textContent = `✅ 已直接从当前成片提取 ${state.remixExtractedFrames.length} 张关键帧，替换主角帧即可开拍！`;
+        }
+      } catch (err) {
+        showFormError(`导入成片到二创失败: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($("btnFinalUpgradeHq")) {
+    $("btnFinalUpgradeHq").addEventListener("click", () => {
+      if ($("presetSelect")) {
+        $("presetSelect").value = "quality_480p";
+        $("presetSelect").dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      switchWorkbenchTab("script");
+      syncScenarioCards();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
   }
   const btnContSb = $("btnContinueStoryboard");
   if (btnContSb) {
@@ -3628,6 +4527,163 @@ document.addEventListener("DOMContentLoaded", () => {
         showFormError(`启动 FL2VA 连拍失败: ${err.message}`);
       } finally {
         btnConfSb.disabled = false;
+      }
+    });
+  }
+
+  // Prompt quality toolbar: H3 blueprints, deterministic autofix & BYO-Chat copy/import
+  function _getActiveDurationSec() {
+    const chk = document.querySelector('input[name="duration_sec"]:checked');
+    return chk ? parseInt(chk.value, 10) || 30 : 30;
+  }
+  function _collectActInputs() {
+    return Array.from(document.querySelectorAll("#actsGrid .act-raw-ta")).filter((el) => {
+      const box = el.closest(".act-field");
+      return !box || !box.hidden;
+    });
+  }
+  function _applyScriptPayload(data) {
+    if (!data) return;
+    if (data.duration_sec) {
+      const rad = document.querySelector(`input[name="duration_sec"][value="${data.duration_sec}"]`);
+      if (rad) {
+        rad.checked = true;
+        rad.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+    if (data.pacing_mode && $("pacingModeSelect")) {
+      $("pacingModeSelect").value = data.pacing_mode;
+      $("pacingModeSelect").dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (data.preset_key && $("presetSelect")) {
+      $("presetSelect").value = data.preset_key;
+      $("presetSelect").dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (typeof data.scene_lock === "string" && $("sceneLockInput")) {
+      $("sceneLockInput").value = data.scene_lock;
+    }
+    if (typeof data.soundscape === "string" && $("soundscapeInput")) {
+      $("soundscapeInput").value = data.soundscape;
+    }
+    if (Array.isArray(data.acts)) {
+      if (typeof ensureActFields === "function") {
+        ensureActFields(data.acts.length);
+        updateActVisibility();
+      }
+      const inputs = _collectActInputs();
+      inputs.forEach((ta, i) => {
+        if (i < data.acts.length) {
+          ta.value = String(data.acts[i] || "");
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+      if (typeof updateActVisibility === "function") {
+        updateActVisibility();
+      }
+    }
+    checkHallucinationWarning();
+  }
+  function _showPromptQualityInfo(msg) {
+    const el = $("promptLintWarn");
+    if (el) {
+      el.className = "alert-box free";
+      el.textContent = msg;
+      el.hidden = false;
+    }
+  }
+  const bpSel = $("blueprintSelect");
+  if (bpSel) {
+    bpSel.addEventListener("change", () => {
+      const key = bpSel.value;
+      const bps = state.h3Blueprints || {};
+      if (key && bps[key]) {
+        _applyScriptPayload(bps[key]);
+        if ($("titleInput") && !$("titleInput").value.trim()) {
+          $("titleInput").value = key;
+        }
+        _showPromptQualityInfo(`✅ 已载入实测快切蓝图「${bps[key].name || key}」（已自动切至 ${bps[key].pacing_mode || "fast_cut"} + ${bps[key].preset_key || "balanced"}）。`);
+      }
+    });
+  }
+  const btnAutofix = $("btnPromptAutofix");
+  if (btnAutofix) {
+    btnAutofix.addEventListener("click", async () => {
+      const actEls = _collectActInputs();
+      btnAutofix.disabled = true;
+      try {
+        const res = await apiJson("/api/prompt/autofix", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scene_lock: $("sceneLockInput") ? $("sceneLockInput").value : "",
+            acts: actEls.map((el) => el.value || ""),
+            pacing_mode: $("pacingModeSelect") ? $("pacingModeSelect").value : "fast_cut",
+            preset_key: $("presetSelect") ? $("presetSelect").value : "balanced",
+          }),
+        });
+        _applyScriptPayload({ scene_lock: res.scene_lock, acts: res.acts });
+        _showPromptQualityInfo(`✅ 已自动清洗冻结/浮空词，当前提示词健康评分：${(res.lint && res.lint.score) || 100}/100`);
+      } catch (err) {
+        showFormError(`自动清洗失败: ${err.message}`);
+      } finally {
+        btnAutofix.disabled = false;
+      }
+    });
+  }
+  const btnCopyByo = $("btnCopyByoPack");
+  if (btnCopyByo) {
+    btnCopyByo.addEventListener("click", async () => {
+      const idea = ($("directorIdeaInput") && $("directorIdeaInput").value.trim()) ||
+        ($("sceneLockInput") && $("sceneLockInput").value.trim()) ||
+        "30秒高燃电影动作短片";
+      btnCopyByo.disabled = true;
+      try {
+        const res = await apiJson("/api/prompt/byo-pack", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            idea,
+            duration_sec: _getActiveDurationSec(),
+            pacing_mode: $("pacingModeSelect") ? $("pacingModeSelect").value : "fast_cut",
+            existing_scene_lock: $("sceneLockInput") ? $("sceneLockInput").value : "",
+          }),
+        });
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(res.pack || "");
+          _showPromptQualityInfo("✅ 已复制「免费网页 AI 导演指令包」到剪贴板！粘贴给 Gemini/DeepSeek 后，点右侧「📥 粘贴 AI 分镜 JSON」即可回填。");
+        } else {
+          window.prompt("请手动复制以下导演指令包发给网页 AI：", res.pack || "");
+        }
+      } catch (err) {
+        showFormError(`生成指令包失败: ${err.message}`);
+      } finally {
+        btnCopyByo.disabled = false;
+      }
+    });
+  }
+  const btnImportByo = $("btnImportByoJson");
+  if (btnImportByo) {
+    btnImportByo.addEventListener("click", async () => {
+      const raw = window.prompt("请粘贴网页 AI 返回的 JSON 分镜文本（支持含 ```json 代码块）：", "");
+      if (!raw || !raw.trim()) return;
+      btnImportByo.disabled = true;
+      try {
+        const res = await apiJson("/api/prompt/import-json", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            raw_text: raw,
+            duration_sec: _getActiveDurationSec(),
+            pacing_mode: $("pacingModeSelect") ? $("pacingModeSelect").value : "fast_cut",
+            preset_key: $("presetSelect") ? $("presetSelect").value : "balanced",
+          }),
+        });
+        _applyScriptPayload(res);
+        _showPromptQualityInfo(`✅ 已成功解析并回填 AI 分镜 JSON（健康分 ${(res.lint && res.lint.score) || 100}/100）！`);
+      } catch (err) {
+        showFormError(`解析 JSON 失败: ${err.message}`);
+      } finally {
+        btnImportByo.disabled = false;
       }
     });
   }

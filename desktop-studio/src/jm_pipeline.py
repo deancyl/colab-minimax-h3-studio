@@ -24,6 +24,7 @@ try:
     from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, guard_prompt_text, split_action_into_beats
     from .video_media import (
         convert_audio_to_wav32k,
+        detect_freeze_segments,
         extract_best_tail_frame,
         extract_bridge_keyframes,
         extract_last_frame,
@@ -39,6 +40,7 @@ except (ImportError, ValueError):
     from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, guard_prompt_text, split_action_into_beats
     from video_media import (
         convert_audio_to_wav32k,
+        detect_freeze_segments,
         extract_best_tail_frame,
         extract_bridge_keyframes,
         extract_last_frame,
@@ -55,6 +57,7 @@ try:
     from .jm_common import (
         AUX_JOB_TYPES,
         AccountConflictError,
+        FreePoolCooldownPauseError,
         VALID_PRO_GPUS,
         WAIT_POLICY_MAP,
         _GPU_READY_PROBE_CODE,
@@ -74,6 +77,7 @@ except ImportError:
     from jm_common import (
         AUX_JOB_TYPES,
         AccountConflictError,
+        FreePoolCooldownPauseError,
         VALID_PRO_GPUS,
         WAIT_POLICY_MAP,
         _GPU_READY_PROBE_CODE,
@@ -116,23 +120,67 @@ def _build_storyboard_kf_prompts(
             return resolved, resolved
         return lines[0], lines[-1]
 
+    def _is_mostly_english(txt: str) -> bool:
+        s = str(txt or "")
+        ascii_letters = sum(1 for ch in s if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+        non_space = sum(1 for ch in s if not ch.isspace())
+        return non_space > 0 and (ascii_letters / non_space) >= 0.55
+
+    def _trim_beat(txt: str, max_len: int = 200) -> str:
+        clean = re.sub(r"\s+", " ", str(txt or "")).strip().rstrip(".。;；,，")
+        if len(clean) <= max_len:
+            return clean
+        cut = clean[:max_len]
+        for sep in (". ", "。", "; ", "；", ", ", "，", " "):
+            pos = cut.rfind(sep)
+            if pos >= int(max_len * 0.55):
+                return cut[:pos].rstrip(".。;；,，")
+        return cut.rstrip(".。;；,，")
+
     items: List[Dict[str, str]] = []
     for k in range(n + 1):
         if k == 0:
             open_b, _ = _act_beats(1)
+            open_c = _trim_beat(open_b, 220)
             label = "第 1 幕 · 起始帧"
-            prompt = f"第 1 幕开场起始定格画面：{open_b}。构图完整清晰，主体姿态自然，适合作为镜头起始帧。"
+            if _is_mostly_english(open_c):
+                prompt = f"Opening keyframe: {open_c}. Crisp cinematic composition with clear forward motion energy."
+            else:
+                prompt = f"第 1 幕开场起始构图：{open_c}。画面锐利清晰，人物姿态充满行进势能，适合作为首帧起势。"
         elif k == n:
             _, close_b = _act_beats(n)
+            close_c = _trim_beat(close_b, 220)
             label = f"第 {n} 幕 · 结束帧"
-            prompt = f"第 {n} 幕终幕收束定格画面：{close_b}。画面稳定收尾，主体表情与姿态自然定格。"
+            if _is_mostly_english(close_c):
+                prompt = f"Closing keyframe: {close_c}. Balanced composition with natural fabric and lighting flow."
+            else:
+                prompt = f"第 {n} 幕终幕尾声构图：{close_c}。构图完整，衣摆与光线富有自然动态张力。"
         else:
             _, prev_close = _act_beats(k)
             next_open, _ = _act_beats(k + 1)
+            prev_c = _trim_beat(prev_close, 160)
+            next_c = _trim_beat(next_open, 160)
             label = f"第 {k} 幕尾 / 第 {k + 1} 幕首"
-            prompt = f"承接第 {k} 幕收束（{prev_close}）并自然过渡到第 {k + 1} 幕开场（{next_open}）的衔接定格画面，人物与场景连贯。"
+            if _is_mostly_english(prev_c + " " + next_c):
+                prompt = (
+                    f"Transition keyframe bridging act {k} ({prev_c}) into act {k + 1} ({next_c}), "
+                    "preserving consistent character appearances, outfits, and lighting."
+                )
+            else:
+                prompt = f"承接第 {k} 幕尾声（{prev_c}）并过渡到第 {k + 1} 幕开场（{next_c}）的连贯动作关键帧，人物外观与场景一致。"
         items.append({"index": k, "label": label, "prompt": prompt})
     return items
+
+
+def _is_valid_image_file(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size <= 64:
+        return False
+    try:
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
 
 
 class ProductionPipelineMixin:
@@ -172,8 +220,11 @@ class ProductionPipelineMixin:
             (str(a).strip() for a in (job.get("acts_prompt") or []) if str(a).strip()),
             "自然流畅地完成表演动作",
         )
+        aud_act_envs = list(job.get("act_envs") or [])
+        aud_act_env_0 = str(aud_act_envs[0] or "").strip() if aud_act_envs else ""
         spec = {
             "scene_lock": job["scene_lock"],
+            "act_env": aud_act_env_0,
             "action_text": first_valid_act,
             "preset_key": aud_preset,
             "target_preset_key": str(job.get("preset_key") or aud_preset),
@@ -228,7 +279,7 @@ class ProductionPipelineMixin:
                             progress_span=(0.0, 24.5),
                         )
                         break
-                    except InterruptedError:
+                    except (InterruptedError, FreePoolCooldownPauseError):
                         raise
                     except Exception as aud_exc:
                         msg_aud = str(aud_exc)
@@ -307,6 +358,16 @@ class ProductionPipelineMixin:
                 return
 
             self._start_anchor_watcher(job_id)
+        except FreePoolCooldownPauseError as cd_exc:
+            self._log(job_id, f"⏸️ {cd_exc}")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "paused"
+                    j["error"] = ""
+                    j["active_runtime"] = None
+                    j["status_text"] = f"⏸️ {cd_exc}"
+                    self._save_job_locked(j)
         except InterruptedError:
             self._log(job_id, "🛑 5 秒试镜已取消。")
             if job["mode"] == "pro":
@@ -346,8 +407,12 @@ class ProductionPipelineMixin:
         aud_preset = str(job.get("audition_preset") or "balanced")
         if aud_preset not in PRESET_MAP:
             aud_preset = "balanced"
+        aud_cands = max(1, min(4, int(job.get("audition_candidates") or 4)))
+        t2i_act_envs = list(job.get("act_envs") or [])
+        t2i_act_env_0 = str(t2i_act_envs[0] or "").strip() if t2i_act_envs else ""
         spec = {
             "scene_lock": job["scene_lock"],
+            "act_env": t2i_act_env_0,
             "action_text": "清晰正面或四分之三身角色与核心场景要素定妆照，人物面部五官、发型、服饰与核心道具完整锐利，无运动模糊，构图干净。",
             "preset_key": aud_preset,
             "target_preset_key": str(job.get("preset_key") or aud_preset),
@@ -356,7 +421,7 @@ class ProductionPipelineMixin:
             "compute_mode": str(job.get("mode") or "free"),
             "num_frames": 1,
             "image_mode": 1,
-            "batch_size": 4,
+            "batch_size": aud_cands,
             "seed": int(job["seed"]),
             "soundscape": "",
             "image_start": "",
@@ -379,7 +444,7 @@ class ProductionPipelineMixin:
             frames_meta: List[Dict[str, Any]] = []
             cand_paths: List[Path] = []
             ts_int = int(time.time())
-            for idx in range(4):
+            for idx in range(aud_cands):
                 src_p = aud_dir / f"still_{idx:02d}.png"
                 if src_p.is_file() and src_p.stat().st_size > 64:
                     cand_p = aud_dir / f"cand_{idx + 1}.png"
@@ -432,6 +497,16 @@ class ProductionPipelineMixin:
                 return
 
             self._start_anchor_watcher(job_id)
+        except FreePoolCooldownPauseError as cd_exc:
+            self._log(job_id, f"⏸️ {cd_exc}")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "paused"
+                    j["error"] = ""
+                    j["active_runtime"] = None
+                    j["status_text"] = f"⏸️ {cd_exc}"
+                    self._save_job_locked(j)
         except InterruptedError:
             self._log(job_id, "🛑 文生图角色定妆已取消。")
             if job["mode"] == "pro":
@@ -450,7 +525,7 @@ class ProductionPipelineMixin:
                 self._stop_all_pro_sessions_for_job(job_id)
 
     def _run_storyboard_worker(self, job_id: str, *, auto_confirm: bool = False) -> None:
-        """Stage 2: Generate N+1 chained Start/End storyboard keyframes via H3 Ref2Img (image_mode=1)."""
+        """Stage 2: Generate N+1 chained Start/End storyboard keyframes via batched single-process H3 Ref2Img (image_mode=1)."""
         job = self.get_job(job_id)
         if not job:
             return
@@ -460,8 +535,6 @@ class ProductionPipelineMixin:
         sb_dir.mkdir(parents=True, exist_ok=True)
         num_acts = int(job["num_acts"])
         anchor_local = Path(str(job.get("anchor_ref_path") or ""))
-        if not anchor_local.is_file():
-            raise RuntimeError("未找到已锁定的角色定妆图，无法生成分镜关键帧。")
 
         kf_specs = _build_storyboard_kf_prompts(
             job["scene_lock"],
@@ -479,23 +552,106 @@ class ProductionPipelineMixin:
             aud_preset = "balanced"
 
         try:
-            keyframes_out: List[Dict[str, Any]] = []
+            if not anchor_local.is_file() and job.get("drive_cache") and str(job.get("anchor_ref_path") or "").strip():
+                anchor_local.parent.mkdir(parents=True, exist_ok=True)
+                if self._try_resume_file_from_drive(
+                    job_id=job_id,
+                    filename="anchor_ref.png",
+                    local_path=anchor_local,
+                    cache_account=str(job.get("drive_cache_account") or "auto"),
+                    fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                ):
+                    self._log(job_id, "☁️ 本地定妆锚点图缺失，已自动从 Google Drive 恢复以继续生成分镜！")
+            if not anchor_local.is_file():
+                raise RuntimeError("未找到已锁定的角色定妆图，无法生成分镜关键帧。")
+
+            # 1. Checkpoint resume: reuse any valid local or Drive-backed storyboard keyframes
+            keyframes_by_idx: Dict[int, Dict[str, Any]] = {}
+            pending_items: List[Dict[str, Any]] = []
+            ts_int = int(time.time())
             for k_item in kf_specs:
+                if cancel_ev.is_set() or self._shutting_down:
+                    raise InterruptedError("任务已取消")
                 k_idx = int(k_item["index"])
                 kf_png = sb_dir / f"kf_{k_idx:02d}.png"
                 custom_prompt = str(existing_kfs.get(k_idx, {}).get("prompt") or k_item["prompt"]).strip()
                 kf_seed = int(existing_kfs.get(k_idx, {}).get("seed") or (int(job["seed"]) + 100 + k_idx * 7))
 
-                with self._lock:
-                    j = self._jobs[job_id]
-                    j["status_text"] = f"🎨 正在生成分镜关键帧 {k_idx + 1}/{total_kf}（{k_item['label']}）..."
-                    self._save_job_locked(j)
+                resumed_src = ""
+                if _is_valid_image_file(kf_png):
+                    resumed_src = "本地断点"
+                elif job.get("drive_cache"):
+                    if kf_png.is_file():
+                        with contextlib.suppress(OSError):
+                            kf_png.unlink()
+                    if self._try_resume_file_from_drive(
+                        job_id=job_id,
+                        filename=f"storyboard_kf_{k_idx:02d}.png",
+                        local_path=kf_png,
+                        cache_account=str(job.get("drive_cache_account") or "auto"),
+                        fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                    ) and _is_valid_image_file(kf_png):
+                        resumed_src = "Google Drive 云端断点"
 
+                if resumed_src:
+                    self._log(job_id, f"⏭️ 分镜关键帧 {k_idx + 1}/{total_kf}（{k_item['label']}）已从{resumed_src}恢复，自动跳过！")
+                    keyframes_by_idx[k_idx] = {
+                        "index": k_idx,
+                        "label": k_item["label"],
+                        "prompt": custom_prompt,
+                        "seed": kf_seed,
+                        "path": str(kf_png),
+                        "url": f"/api/jobs/{job_id}/files/storyboard/{kf_png.name}?t={ts_int}",
+                        "status": "done",
+                    }
+                else:
+                    pending_items.append(
+                        {
+                            "index": k_idx,
+                            "label": k_item["label"],
+                            "prompt": custom_prompt,
+                            "seed": kf_seed,
+                            "kf_png": kf_png,
+                        }
+                    )
+
+            # 2. Single-process batched Wan2GP generation for all pending storyboard keyframes
+            if pending_items:
                 r_anchor = f"content/h3_jobs/{job_id}/storyboard_anchor.png"
                 uploads: List[Tuple[Path, str]] = [(anchor_local, r_anchor)]
+                uploaded_remote_paths = {r_anchor}
+                batch_tasks: List[Dict[str, Any]] = []
+                for p_item in pending_items:
+                    k_idx = int(p_item["index"])
+                    sub_refs = [f"/{r_anchor}"]
+                    if k_idx > 0:
+                        prev_kf_p = sb_dir / f"kf_{k_idx - 1:02d}.png"
+                        if _is_valid_image_file(prev_kf_p):
+                            r_prev = f"content/h3_jobs/{job_id}/storyboard_prev_{k_idx - 1:02d}.png"
+                            if r_prev not in uploaded_remote_paths:
+                                uploads.append((prev_kf_p, r_prev))
+                                uploaded_remote_paths.add(r_prev)
+                            sub_refs.append(f"/{r_prev}")
+                    batch_tasks.append(
+                        {
+                            "action_text": p_item["prompt"],
+                            "seed": int(p_item["seed"]),
+                            "image_refs": sub_refs,
+                            "image_mode": 1,
+                            "batch_size": 1,
+                            "num_frames": 1,
+                        }
+                    )
+
+                with self._lock:
+                    j = self._jobs[job_id]
+                    j["status_text"] = f"🎨 正在单进程批量生成 {len(pending_items)}/{total_kf} 张串联分镜关键帧..."
+                    self._save_job_locked(j)
+
+                first_p = pending_items[0]
                 spec = {
                     "scene_lock": job["scene_lock"],
-                    "action_text": custom_prompt,
+                    "action_text": first_p["prompt"],
                     "preset_key": aud_preset,
                     "target_preset_key": str(job.get("preset_key") or aud_preset),
                     "target_gpu": str(job.get("gpu") or "T4"),
@@ -503,49 +659,91 @@ class ProductionPipelineMixin:
                     "compute_mode": str(job.get("mode") or "free"),
                     "num_frames": 1,
                     "image_mode": 1,
-                    "batch_size": 1,
-                    "seed": kf_seed,
+                    "batch_size": len(pending_items),
+                    "batch_tasks": batch_tasks,
+                    "seed": int(first_p["seed"]),
                     "soundscape": "",
                     "image_start": "",
                     "image_end": "",
-                    "image_refs": [f"/{r_anchor}"],
+                    "image_refs": batch_tasks[0]["image_refs"],
                     "audio_guide": "",
                     "drive_check_updates": bool(job.get("drive_check_updates", True)),
                 }
-                span_lo = round(25.0 + 10.0 * (k_idx / total_kf), 1)
-                span_hi = round(25.0 + 10.0 * ((k_idx + 1) / total_kf), 1)
-                kf_work_dir = sb_dir / f"kf_{k_idx:02d}_work"
-                kf_work_dir.mkdir(parents=True, exist_ok=True)
-                kf_tmp_out = kf_work_dir / "still_00.png"
-                acct, _ = self._run_remote_single_clip(
-                    job_id=job_id,
-                    step_tag=f"sb_kf_{k_idx:02d}",
-                    spec=spec,
-                    local_out_mp4=kf_tmp_out,
-                    uploads=uploads,
-                    cancel_ev=cancel_ev,
-                    progress_span=(span_lo, span_hi),
-                )
-                if not kf_tmp_out.is_file():
-                    raise RuntimeError(f"分镜关键帧 #{k_idx + 1} 生成失败（未输出图片）")
-                shutil.copyfile(kf_tmp_out, kf_png)
-                ts_int = int(time.time())
-                kf_entry = {
-                    "index": k_idx,
-                    "label": k_item["label"],
-                    "prompt": custom_prompt,
-                    "seed": kf_seed,
-                    "path": str(kf_png),
-                    "url": f"/api/jobs/{job_id}/files/storyboard/{kf_png.name}?t={ts_int}",
-                    "status": "done",
-                }
-                keyframes_out.append(kf_entry)
-                with self._lock:
-                    j = self._jobs[job_id]
-                    j["storyboard"] = {"keyframes": list(keyframes_out), "confirmed": False}
-                    j["progress_pct"] = span_hi
-                    self._save_job_locked(j)
-                self._log(job_id, f"🖼️ [{acct}] 分镜关键帧 {k_idx + 1}/{total_kf}（{k_item['label']}）已就绪。")
+
+                batch_work_dir = sb_dir / "batch_work"
+                batch_work_dir.mkdir(parents=True, exist_ok=True)
+                for old_still in batch_work_dir.glob("still_*.png"):
+                    with contextlib.suppress(OSError):
+                        old_still.unlink()
+                batch_tmp_out = batch_work_dir / "still_00.png"
+
+                sb_goal_mode = bool(job.get("goal_mode"))
+                sb_attempt = 0
+                while True:
+                    sb_attempt += 1
+                    try:
+                        acct, _ = self._run_remote_single_clip(
+                            job_id=job_id,
+                            step_tag=f"sb_batch_{len(pending_items)}",
+                            spec=spec,
+                            local_out_mp4=batch_tmp_out,
+                            uploads=uploads,
+                            cancel_ev=cancel_ev,
+                            progress_span=(25.0, 35.0),
+                        )
+                        break
+                    except InterruptedError:
+                        raise
+                    except Exception as sb_exc:
+                        msg_sb = str(sb_exc)
+                        is_fatal_sb = _is_non_retryable_remote_error(msg_sb) or "确定性错误" in msg_sb
+                        if (not sb_goal_mode) or is_fatal_sb or sb_attempt >= 8:
+                            raise
+                        with self._lock:
+                            j_g = self._jobs.get(job_id)
+                            if j_g:
+                                gs = j_g.setdefault("goal_stats", {})
+                                gs["recoveries"] = int(gs.get("recoveries") or 0) + 1
+                                gs["last_interrupt_reason"] = msg_sb[:120]
+                                self._save_job_locked(j_g)
+                        self._log(
+                            job_id,
+                            f"🔄 [挂机自愈] 分镜批量生成中断（{msg_sb[:100]}），自动重试（第 {sb_attempt + 1} 次）...",
+                        )
+                        retry_wait = self.goal_retry_delays_sec[min(sb_attempt - 1, len(self.goal_retry_delays_sec) - 1)]
+                        if cancel_ev.wait(retry_wait):
+                            raise InterruptedError("任务已取消")
+
+                ts_done = int(time.time())
+                for out_i, p_item in enumerate(pending_items):
+                    src_still = batch_work_dir / f"still_{out_i:02d}.png"
+                    if not _is_valid_image_file(src_still):
+                        raise RuntimeError(f"分镜关键帧 #{int(p_item['index']) + 1} 生成失败（未输出有效图片）")
+                    kf_png = p_item["kf_png"]
+                    shutil.copyfile(src_still, kf_png)
+                    k_idx = int(p_item["index"])
+                    if job.get("drive_cache"):
+                        self._sync_local_file_to_drive(
+                            job_id=job_id,
+                            filename=f"storyboard_kf_{k_idx:02d}.png",
+                            local_path=kf_png,
+                            cache_account=str(job.get("drive_cache_account") or "auto"),
+                            fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                        )
+                    keyframes_by_idx[k_idx] = {
+                        "index": k_idx,
+                        "label": p_item["label"],
+                        "prompt": p_item["prompt"],
+                        "seed": int(p_item["seed"]),
+                        "path": str(kf_png),
+                        "url": f"/api/jobs/{job_id}/files/storyboard/{kf_png.name}?t={ts_done}",
+                        "status": "done",
+                    }
+                    self._log(job_id, f"🖼️ [{acct}] 分镜关键帧 {k_idx + 1}/{total_kf}（{p_item['label']}）已就绪。")
+
+            keyframes_out = [keyframes_by_idx[int(it["index"])] for it in kf_specs]
+            if job.get("drive_cache"):
+                self._sync_job_manifest_to_drive(job_id)
 
             with self._lock:
                 j = self._jobs[job_id]
@@ -564,6 +762,16 @@ class ProductionPipelineMixin:
                 self._run_production_worker(job_id)
                 return
             self._start_anchor_watcher(job_id)
+        except FreePoolCooldownPauseError as cd_exc:
+            self._log(job_id, f"⏸️ {cd_exc}")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "paused"
+                    j["error"] = ""
+                    j["active_runtime"] = None
+                    j["status_text"] = f"⏸️ {cd_exc}"
+                    self._save_job_locked(j)
         except InterruptedError:
             self._log(job_id, "🛑 分镜关键帧生成已取消。")
             if job["mode"] == "pro":
@@ -593,15 +801,23 @@ class ProductionPipelineMixin:
         sb_dir = job_dir / "storyboard"
         sb_dir.mkdir(parents=True, exist_ok=True)
         anchor_local = Path(str(job.get("anchor_ref_path") or ""))
-        if not anchor_local.is_file():
-            raise RuntimeError("未找到角色定妆图，无法重抽分镜帧。")
         aud_preset = str(job.get("audition_preset") or "balanced")
         if aud_preset not in PRESET_MAP:
             aud_preset = "balanced"
         prompt_text = str(req.get("prompt") or "").strip()
         kf_seed = int(req.get("seed") or (int(job["seed"]) + 200 + k_idx * 13 + int(time.time()) % 97))
         try:
+            if not anchor_local.is_file():
+                raise RuntimeError("未找到角色定妆图，无法重抽分镜帧。")
             r_anchor = f"content/h3_jobs/{job_id}/storyboard_anchor.png"
+            uploads: List[Tuple[Path, str]] = [(anchor_local, r_anchor)]
+            image_refs = [f"/{r_anchor}"]
+            if k_idx > 0:
+                prev_kf = sb_dir / f"kf_{k_idx - 1:02d}.png"
+                if _is_valid_image_file(prev_kf):
+                    r_prev = f"content/h3_jobs/{job_id}/storyboard_prev_{k_idx - 1:02d}.png"
+                    uploads.append((prev_kf, r_prev))
+                    image_refs.append(f"/{r_prev}")
             spec = {
                 "scene_lock": job["scene_lock"],
                 "action_text": prompt_text,
@@ -617,7 +833,7 @@ class ProductionPipelineMixin:
                 "soundscape": "",
                 "image_start": "",
                 "image_end": "",
-                "image_refs": [f"/{r_anchor}"],
+                "image_refs": image_refs,
                 "audio_guide": "",
                 "drive_check_updates": bool(job.get("drive_check_updates", True)),
             }
@@ -629,12 +845,22 @@ class ProductionPipelineMixin:
                 step_tag=f"sb_kf_{k_idx:02d}_r{kf_seed % 1000}",
                 spec=spec,
                 local_out_mp4=kf_tmp_out,
-                uploads=[(anchor_local, r_anchor)],
+                uploads=uploads,
                 cancel_ev=cancel_ev,
                 progress_span=(30.0, 35.0),
             )
+            if not _is_valid_image_file(kf_tmp_out):
+                raise RuntimeError(f"分镜关键帧 #{k_idx + 1} 重抽未输出有效图片")
             kf_png = sb_dir / f"kf_{k_idx:02d}.png"
             shutil.copyfile(kf_tmp_out, kf_png)
+            if job.get("drive_cache"):
+                self._sync_local_file_to_drive(
+                    job_id=job_id,
+                    filename=f"storyboard_kf_{k_idx:02d}.png",
+                    local_path=kf_png,
+                    cache_account=str(job.get("drive_cache_account") or "auto"),
+                    fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
+                )
             ts_int = int(time.time())
             with self._lock:
                 j = self._jobs[job_id]
@@ -654,6 +880,18 @@ class ProductionPipelineMixin:
                 self._save_job_locked(j)
             self._log(job_id, f"🔄 [{acct}] 分镜关键帧 #{k_idx + 1} 重抽完成（Seed {kf_seed}）。")
             self._start_anchor_watcher(job_id)
+        except InterruptedError:
+            self._log(job_id, f"🛑 分镜关键帧 #{k_idx + 1} 重抽已取消。")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j.pop("_pending_kf_regen", None)
+                    if j.get("state") == "running":
+                        j["state"] = "cancelled"
+                        j["status_text"] = "任务已取消"
+                    self._save_job_locked(j)
+            if job["mode"] == "pro":
+                self._stop_all_pro_sessions_for_job(job_id)
         except Exception as exc:
             self._log(job_id, f"❌ 分镜关键帧 #{k_idx + 1} 重抽失败：{exc}")
             with self._lock:
@@ -661,9 +899,11 @@ class ProductionPipelineMixin:
                 if j:
                     j.pop("_pending_kf_regen", None)
                     j["state"] = "awaiting_storyboard"
+                    j["phase"] = "storyboard"
                     j["error"] = str(exc)
                     j["status_text"] = f"分镜帧 #{k_idx + 1} 重抽失败：{exc}"
                     self._save_job_locked(j)
+            self._start_anchor_watcher(job_id)
 
     def _run_production_worker(self, job_id: str) -> None:
         job = self.get_job(job_id)
@@ -705,24 +945,31 @@ class ProductionPipelineMixin:
 
             act_files: List[Path] = []
             act_cut_ends: List[Optional[float]] = []
+            is_director_cut = preset_key == "director_cut"
+            seam_modes: List[str] = []
             aud_mp4 = Path(str(job.get("audition", {}).get("mp4_path") or ""))
             aud_preset_used = str(job.get("audition_preset") or "speed")
+            aud_dur = (
+                float(_jm_fn('probe_media', probe_media)(aud_mp4).get("duration") or 0.0)
+                if aud_mp4.is_file()
+                else 0.0
+            )
             can_reuse_audition = (
                 target_sec == 5
                 and preset_key == aud_preset_used
                 and job.get("anchor_choice") != "user_ref"
-                and aud_mp4.is_file()
-                and _jm_fn('probe_media', probe_media)(aud_mp4)["duration"] > 2.0
+                and aud_dur > 2.0
             )
             if can_reuse_audition:
                 self._log(job_id, f"⚡ 5 秒成片档位（{PRESET_MAP[preset_key]['label']}）与试镜一致，直接复用试镜成片无需重复等待！")
                 act_files = [aud_mp4]
+                seam_modes = ["continuous"]
                 with self._lock:
                     j = self._jobs[job_id]
-                    aud_dur = _jm_fn('probe_media', probe_media)(aud_mp4)["duration"]
                     j["acts"][0]["status"] = "done"
                     j["acts"][0]["mp4_path"] = str(aud_mp4)
                     j["acts"][0]["duration_sec"] = aud_dur
+                    j["acts"][0]["seam_mode"] = "continuous"
                     j["acts"][0]["message"] = f"已复用试镜成片（{aud_dur:.1f}s）"
                     self._save_job_locked(j)
             else:
@@ -759,15 +1006,20 @@ class ProductionPipelineMixin:
                                 fallback_accounts=[str(job.get("drive_cache_resolved_account") or "")],
                             )
                         act_files.append(act_mp4)
-                        act_cut_ends.append(None)
+                        act_seam_mode = "hard_cut" if (is_director_cut and idx >= 2) else "continuous"
                         with self._lock:
                             j = self._jobs[job_id]
+                            saved_cut_end = j["acts"][idx - 1].get("cut_end_sec")
+                            saved_seam_mode = str(j["acts"][idx - 1].get("seam_mode") or act_seam_mode)
                             j["acts"][idx - 1]["status"] = "done"
                             j["acts"][idx - 1]["mp4_path"] = str(act_mp4)
                             j["acts"][idx - 1]["duration_sec"] = existing["duration"]
+                            j["acts"][idx - 1]["seam_mode"] = saved_seam_mode
                             j["acts"][idx - 1]["message"] = f"已从{resumed_src}恢复（{existing['duration']:.1f}s）"
                             j["progress_pct"] = round(25.0 + 70.0 * (idx / num_acts), 1)
                             self._save_job_locked(j)
+                        act_cut_ends.append(saved_cut_end)
+                        seam_modes.append(saved_seam_mode)
                         continue
 
                     uploads: List[Tuple[Path, str]] = []
@@ -785,39 +1037,92 @@ class ProductionPipelineMixin:
                         and Path(str(sb_kfs[idx].get("path") or "")).is_file()
                     )
 
-                    if is_remix_bridge:
+                    custom_act_start = job_dir / "input" / f"act_{idx:02d}_start.png"
+                    custom_act_end = job_dir / "input" / f"act_{idx:02d}_end.png"
+                    used_custom_act_start = (
+                        (not is_remix_bridge)
+                        and (not is_storyboard_fl2va)
+                        and custom_act_start.is_file()
+                        and custom_act_start.stat().st_size > 0
+                    )
+                    if used_custom_act_start:
+                        r_start = f"content/h3_jobs/{job_id}/act_{idx:02d}_start.png"
+                        uploads.append((custom_act_start, r_start))
+                        if custom_act_end.is_file() and custom_act_end.stat().st_size > 0:
+                            r_end = f"content/h3_jobs/{job_id}/act_{idx:02d}_end.png"
+                            uploads.append((custom_act_end, r_end))
+                    elif is_remix_bridge:
                         kf_start_p = Path(str(remix_kfs[idx - 1]))
                         kf_end_p = Path(str(remix_kfs[idx]))
                         r_start = f"content/h3_jobs/{job_id}/remix_bridge_{idx:02d}_start.png"
-                        r_end = f"content/h3_jobs/{job_id}/remix_bridge_{idx:02d}_end.png"
                         uploads.append((kf_start_p, r_start))
-                        uploads.append((kf_end_p, r_end))
+                        if frames_per_act <= 124:
+                            r_end = f"content/h3_jobs/{job_id}/remix_bridge_{idx:02d}_end.png"
+                            uploads.append((kf_end_p, r_end))
+                        else:
+                            r_end = ""
                     elif is_storyboard_fl2va:
                         kf_start_p = Path(str(sb_kfs[idx - 1]["path"]))
                         kf_end_p = Path(str(sb_kfs[idx]["path"]))
-                        r_start = f"content/h3_jobs/{job_id}/sb_act_{idx:02d}_start.png"
-                        r_end = f"content/h3_jobs/{job_id}/sb_act_{idx:02d}_end.png"
-                        uploads.append((kf_start_p, r_start))
-                        uploads.append((kf_end_p, r_end))
-                    elif idx == 1:
+                        # Strict FL2VA (image_start + image_end) is only valid for single-window acts (<=124 frames, e.g. fast_cut 5s/shot).
+                        # In PW multi-window mode (frames_per_act > 124), Wan2GP binds image_end to Window 1 and conflicts with sliding_window_overlap=18,
+                        # causing severe tail freezes. Disable image_end in PW mode and chain Act N+1 from Act N's live-motion tail frame.
+                        if frames_per_act <= 124:
+                            r_end = f"content/h3_jobs/{job_id}/sb_act_{idx:02d}_end.png"
+                            uploads.append((kf_end_p, r_end))
+                        else:
+                            r_end = ""
+                        used_tail_handoff = False
+                        if frames_per_act > 124 and idx > 1 and act_files and Path(act_files[-1]).is_file():
+                            last_png = job_dir / "input" / f"sb_act_{idx - 1:02d}_last.png"
+                            try:
+                                _, prev_cut_end = _jm_fn('extract_best_tail_frame', extract_best_tail_frame)(
+                                    act_files[-1], last_png, window_frames=8
+                                )
+                                if last_png.is_file() and last_png.stat().st_size > 64:
+                                    if len(act_cut_ends) >= idx - 1:
+                                        act_cut_ends[idx - 2] = prev_cut_end
+                                    if idx >= 2:
+                                        with self._lock:
+                                            j = self._jobs[job_id]
+                                            if len(j.get("acts") or []) >= idx - 1:
+                                                j["acts"][idx - 2]["cut_end_sec"] = prev_cut_end
+                                                self._save_job_locked(j)
+                                    r_start = f"content/h3_jobs/{job_id}/sb_act_{idx - 1:02d}_last.png"
+                                    uploads.append((last_png, r_start))
+                                    used_tail_handoff = True
+                            except Exception:
+                                used_tail_handoff = False
+                        if not used_tail_handoff:
+                            r_start = f"content/h3_jobs/{job_id}/sb_act_{idx:02d}_start.png"
+                            uploads.append((kf_start_p, r_start))
+                    elif idx == 1 or is_director_cut:
                         r_anchor = f"content/h3_jobs/{job_id}/anchor_ref.png"
                         uploads.append((anchor_local, r_anchor))
                         r_start = r_anchor
                     else:
-                        r_anchor = f"content/h3_jobs/{job_id}/anchor_ref.png"
-                        uploads.append((anchor_local, r_anchor))
-                        image_refs_remote = [f"/{r_anchor}"]
+                        is_free_single_model = str(job.get("mode") or "free").strip().lower() == "free"
                         last_png = job_dir / "input" / f"act_{idx - 1:02d}_last.png"
                         _, prev_cut_end = _jm_fn('extract_best_tail_frame', extract_best_tail_frame)(act_files[-1], last_png, window_frames=8)
                         if len(act_cut_ends) >= idx - 1:
                             act_cut_ends[idx - 2] = prev_cut_end
+                        if idx >= 2:
+                            with self._lock:
+                                j = self._jobs[job_id]
+                                if len(j.get("acts") or []) >= idx - 1:
+                                    j["acts"][idx - 2]["cut_end_sec"] = prev_cut_end
+                                    self._save_job_locked(j)
                         r_start = f"content/h3_jobs/{job_id}/act_{idx - 1:02d}_last.png"
                         uploads.append((last_png, r_start))
-                        prev_mid_png = job_dir / "input" / f"act_{idx - 1:02d}_mid_ref.png"
-                        if _jm_fn('extract_mid_reference_frame', extract_mid_reference_frame)(act_files[-1], prev_mid_png) is not None:
-                            r_prev_mid = f"content/h3_jobs/{job_id}/act_{idx - 1:02d}_mid_ref.png"
-                            uploads.append((prev_mid_png, r_prev_mid))
-                            image_refs_remote.append(f"/{r_prev_mid}")
+                        if not is_free_single_model:
+                            r_anchor = f"content/h3_jobs/{job_id}/anchor_ref.png"
+                            uploads.append((anchor_local, r_anchor))
+                            image_refs_remote = [f"/{r_anchor}"]
+                            prev_mid_png = job_dir / "input" / f"act_{idx - 1:02d}_mid_ref.png"
+                            if _jm_fn('extract_mid_reference_frame', extract_mid_reference_frame)(act_files[-1], prev_mid_png) is not None:
+                                r_prev_mid = f"content/h3_jobs/{job_id}/act_{idx - 1:02d}_mid_ref.png"
+                                uploads.append((prev_mid_png, r_prev_mid))
+                                image_refs_remote.append(f"/{r_prev_mid}")
 
                     r_audio = ""
                     if bgm_wav is not None:
@@ -829,21 +1134,62 @@ class ProductionPipelineMixin:
                         r_audio = f"content/h3_jobs/{job_id}/bgm_act_{idx:02d}.wav"
                         uploads.append((local_slice, r_audio))
 
+                    multi_ref_mode = str(job.get("multi_ref_mode") or "").strip().lower()
+                    if used_custom_act_start and idx >= 2:
+                        act_seam_mode = "continuous" if multi_ref_mode == "chain" else "hard_cut"
+                    elif is_director_cut and idx >= 2:
+                        act_seam_mode = "hard_cut"
+                    else:
+                        act_seam_mode = "continuous"
                     mode_tag = (
-                        "FL2VA 首尾分镜连拍"
-                        if is_storyboard_fl2va
-                        else ("FL2VA 桥接二创" if is_remix_bridge else ("FL2VA 首帧启动" if idx == 1 else "尾帧衔接 + 角色锁脸"))
+                        (
+                            "FL2VA 多图串联连拍"
+                            if multi_ref_mode == "chain"
+                            else ("FL2VA 多图成对切镜" if multi_ref_mode == "pairs" else "FL2VA 分段锚点切镜")
+                        )
+                        if used_custom_act_start
+                        else (
+                            "FL2VA 首尾分镜连拍"
+                            if is_storyboard_fl2va
+                            else (
+                                "FL2VA 桥接二创"
+                                if is_remix_bridge
+                                else (
+                                    "导演正反打切机位"
+                                    if (is_director_cut and idx >= 2)
+                                    else (
+                                        "FL2VA 首帧启动"
+                                        if idx == 1
+                                        else (
+                                            "尾帧衔接（Free 单模型 FL2VA）"
+                                            if str(job.get("mode") or "free").strip().lower() == "free"
+                                            else "尾帧衔接 + 角色锁脸"
+                                        )
+                                    )
+                                )
+                            )
+                        )
                     )
                     with self._lock:
                         j = self._jobs[job_id]
                         j["acts"][idx - 1]["status"] = "running"
+                        j["acts"][idx - 1]["seam_mode"] = act_seam_mode
                         j["status_text"] = f"正在拍摄第 {idx}/{num_acts} 幕（{mode_tag}）..."
                         self._save_job_locked(j)
 
                     prompts_list = list(job.get("acts_prompt") or ["自然流畅地完成表演动作"])
-                    action_text_resolved, m_act, s_act, s_tot = _build_micro_act_action(prompts_list, idx, num_acts)
+                    action_text_resolved, m_act, s_act, s_tot = _build_micro_act_action(
+                        prompts_list,
+                        idx,
+                        num_acts,
+                        director_cut=(is_director_cut or used_custom_act_start),
+                    )
+                    act_envs_list = list(job.get("act_envs") or [])
+                    env_idx = (m_act - 1) if (m_act >= 1 and m_act - 1 < len(act_envs_list)) else (idx - 1)
+                    act_env_val = str(act_envs_list[env_idx] or "").strip() if 0 <= env_idx < len(act_envs_list) else ""
                     spec = {
                         "scene_lock": job["scene_lock"],
+                        "act_env": act_env_val,
                         "action_text": action_text_resolved,
                         "preset_key": preset_key,
                         "target_preset_key": preset_key,
@@ -876,7 +1222,7 @@ class ProductionPipelineMixin:
                                 progress_span=(span_lo, span_hi),
                             )
                             break
-                        except InterruptedError:
+                        except (InterruptedError, FreePoolCooldownPauseError):
                             raise
                         except Exception as act_exc:
                             msg_a = str(act_exc)
@@ -901,6 +1247,7 @@ class ProductionPipelineMixin:
                             if cancel_ev.wait(retry_wait):
                                 raise InterruptedError("任务已取消")
                     act_info = _jm_fn('probe_media', probe_media)(act_mp4)
+                    act_freeze = _jm_fn('detect_freeze_segments', detect_freeze_segments)(act_mp4, min_duration_sec=2.5)
                     if job.get("drive_cache"):
                         self._sync_local_file_to_drive(
                             job_id=job_id,
@@ -913,6 +1260,12 @@ class ProductionPipelineMixin:
                     prev_frames = _jm_fn('extract_preview_frames', extract_preview_frames)(act_mp4, prev_dir, count=4)
                     act_files.append(act_mp4)
                     act_cut_ends.append(None)
+                    seam_modes.append(act_seam_mode)
+                    freeze_tag = (
+                        f" · ⚠️ 静止 {act_freeze.get('max_freeze_sec', 0.0):.1f}s"
+                        if act_freeze.get("has_long_freeze")
+                        else " · ✅ 动态流畅"
+                    )
                     with self._lock:
                         j = self._jobs[job_id]
                         j["acts"][idx - 1].update({
@@ -920,7 +1273,8 @@ class ProductionPipelineMixin:
                             "account": acct,
                             "mp4_path": str(act_mp4),
                             "duration_sec": act_info.get("duration", 0.0),
-                            "message": f"已完成（{acct} · {act_info.get('duration', 0.0):.1f}s）",
+                            "freeze_report": act_freeze,
+                            "message": f"已完成（{acct} · {act_info.get('duration', 0.0):.1f}s{freeze_tag}）",
                             "previews": [
                                 f"/api/jobs/{job_id}/files/act_prev_{idx:02d}/{f['filename']}"
                                 for f in prev_frames
@@ -929,7 +1283,13 @@ class ProductionPipelineMixin:
                         j["progress_pct"] = round(25.0 + 70.0 * (idx / num_acts), 1)
                         self._save_job_locked(j)
                     self._sync_job_manifest_to_drive(job_id)
-                    self._log(job_id, f"✅ 第 {idx}/{num_acts} 幕完成（{acct} · {act_info.get('duration', 0):.1f}s）。")
+                    if act_freeze.get("has_long_freeze"):
+                        self._log(
+                            job_id,
+                            f"⚠️ 第 {idx}/{num_acts} 幕动态质检预警：检测到最长 {act_freeze.get('max_freeze_sec', 0.0):.1f}s 静止段（共 {act_freeze.get('freeze_count', 0)} 处），建议检查提示词是否含静止词或切至 fast_cut + balanced。",
+                        )
+                    else:
+                        self._log(job_id, f"✅ 第 {idx}/{num_acts} 幕完成（{acct} · {act_info.get('duration', 0):.1f}s · 动态质检通过）。")
 
             final_name = f"{job['title']}_{target_sec}s_final.mp4"
             final_mp4 = job_dir / "output" / final_name
@@ -940,8 +1300,10 @@ class ProductionPipelineMixin:
                 target_seconds=target_sec,
                 full_bgm_wav=bgm_wav,
                 act_cut_ends=act_cut_ends,
+                seam_modes=seam_modes,
             )
             final_info = _jm_fn('probe_media', probe_media)(final_mp4)
+            final_freeze = _jm_fn('detect_freeze_segments', detect_freeze_segments)(final_mp4, min_duration_sec=2.5)
 
             warm_lease_obj: Optional[Dict[str, Any]] = None
             if (
@@ -978,6 +1340,25 @@ class ProductionPipelineMixin:
                     }
             if job["mode"] == "pro" and not keep_warm_lease:
                 self._stop_all_pro_sessions_for_job(job_id)
+            elif job["mode"] == "free":
+                # Comply with Google Colab TOS/FAQ: release idle Free GPU immediately upon completion.
+                with self._lock:
+                    cur_rt = (self._jobs.get(job_id) or {}).get("active_runtime")
+                if isinstance(cur_rt, dict) and cur_rt.get("account") and cur_rt.get("session_name"):
+                    f_acct = str(cur_rt["account"])
+                    f_sess = str(cur_rt["session_name"])
+                    try:
+                        self.adapter.stop_runtime(
+                            account=f_acct,
+                            session_name=f_sess,
+                            stop_all_for_account=False,
+                        )
+                        self._log(job_id, f"🧹 已自动释放免费 T4 实例（{f_acct} / {f_sess}），节约账号每日配额。")
+                    except Exception as rel_exc:
+                        self._log(job_id, f"⚠️ 自动释放免费 T4 实例失败（{rel_exc}），可点击按钮手动释放。")
+                    with self._lock:
+                        if job_id in self._jobs:
+                            self._jobs[job_id]["active_runtime"] = None
 
             with self._lock:
                 j = self._jobs[job_id]
@@ -990,6 +1371,7 @@ class ProductionPipelineMixin:
                     "url": f"/api/jobs/{job_id}/files/output/{final_name}",
                     "duration_sec": final_info.get("duration", 0.0),
                     "bytes": final_mp4.stat().st_size if final_mp4.is_file() else 0,
+                    "freeze_report": final_freeze,
                 }
                 if warm_lease_obj is not None:
                     j["warm_lease"] = warm_lease_obj
@@ -1009,6 +1391,17 @@ class ProductionPipelineMixin:
                     f"🔥 Pro 热机宽限期已开启（{int(round(self.pro_post_idle_stop_sec))}s · {warm_lease_obj['account']} / {warm_lease_obj['gpu']}），可直接复拍下一条或点击立即释放止损。",
                 )
                 self._start_pro_warm_lease_watcher(job_id)
+        except FreePoolCooldownPauseError as cd_exc:
+            keep_warm_lease = False
+            self._log(job_id, f"⏸️ {cd_exc}")
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j["state"] = "paused"
+                    j["error"] = ""
+                    j["active_runtime"] = None
+                    j["status_text"] = f"⏸️ {cd_exc}"
+                    self._save_job_locked(j)
         except InterruptedError:
             keep_warm_lease = False
             self._log(job_id, "🛑 连拍任务已取消。")

@@ -7,9 +7,13 @@ Colab MiniMax-H3 Studio — Standalone Windows Desktop GUI for Multi-Account Coh
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import ctypes
 import hashlib
+import inspect
+import ipaddress
+import re
 import json
 import mimetypes
 import os
@@ -18,9 +22,11 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -45,18 +51,40 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 try:
     from .bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
+    from .colab_mcp_client import COLAB_OAUTH_SCOPE, DEFAULT_COLAB_MCP_ENDPOINT, OfficialColabMCPClient
     from .job_manager import AccountConflictError, H3JobManager, VALID_PRO_GPUS, WAIT_POLICY_MAP, atomic_write_json, safe_read_json, sanitize_filename
+    from .prompt_engine import (
+        CAMERA_MOTIONS,
+        H3_BLUEPRINTS,
+        SHOT_SIZES,
+        auto_fix_prompts,
+        build_byo_chat_pack,
+        compile_structured_shots,
+        import_byo_chat_json,
+        lint_prompts,
+    )
     from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES
     from .video_media import extract_bridge_keyframes, find_ffmpeg_binaries
 except (ImportError, ValueError):
     from bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
+    from colab_mcp_client import COLAB_OAUTH_SCOPE, DEFAULT_COLAB_MCP_ENDPOINT, OfficialColabMCPClient
     from job_manager import AccountConflictError, H3JobManager, VALID_PRO_GPUS, WAIT_POLICY_MAP, atomic_write_json, safe_read_json, sanitize_filename
+    from prompt_engine import (
+        CAMERA_MOTIONS,
+        H3_BLUEPRINTS,
+        SHOT_SIZES,
+        auto_fix_prompts,
+        build_byo_chat_pack,
+        compile_structured_shots,
+        import_byo_chat_json,
+        lint_prompts,
+    )
     from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES
     from video_media import extract_bridge_keyframes, find_ffmpeg_binaries
 
@@ -90,6 +118,19 @@ RUNTIME_STATE: Dict[str, Any] = {
 }
 
 
+def _is_runtime_token_expired(rt: Dict[str, Any], grace_sec: float = 60.0) -> bool:
+    exp_raw = str(rt.get("token_expires_at") or "").strip()
+    if not exp_raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() < (time.time() - grace_sec)
+    except Exception:
+        return False
+
+
 def log_line(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
     with contextlib.suppress(Exception):
@@ -114,13 +155,295 @@ def load_config(config_file: Optional[Path] = None) -> Dict[str, Any]:
         "drive_cache_preferred": "auto",
         "drive_check_updates": True,
         "drive_quota_projects": {},
+        "http_proxy": "",
+        "colab_backend": "bridge",
+        "colab_mcp_endpoint": DEFAULT_COLAB_MCP_ENDPOINT,
+        "colab_mcp_quota_project": "",
     }
     loaded = safe_read_json(config_file or CONFIG_FILE)
     if isinstance(loaded, dict):
         defaults.update(loaded)
+    use_default_config = (config_file is None) or (Path(config_file).resolve() == CONFIG_FILE.resolve())
+    if use_default_config:
+        local_override = safe_read_json(DATA_DIR / "local_config.json")
+        if isinstance(local_override, dict):
+            defaults.update(local_override)
     if not isinstance(defaults.get("drive_quota_projects"), dict):
         defaults["drive_quota_projects"] = {}
     return defaults
+
+
+_LOCAL_OVERRIDE_KEYS = (
+    "drive_quota_projects",
+    "drive_cache_enabled",
+    "drive_cache_account",
+    "drive_cache_preferred",
+    "drive_check_updates",
+    "vision_director_custom",
+    "vision_director_custom_models",
+)
+_VALID_CUSTOM_VISION_DEVICES = {"cpu", "gpu_t4"}
+_VALID_CUSTOM_VISION_HANDLERS = {"qwen25_vl", "qwen3_vl", "llava15", "llava16", "minicpm_v"}
+_VALID_CUSTOM_VISION_ENGINES = {"gguf", "transformers_4bit"}
+_VALID_CUSTOM_VISION_ARCHS = {"auto", "qwen25_vl", "qwen3_vl", "qwen2_vl", "llava", "minicpm_v"}
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _validate_hf_repo_id(raw_repo: Any) -> str:
+    repo = str(raw_repo or "").strip()
+    if not repo or len(repo) > 120 or ".." in repo or not _HF_REPO_ID_RE.match(repo):
+        raise ValueError("Hugging Face 仓库格式无效，请填写形如 org/model-name 的仓库 ID。")
+    return repo
+
+
+def _sanitize_custom_vision_slot(raw: Any) -> Dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    engine_raw = str(src.get("engine") or "gguf").strip().lower()
+    if engine_raw not in _VALID_CUSTOM_VISION_ENGINES:
+        raise ValueError("加载引擎仅支持 gguf 或 transformers_4bit。")
+    enabled = bool(src.get("enabled", True))
+    label = str(src.get("label") or "").strip()[:60]
+    raw_id = re.sub(r"[^a-z0-9_-]+", "_", str(src.get("id") or "").strip().lower()).strip("_-")[:24]
+    if engine_raw == "transformers_4bit":
+        hf_repo = _validate_hf_repo_id(src.get("hf_repo_id") or src.get("repo"))
+        arch_raw = str(src.get("arch_family") or "auto").strip().lower()
+        arch_family = arch_raw if arch_raw in _VALID_CUSTOM_VISION_ARCHS else "auto"
+        try:
+            max_px = int(src.get("max_pixels") or 602112)
+        except (TypeError, ValueError):
+            max_px = 602112
+        max_px = max(200704, min(1003520, max_px))
+        if not label:
+            label = hf_repo.split("/")[-1][:60]
+        slot_id = raw_id or re.sub(r"[^a-z0-9_-]+", "_", hf_repo.split("/")[-1].lower()).strip("_-")[:24] or "hf4b"
+        return {
+            "id": slot_id,
+            "enabled": enabled,
+            "label": label,
+            "engine": "transformers_4bit",
+            "device": "gpu_t4",
+            "hf_repo_id": hf_repo,
+            "arch_family": arch_family,
+            "max_pixels": max_px,
+            "thinking_mode": bool(src.get("thinking_mode", False)),
+        }
+    clean_gguf = _sanitize_custom_vision_cfg({**src, "enabled": enabled})
+    slot_id = raw_id or re.sub(r"[^a-z0-9_-]+", "_", (clean_gguf.get("filename") or label or "gguf").lower()).strip("_-")[:24] or "gguf"
+    return {
+        "id": slot_id,
+        "enabled": clean_gguf["enabled"],
+        "label": clean_gguf["label"],
+        "engine": "gguf",
+        "device": clean_gguf["device"],
+        "handler_type": clean_gguf["handler_type"],
+        "gguf_url": clean_gguf["gguf_url"],
+        "mmproj_url": clean_gguf["mmproj_url"],
+        "filename": clean_gguf["filename"],
+        "mmproj_filename": clean_gguf["mmproj_filename"],
+    }
+
+
+def _validate_custom_gguf_url(raw_url: Any, field_label: str) -> tuple[str, str]:
+    url_str = str(raw_url or "").strip()
+    if not url_str:
+        raise ValueError(f"启用自定义视觉模型时必须填写 {field_label}。")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url_str):
+        raise ValueError(f"{field_label} 不能包含空白字符或控制字符。")
+    parsed = urllib.parse.urlparse(url_str)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"{field_label} 必须使用 https:// 协议链接。")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"{field_label} 缺少有效的主机域名。")
+    if (
+        host in {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+    ):
+        raise ValueError(f"{field_label} 不允许指向本地或内网地址。")
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    ):
+        raise ValueError(f"{field_label} 不允许指向本地回环或私有网段 IP。")
+    url_path = urllib.parse.unquote(parsed.path or "")
+    if not url_path.lower().endswith(".gguf"):
+        raise ValueError(f"{field_label} 的路径必须以 .gguf 结尾。")
+    raw_base = os.path.basename(url_path.rstrip("/"))
+    safe_name = sanitize_filename(raw_base, fallback="model.gguf")
+    if not safe_name.lower().endswith(".gguf"):
+        safe_name = f"{safe_name}.gguf"
+    return url_str, safe_name
+
+
+def _sanitize_custom_vision_cfg(raw: Any) -> Dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    enabled = bool(src.get("enabled", False))
+    label = str(src.get("label") or "").strip()[:60] or "自定义视觉模型 (GGUF)"
+    device_raw = str(src.get("device") or "").strip().lower()
+    if not device_raw:
+        device = "gpu_t4"
+    elif device_raw in _VALID_CUSTOM_VISION_DEVICES:
+        device = device_raw
+    elif enabled:
+        raise ValueError("运行设备仅支持 cpu 或 gpu_t4。")
+    else:
+        device = "gpu_t4"
+
+    handler_raw = str(src.get("handler_type") or "").strip().lower()
+    if not handler_raw:
+        handler_type = "qwen25_vl"
+    elif handler_raw in _VALID_CUSTOM_VISION_HANDLERS:
+        handler_type = handler_raw
+    elif enabled:
+        raise ValueError("视觉处理器类型仅支持 qwen25_vl / llava15 / llava16 / minicpm_v。")
+    else:
+        handler_type = "qwen25_vl"
+
+    gguf_url = str(src.get("gguf_url") or "").strip()
+    mmproj_url = str(src.get("mmproj_url") or "").strip()
+    filename = ""
+    mmproj_filename = ""
+
+    if enabled:
+        gguf_url, filename = _validate_custom_gguf_url(gguf_url, "GGUF 模型链接")
+        mmproj_url, mmproj_filename = _validate_custom_gguf_url(mmproj_url, "mmproj 视觉投影链接")
+    else:
+        if gguf_url:
+            p1 = urllib.parse.unquote(urllib.parse.urlparse(gguf_url).path or "")
+            b1 = os.path.basename(p1.rstrip("/"))
+            if b1:
+                filename = sanitize_filename(b1, fallback="model.gguf")
+        if mmproj_url:
+            p2 = urllib.parse.unquote(urllib.parse.urlparse(mmproj_url).path or "")
+            b2 = os.path.basename(p2.rstrip("/"))
+            if b2:
+                mmproj_filename = sanitize_filename(b2, fallback="mmproj.gguf")
+
+    return {
+        "enabled": enabled,
+        "label": label,
+        "device": device,
+        "handler_type": handler_type,
+        "gguf_url": gguf_url,
+        "mmproj_url": mmproj_url,
+        "filename": filename,
+        "mmproj_filename": mmproj_filename,
+    }
+
+
+def _build_public_vision_models(cfg_obj: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    models: Dict[str, Dict[str, Any]] = {
+        "cpu_3b": {
+            "key": "qwen25_vl_3b",
+            "backend": "cpu_3b",
+            "label": "Qwen2.5-VL-3B-Instruct 视觉导演（0-CCU CPU）",
+            "short_label": "CPU 3B（免抢卡）",
+            "use_gpu": False,
+            "is_custom": False,
+            "handler_type": "qwen25_vl",
+        },
+        "gpu_t4_7b": {
+            "key": "qwen25_vl_7b",
+            "backend": "gpu_t4_7b",
+            "label": "Qwen2.5-VL-7B-Instruct 视觉导演（Free T4 精准 · 0 Pro CCU）",
+            "short_label": "Free T4 7B（精准看图）",
+            "use_gpu": True,
+            "is_custom": False,
+            "engine": "gguf",
+            "handler_type": "qwen25_vl",
+            "thinking_mode": False,
+        },
+        "gpu_t4_qwen3_8b": {
+            "key": "qwen3_vl_8b",
+            "backend": "gpu_t4_qwen3_8b",
+            "label": "Qwen3-VL-8B-Instruct 视觉导演（Free T4 4-bit · 新代强理解）",
+            "short_label": "Free T4 Qwen3-VL 8B",
+            "use_gpu": True,
+            "is_custom": False,
+            "engine": "transformers_4bit",
+            "arch_family": "qwen3_vl",
+            "thinking_mode": False,
+        },
+        "gpu_t4_qwen3_8b_thinking": {
+            "key": "qwen3_vl_8b_thinking",
+            "backend": "gpu_t4_qwen3_8b_thinking",
+            "label": "Qwen3-VL-8B-Thinking 视觉导演（Free T4 4-bit · 深度推理）",
+            "short_label": "Free T4 Qwen3-VL Thinking",
+            "use_gpu": True,
+            "is_custom": False,
+            "engine": "transformers_4bit",
+            "arch_family": "qwen3_vl",
+            "thinking_mode": True,
+        },
+        "gpu_t4_minicpm_v45": {
+            "key": "minicpm_v_4_5",
+            "backend": "gpu_t4_minicpm_v45",
+            "label": "MiniCPM-V 4.5 视觉导演（Free T4 4-bit · 高分多图）",
+            "short_label": "Free T4 MiniCPM-V 4.5",
+            "use_gpu": True,
+            "is_custom": False,
+            "engine": "transformers_4bit",
+            "arch_family": "minicpm_v",
+            "thinking_mode": False,
+        },
+    }
+    raw_custom = (cfg_obj or {}).get("vision_director_custom")
+    if isinstance(raw_custom, dict) and raw_custom.get("enabled"):
+        try:
+            clean = _sanitize_custom_vision_cfg(raw_custom)
+        except ValueError:
+            clean = None
+        if clean and clean.get("enabled") and clean.get("gguf_url") and clean.get("mmproj_url"):
+            dev = clean["device"]
+            lbl = clean["label"]
+            models["custom_local"] = {
+                "key": "custom_local",
+                "backend": "custom_local",
+                "label": lbl,
+                "short_label": f"{lbl}（{'Free T4' if dev == 'gpu_t4' else 'CPU'}）",
+                "use_gpu": dev == "gpu_t4",
+                "is_custom": True,
+                "engine": "gguf",
+                "handler_type": clean["handler_type"],
+            }
+    raw_slots = (cfg_obj or {}).get("vision_director_custom_models")
+    if isinstance(raw_slots, list):
+        for idx, slot in enumerate(raw_slots):
+            if not isinstance(slot, dict) or not slot.get("enabled", True):
+                continue
+            try:
+                clean_s = _sanitize_custom_vision_slot(slot)
+            except ValueError:
+                continue
+            b_key = f"custom_{clean_s['id']}"
+            if b_key in models:
+                b_key = f"custom_{clean_s['id']}_{idx + 1}"
+            eng = clean_s["engine"]
+            dev = clean_s["device"]
+            lbl = clean_s["label"]
+            tag = "T4 4-bit" if eng == "transformers_4bit" else ("Free T4" if dev == "gpu_t4" else "CPU")
+            models[b_key] = {
+                "key": b_key,
+                "backend": b_key,
+                "label": lbl,
+                "short_label": f"{lbl}（{tag}）",
+                "use_gpu": (dev == "gpu_t4") or (eng == "transformers_4bit"),
+                "is_custom": True,
+                "engine": eng,
+                "handler_type": clean_s.get("handler_type", ""),
+                "arch_family": clean_s.get("arch_family", ""),
+                "thinking_mode": bool(clean_s.get("thinking_mode", False)),
+            }
+    return models
 
 
 def create_app(
@@ -136,19 +459,47 @@ def create_app(
     adapter = adapter_override or ColabBridgeAdapter(
         base_dir=BASE_DIR,
         bridge_dir_override=str(cfg.get("colab_bridge_dir") or ""),
+        http_proxy=str(cfg.get("http_proxy") or ""),
+        colab_backend=str(cfg.get("colab_backend") or "bridge"),
+        colab_mcp_endpoint=str(cfg.get("colab_mcp_endpoint") or DEFAULT_COLAB_MCP_ENDPOINT),
+        colab_mcp_quota_project=str(cfg.get("colab_mcp_quota_project") or ""),
+        account_quota_projects=dict(cfg.get("drive_quota_projects") or {}),
     )
     persist_config = (config_override is None) or (config_file is not None)
     cfg_lock = threading.Lock()
 
     def _save_cfg_locked() -> None:
-        if persist_config:
-            with contextlib.suppress(Exception):
+        if not persist_config:
+            return
+        with contextlib.suppress(Exception):
+            if active_config_file.resolve() == CONFIG_FILE.resolve():
+                local_cfg_path = DATA_DIR / "local_config.json"
+                existing = safe_read_json(local_cfg_path)
+                payload: Dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+                for k in _LOCAL_OVERRIDE_KEYS:
+                    if k in cfg:
+                        payload[k] = cfg[k]
+                atomic_write_json(local_cfg_path, payload)
+            else:
                 atomic_write_json(active_config_file, cfg)
+
+    def _get_vision_custom_cfg() -> Dict[str, Any]:
+        with cfg_lock:
+            raw = cfg.get("vision_director_custom")
+        try:
+            return _sanitize_custom_vision_cfg(raw)
+        except ValueError:
+            raw_copy = dict(raw) if isinstance(raw, dict) else {}
+            raw_copy["enabled"] = False
+            return _sanitize_custom_vision_cfg(raw_copy)
 
     def _on_quota_updated(new_map: Dict[str, str]) -> None:
         with cfg_lock:
             cfg["drive_quota_projects"] = dict(new_map)
             _save_cfg_locked()
+        if hasattr(adapter, "update_quota_projects"):
+            with contextlib.suppress(Exception):
+                adapter.update_quota_projects(dict(new_map))
 
     def _get_drive_prefs() -> Dict[str, Any]:
         with cfg_lock:
@@ -209,7 +560,7 @@ def create_app(
     if STATIC_DIR.is_dir():
         api.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    @api.get("/", response_class=HTMLResponse)
+    @api.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
     def index_page():
         index_file = STATIC_DIR / "index.html"
         if not index_file.is_file():
@@ -219,8 +570,12 @@ def create_app(
             headers={"Cache-Control": "no-store, max-age=0"},
         )
 
+    def _is_loopback_request(request: Optional[Request]) -> bool:
+        host = str(request.client.host or "").strip().lower() if (request is not None and request.client is not None) else ""
+        return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+
     @api.get("/api/health")
-    def api_health():
+    def api_health(request: Request):
         return {
             "ok": True,
             "app": APP_ID,
@@ -230,19 +585,126 @@ def create_app(
             "disk_build_id": _compute_disk_build_id(),
             "pid": os.getpid(),
             "port": RUNTIME_STATE["port"],
+            "os_name": os.name,
+            "is_local_client": _is_loopback_request(request),
             "bridge": adapter.health_check(),
             "ffmpeg": find_ffmpeg_binaries(),
         }
 
+    @api.get("/api/colab-mcp/status")
+    def api_colab_mcp_status():
+        endpoint = str(cfg.get("colab_mcp_endpoint") or DEFAULT_COLAB_MCP_ENDPOINT).strip()
+        proxy_url = str(cfg.get("http_proxy") or "").strip()
+        quota_proj = str(cfg.get("colab_mcp_quota_project") or "").strip()
+        client = OfficialColabMCPClient(
+            endpoint=endpoint,
+            quota_project=quota_proj,
+            http_proxy=proxy_url,
+            timeout_sec=12.0,
+        )
+        t0 = time.monotonic()
+        try:
+            tools = client.list_tools(timeout_sec=12.0)
+            tool_names = [str(t.get("name") or "") for t in tools if isinstance(t, dict) and t.get("name")]
+            adapter_mcp = adapter.get_mcp_status_summary() if hasattr(adapter, "get_mcp_status_summary") else {}
+            return {
+                "ok": True,
+                "reachable": True,
+                "endpoint": endpoint,
+                "backend": str(cfg.get("colab_backend") or "bridge"),
+                "http_proxy_configured": bool(proxy_url),
+                "quota_project_configured": bool(quota_proj or cfg.get("drive_quota_projects")),
+                "adapter_mcp": adapter_mcp,
+                "required_scope": COLAB_OAUTH_SCOPE,
+                "tools_count": len(tool_names),
+                "tools": tool_names,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reachable": False,
+                "endpoint": endpoint,
+                "backend": str(cfg.get("colab_backend") or "bridge"),
+                "quota_project_configured": bool(quota_proj or cfg.get("drive_quota_projects")),
+                "required_scope": COLAB_OAUTH_SCOPE,
+                "error": str(exc),
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+
+    def _build_gpu_preset_matrix() -> Dict[str, Any]:
+        all_keys = list(PRESET_MAP.keys())
+        free_keys = [k for k in ("fast", "balanced", "quality_480p") if k in PRESET_MAP]
+        if len(free_keys) < 3:
+            for k in all_keys:
+                if k not in free_keys:
+                    free_keys.append(k)
+                if len(free_keys) >= 3:
+                    break
+
+        def _tier_item(pk: str, *, label_field: str = "label", recommended_key: str = "balanced") -> Dict[str, Any]:
+            cfg_p = PRESET_MAP[pk]
+            return {
+                "preset_key": pk,
+                "label": str(cfg_p.get(label_field) or cfg_p.get("label") or pk),
+                "description": str(cfg_p.get("description") or ""),
+                "width": int(cfg_p.get("width") or 0),
+                "height": int(cfg_p.get("height") or 0),
+                "steps": int(cfg_p.get("steps") or 0),
+                "recommended": pk == recommended_key,
+            }
+
+        return {
+            "free_t4": {
+                "mode": "free",
+                "gpu": "T4",
+                "high_mem": False,
+                "label": "Free T4 (15GB)",
+                "tiers": [_tier_item(k, label_field="label", recommended_key="balanced") for k in free_keys[:3]],
+            },
+            "pro_l4": {
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "label": "Pro L4 (24GB)",
+                "tiers": [_tier_item(k, label_field="l4_label", recommended_key="quality_480p" if "quality_480p" in PRESET_MAP else "balanced") for k in all_keys],
+            },
+            "pro_a100_40g": {
+                "mode": "pro",
+                "gpu": "A100",
+                "high_mem": False,
+                "label": "Pro A100 40GB",
+                "tiers": [_tier_item(k, label_field="a100_label", recommended_key="quality" if "quality" in PRESET_MAP else "balanced") for k in all_keys],
+            },
+            "pro_a100_80g": {
+                "mode": "pro",
+                "gpu": "A100",
+                "high_mem": True,
+                "label": "Pro A100 80GB (High-RAM)",
+                "tiers": [_tier_item(k, label_field="a100_label", recommended_key="quality" if "quality" in PRESET_MAP else "balanced") for k in all_keys],
+            },
+        }
+
     @api.get("/api/presets")
     def api_presets():
+        with cfg_lock:
+            vision_models = _build_public_vision_models(cfg)
+            custom_slots = list(cfg.get("vision_director_custom_models") or [])
         return {
             "ok": True,
             "presets": PRESET_MAP,
+            "gpu_preset_matrix": _build_gpu_preset_matrix(),
+            "compute_modes": ["free", "pro", "hybrid"],
             "durations": DURATION_MAP,
             "pacing_modes": PACING_MODES,
             "director_models": DIRECTOR_MODELS,
+            "vision_director_models": vision_models,
+            "vision_director_custom": _get_vision_custom_cfg(),
+            "vision_director_custom_models": custom_slots,
             "templates": TEMPLATES,
+            "h3_blueprints": H3_BLUEPRINTS,
+            "shot_sizes": SHOT_SIZES,
+            "camera_motions": CAMERA_MOTIONS,
             "pro_gpus": list(VALID_PRO_GPUS),
             "wait_policies": WAIT_POLICY_MAP,
             "drive_preferences": _get_drive_prefs(),
@@ -250,17 +712,98 @@ def create_app(
 
     @api.get("/api/config")
     def api_config():
+        with cfg_lock:
+            vision_models = _build_public_vision_models(cfg)
+            custom_slots = list(cfg.get("vision_director_custom_models") or [])
         return {
             "ok": True,
             "presets": PRESET_MAP,
+            "gpu_preset_matrix": _build_gpu_preset_matrix(),
+            "compute_modes": ["free", "pro", "hybrid"],
             "durations": DURATION_MAP,
             "pacing_modes": PACING_MODES,
             "director_models": DIRECTOR_MODELS,
+            "vision_director_models": vision_models,
+            "vision_director_custom": _get_vision_custom_cfg(),
+            "vision_director_custom_models": custom_slots,
             "templates": TEMPLATES,
+            "h3_blueprints": H3_BLUEPRINTS,
+            "shot_sizes": SHOT_SIZES,
+            "camera_motions": CAMERA_MOTIONS,
             "pro_gpus": list(VALID_PRO_GPUS),
             "wait_policies": WAIT_POLICY_MAP,
             "drive_preferences": _get_drive_prefs(),
         }
+
+    @api.post("/api/prompt/lint")
+    def api_prompt_lint(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        res = lint_prompts(
+            str(body.get("scene_lock") or ""),
+            list(body.get("acts") or []),
+            pacing_mode=str(body.get("pacing_mode") or "fast_cut"),
+            preset_key=str(body.get("preset_key") or "balanced"),
+            seam_mode=str(body.get("seam_mode") or ""),
+            skip_audition=bool(body.get("skip_audition", False)),
+            use_storyboard=bool(body.get("use_storyboard", False)),
+        )
+        return {"ok": True, **res}
+
+    @api.post("/api/prompt/autofix")
+    def api_prompt_autofix(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        res = auto_fix_prompts(
+            str(body.get("scene_lock") or ""),
+            list(body.get("acts") or []),
+            pacing_mode=str(body.get("pacing_mode") or "fast_cut"),
+            preset_key=str(body.get("preset_key") or "balanced"),
+        )
+        return {"ok": True, **res}
+
+    @api.post("/api/prompt/compile")
+    def api_prompt_compile(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        res = compile_structured_shots(body)
+        return {"ok": True, **res}
+
+    @api.post("/api/prompt/byo-pack")
+    def api_prompt_byo_pack(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            dur = int(body.get("duration_sec") or 30)
+            pm = str(body.get("pacing_mode") or "fast_cut").strip().lower()
+            plan = (PACING_MODES.get(pm) or PACING_MODES["fast_cut"])["plans"].get(str(dur), {"acts": 6, "beats_per_act": 1})
+            actual_num_acts = int(body.get("num_acts") or plan["acts"])
+            actual_beats_per_act = int(body.get("beats_per_act") or plan["beats_per_act"])
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"参数格式错误: {exc}") from exc
+        pack = build_byo_chat_pack(
+            str(body.get("idea") or "30秒高燃电影动作短片"),
+            duration_sec=dur,
+            pacing_mode=pm,
+            num_acts=actual_num_acts,
+            beats_per_act=actual_beats_per_act,
+            existing_scene_lock=str(body.get("existing_scene_lock") or ""),
+        )
+        return {"ok": True, "pack": pack, "num_acts": actual_num_acts, "beats_per_act": actual_beats_per_act}
+
+    @api.post("/api/prompt/import-json")
+    def api_prompt_import_json(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            dur = int(body.get("duration_sec") or 30)
+            pm = str(body.get("pacing_mode") or "fast_cut").strip().lower()
+            plan = (PACING_MODES.get(pm) or PACING_MODES["fast_cut"])["plans"].get(str(dur), {"acts": 6, "beats_per_act": 1})
+            res = import_byo_chat_json(
+                str(body.get("raw_text") or ""),
+                num_acts=int(body.get("num_acts") or plan["acts"]),
+                beats_per_act=int(body.get("beats_per_act") or plan["beats_per_act"]),
+                pacing_mode=pm,
+                preset_key=str(body.get("preset_key") or "balanced"),
+            )
+            return {"ok": True, **res}
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.get("/api/director/models")
     def api_director_models():
@@ -278,9 +821,135 @@ def create_app(
                 model_key=str(body.get("model_key") or "qwen3_4b_abliterated"),
                 free_account=str(body.get("free_account") or "auto"),
                 existing_scene_lock=str(body.get("existing_scene_lock") or ""),
+                existing_acts=list(body.get("existing_acts") or []) if isinstance(body.get("existing_acts"), list) else [],
+                lint_issues=list(body.get("lint_issues") or []) if isinstance(body.get("lint_issues"), list) else [],
+                compute_mode=str(body.get("compute_mode") or "free"),
+                use_storyboard=bool(body.get("use_storyboard", False)),
+                director_mode=str(body.get("director_mode") or "generate"),
+                bypass_cache=bool(body.get("bypass_cache", False)),
                 drive_cache=bool(body.get("drive_cache", prefs["drive_cache_enabled"])),
                 drive_cache_account=str(body.get("drive_cache_account") or prefs["drive_cache_account"]),
                 drive_check_updates=bool(body.get("drive_check_updates", prefs["drive_check_updates"])),
+            )
+            return {"ok": True, "job": job}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/director/vision-custom")
+    def api_director_vision_custom(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            clean_custom = _sanitize_custom_vision_cfg(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with cfg_lock:
+            cfg["vision_director_custom"] = clean_custom
+            _save_cfg_locked()
+            vision_models = _build_public_vision_models(cfg)
+        return {
+            "ok": True,
+            "vision_director_models": vision_models,
+            "vision_director_custom": clean_custom,
+        }
+
+    @api.post("/api/director/vision-custom-models")
+    def api_director_vision_custom_models(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        action = str(body.get("action") or "upsert").strip().lower()
+        with cfg_lock:
+            cur_list = [dict(x) for x in (cfg.get("vision_director_custom_models") or []) if isinstance(x, dict)]
+            if action == "delete":
+                del_id = str(body.get("id") or "").strip().lower()
+                cur_list = [x for x in cur_list if str(x.get("id") or "").strip().lower() != del_id]
+            elif action == "upsert":
+                slot_raw = body.get("slot") if isinstance(body.get("slot"), dict) else body
+                try:
+                    clean_slot = _sanitize_custom_vision_slot(slot_raw)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                replaced = False
+                for idx, ex in enumerate(cur_list):
+                    if str(ex.get("id") or "").strip().lower() == clean_slot["id"]:
+                        cur_list[idx] = clean_slot
+                        replaced = True
+                        break
+                if not replaced:
+                    if len(cur_list) >= 12:
+                        raise HTTPException(status_code=400, detail="最多保存 12 个本地自定义视觉模型槽位，请先删除旧槽位。")
+                    cur_list.append(clean_slot)
+            else:
+                raise HTTPException(status_code=400, detail=f"不支持的操作类型：{action}")
+            cfg["vision_director_custom_models"] = cur_list
+            _save_cfg_locked()
+            vision_models = _build_public_vision_models(cfg)
+        return {
+            "ok": True,
+            "vision_director_models": vision_models,
+            "vision_director_custom_models": cur_list,
+        }
+
+    @api.post("/api/director/vision-suggest")
+    async def api_director_vision_suggest(
+        ref_images: List[UploadFile] = File(default=[]),
+        ref_image: Optional[UploadFile] = File(default=None),
+        multi_ref_mode: str = Form(default="chain"),
+        duration_sec: int = Form(default=15),
+        pacing_mode: str = Form(default="fast_cut"),
+        compute_mode: str = Form(default="free"),
+        user_hint: str = Form(default=""),
+        vision_backend: str = Form(default="cpu_3b"),
+        bypass_cache: bool = Form(default=False),
+        free_account: str = Form(default="auto"),
+    ):
+        prefs = _get_drive_prefs()
+        with cfg_lock:
+            allowed_vision_models = _build_public_vision_models(cfg)
+            raw_custom_v = cfg.get("vision_director_custom")
+            custom_vision_cfg = dict(raw_custom_v) if isinstance(raw_custom_v, dict) else None
+            raw_custom_list = cfg.get("vision_director_custom_models")
+            custom_vision_models = [dict(x) for x in raw_custom_list if isinstance(x, dict)] if isinstance(raw_custom_list, list) else []
+        clean_backend = str(vision_backend or "cpu_3b").strip() or "cpu_3b"
+        if clean_backend not in allowed_vision_models:
+            raise HTTPException(status_code=400, detail=f"不支持或未启用的视觉模型引擎：{clean_backend}")
+        max_bytes = int(max(10, int(cfg.get("max_upload_mb") or 200))) * 1024 * 1024
+        files_in: List[UploadFile] = [f for f in (ref_images or []) if f is not None and (f.filename or "")]
+        if not files_in and ref_image is not None and (ref_image.filename or ""):
+            files_in = [ref_image]
+        if not files_in:
+            raise HTTPException(status_code=400, detail="请至少上传 1 张参考图片用于看图构思。")
+        if len(files_in) > 24:
+            raise HTTPException(status_code=400, detail="看图构思最多支持 24 张参考图。")
+
+        total_bytes = 0
+        parsed_refs: List[Tuple[str, bytes]] = []
+        for idx, up in enumerate(files_in):
+            raw = await up.read()
+            if not raw:
+                continue
+            total_bytes += len(raw)
+            if total_bytes > max_bytes:
+                raise HTTPException(status_code=413, detail="上传参考图总大小超过限制。")
+            parsed_refs.append((str(up.filename or f"ref_{idx + 1}.jpg"), raw))
+
+        if not parsed_refs:
+            raise HTTPException(status_code=400, detail="上传图片内容为空，请重新选择图片。")
+
+        try:
+            job = job_mgr.start_vision_director_job(
+                ref_images=parsed_refs,
+                multi_ref_mode=multi_ref_mode,
+                duration_sec=int(duration_sec or 15),
+                pacing_mode=pacing_mode,
+                compute_mode=compute_mode,
+                user_hint=user_hint,
+                vision_backend=clean_backend,
+                free_account=free_account,
+                bypass_cache=bool(bypass_cache),
+                drive_cache=bool(prefs["drive_cache_enabled"]),
+                drive_cache_account=str(prefs["drive_cache_account"]),
+                drive_check_updates=bool(prefs["drive_check_updates"]),
+                custom_vision_cfg=custom_vision_cfg,
+                custom_vision_models=custom_vision_models,
             )
             return {"ok": True, "job": job}
         except ValueError as exc:
@@ -306,13 +975,21 @@ def create_app(
             )
 
         raw_accounts = acc_data.get("accounts") if isinstance(acc_data, dict) else []
-        raw_runtimes = rt_data.get("runtimes") if isinstance(rt_data, dict) else []
+        raw_runtimes_all = rt_data.get("runtimes") if isinstance(rt_data, dict) else []
+        raw_runtimes: List[Dict[str, Any]] = []
+        stale_filtered = 0
+        for rt in (raw_runtimes_all or []):
+            if not isinstance(rt, dict):
+                continue
+            if (not refresh) and _is_runtime_token_expired(rt):
+                stale_filtered += 1
+                continue
+            raw_runtimes.append(rt)
 
         rt_by_acc: Dict[str, List[Dict[str, Any]]] = {}
-        for rt in (raw_runtimes or []):
-            if isinstance(rt, dict):
-                acc_name = str(rt.get("account") or "")
-                rt_by_acc.setdefault(acc_name, []).append(rt)
+        for rt in raw_runtimes:
+            acc_name = str(rt.get("account") or "")
+            rt_by_acc.setdefault(acc_name, []).append(rt)
 
         enriched: List[Dict[str, Any]] = []
         for acc in (raw_accounts or []):
@@ -333,10 +1010,11 @@ def create_app(
             "ok": True,
             "refreshed_at": time.strftime("%H:%M:%S"),
             "warning": rt_warning,
+            "stale_runtimes_filtered": stale_filtered,
             "default_account": acc_data.get("default_account") if isinstance(acc_data, dict) else None,
             "low_ccu_warnings": acc_data.get("low_ccu_warnings") if isinstance(acc_data, dict) else [],
             "accounts": enriched,
-            "runtimes": raw_runtimes or [],
+            "runtimes": raw_runtimes,
         }
 
     @api.post("/api/accounts/login/start")
@@ -391,13 +1069,18 @@ def create_app(
         try:
             prefs = _get_drive_prefs()
             target_acct = (account or "").strip() or prefs["drive_cache_account"]
-            res = adapter.prepare_drive_cache(
-                account=target_acct,
-                preferred_account=prefs["drive_cache_preferred"],
-                cached_quota_projects=dict(cfg.get("drive_quota_projects") or {}),
-                include_token=False,
-                auto_enable=bool(auto_enable),
-            )
+            prep_kwargs: Dict[str, Any] = {
+                "account": target_acct,
+                "preferred_account": prefs["drive_cache_preferred"],
+                "cached_quota_projects": dict(cfg.get("drive_quota_projects") or {}),
+                "include_token": False,
+                "auto_enable": bool(auto_enable),
+            }
+            with contextlib.suppress(Exception):
+                sig = inspect.signature(adapter.prepare_drive_cache)
+                if "timeout_sec" in sig.parameters:
+                    prep_kwargs["timeout_sec"] = 45.0 if auto_enable else 15.0
+            res = adapter.prepare_drive_cache(**prep_kwargs)
             if isinstance(res, dict) and isinstance(res.get("quota_map_updates"), dict) and res["quota_map_updates"]:
                 _on_quota_updated({**(cfg.get("drive_quota_projects") or {}), **res["quota_map_updates"]})
             if isinstance(res, dict) and res.get("enabled") and res.get("account") and not res.get("preferred_action"):
@@ -438,23 +1121,44 @@ def create_app(
 
     @api.post("/api/remix/extract-frames")
     async def api_remix_extract_frames(
-        source_video: UploadFile = File(...),
+        source_video: Optional[UploadFile] = File(default=None),
+        source_job_id: str = Form(default=""),
         count: int = Form(default=3),
     ):
         max_bytes = int(cfg.get("max_upload_mb", 200)) * 1024 * 1024
-        raw = await source_video.read(max_bytes + 1)
-        if not raw:
-            raise HTTPException(status_code=400, detail="上传的源视频为空")
-        if len(raw) > max_bytes:
-            raise HTTPException(status_code=413, detail="上传视频超出大小限制")
-        staging_id = f"rmx_{time.strftime('%Y%m%d_%H%M%S')}_{hashlib.sha1(raw[:4096]).hexdigest()[:6]}"
-        staging_dir = (job_mgr.jobs_dir / "_remix_staging" / staging_id).resolve()
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        src_name = sanitize_filename(source_video.filename or "source.mp4", fallback="source.mp4")
-        src_path = staging_dir / src_name
-        src_path.write_bytes(raw)
+        src_job_clean = (source_job_id or "").strip()
+        if src_job_clean and (source_video is None or not getattr(source_video, "filename", "")):
+            src_job = job_mgr.get_job(src_job_clean)
+            if not src_job:
+                raise HTTPException(status_code=404, detail="未找到指定历史任务")
+            fin_p = Path(str(((src_job.get("final_output") or {}).get("path")) or ""))
+            if not fin_p.is_file():
+                raise HTTPException(status_code=400, detail="该历史任务尚未生成最终成片")
+            staging_id = f"rmx_{time.strftime('%Y%m%d_%H%M%S')}_{hashlib.sha1(src_job_clean.encode('utf-8')).hexdigest()[:6]}"
+            staging_dir = (job_mgr.jobs_dir / "_remix_staging" / staging_id).resolve()
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            src_path = fin_p
+        else:
+            if source_video is None:
+                raise HTTPException(status_code=400, detail="请先上传源视频或选择已有成片")
+            raw = await source_video.read(max_bytes + 1)
+            if not raw:
+                raise HTTPException(status_code=400, detail="上传的源视频为空")
+            if len(raw) > max_bytes:
+                raise HTTPException(status_code=413, detail="上传视频超出大小限制")
+            staging_id = f"rmx_{time.strftime('%Y%m%d_%H%M%S')}_{hashlib.sha1(raw[:4096]).hexdigest()[:6]}"
+            staging_dir = (job_mgr.jobs_dir / "_remix_staging" / staging_id).resolve()
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            src_name = sanitize_filename(source_video.filename or "source.mp4", fallback="source.mp4")
+            src_path = staging_dir / src_name
+            src_path.write_bytes(raw)
         try:
-            res = extract_bridge_keyframes(src_path, staging_dir, count=max(2, min(5, int(count or 3))))
+            res = await asyncio.to_thread(
+                extract_bridge_keyframes,
+                src_path,
+                staging_dir,
+                count=max(2, min(5, int(count or 3))),
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"提取关键帧失败: {exc}") from exc
         frames_out = [
@@ -503,6 +1207,16 @@ def create_app(
     def api_list_jobs(limit: int = Query(default=25, ge=1, le=100)):
         return {"ok": True, "jobs": job_mgr.list_jobs(limit=limit)}
 
+    @api.post("/api/jobs/cleanup")
+    def api_cleanup_jobs(payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        scope = str(body.get("scope") or "failed_and_aux").strip().lower()
+        try:
+            res = job_mgr.cleanup_jobs(scope=scope)
+            return {"ok": True, **res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @api.get("/api/jobs/{job_id}")
     def api_get_job(job_id: str):
         job = job_mgr.get_job(job_id)
@@ -513,6 +1227,7 @@ def create_app(
     @api.post("/api/jobs")
     async def api_create_job(
         mode: str = Form(default="free"),
+        compute_mode: str = Form(default=""),
         accounts_json: str = Form(...),
         account_tiers_json: str = Form(default="{}"),
         gpu: str = Form(default="T4"),
@@ -520,10 +1235,12 @@ def create_app(
         duration_sec: int = Form(default=15),
         pacing_mode: str = Form(default="narrative"),
         audition_mode: str = Form(default="video_5s"),
+        audition_candidates: int = Form(default=4),
         use_storyboard: bool = Form(default=False),
         preset_key: str = Form(default="balanced"),
         scene_lock: str = Form(...),
         acts_json: str = Form(...),
+        act_envs_json: str = Form(default="[]"),
         soundscape: str = Form(default=""),
         seed: int = Form(default=2028),
         title: str = Form(default=""),
@@ -543,7 +1260,10 @@ def create_app(
         reuse_warm_job_id: str = Form(default=""),
         job_type: str = Form(default="standard"),
         remix_staging_id: str = Form(default=""),
+        multi_ref_mode: str = Form(default="chain"),
+        multi_ref_aspect: str = Form(default="auto"),
         ref_image: Optional[UploadFile] = File(default=None),
+        ref_images: Optional[List[UploadFile]] = File(default=None),
         bgm_audio: Optional[UploadFile] = File(default=None),
         remix_frame_1: Optional[UploadFile] = File(default=None),
         remix_frame_2: Optional[UploadFile] = File(default=None),
@@ -556,6 +1276,9 @@ def create_app(
             acts = json.loads(acts_json)
             if not isinstance(acts, list):
                 raise ValueError("acts_json must be a JSON array")
+            act_envs = json.loads(act_envs_json) if (act_envs_json or "").strip() else []
+            if not isinstance(act_envs, list):
+                raise ValueError("act_envs_json must be a JSON array")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"表单参数格式错误: {exc}") from exc
 
@@ -576,6 +1299,16 @@ def create_app(
                 raise HTTPException(status_code=413, detail="上传文件超出大小限制")
             if data:
                 ref_tuple = (ref_image.filename, data)
+
+        multi_ref_tuples: List[tuple] = []
+        for mr in (ref_images or [])[:24]:
+            if mr is not None and mr.filename:
+                data = await mr.read(max_bytes + 1)
+                total_bytes += len(data)
+                if total_bytes > max_bytes:
+                    raise HTTPException(status_code=413, detail="上传文件总大小超出限制")
+                if data:
+                    multi_ref_tuples.append((mr.filename, data))
 
         bgm_tuple = None
         if bgm_audio is not None and bgm_audio.filename:
@@ -598,8 +1331,10 @@ def create_app(
                 remix_tuples.append(None)
 
         try:
-            job = job_mgr.create_and_start_job(
+            job = await asyncio.to_thread(
+                job_mgr.create_and_start_job,
                 mode=mode,
+                compute_mode=(compute_mode.strip() or None),
                 accounts=accounts,
                 account_tiers={str(k): str(v) for k, v in tiers.items()},
                 gpu=gpu,
@@ -607,10 +1342,12 @@ def create_app(
                 duration_sec=int(duration_sec),
                 pacing_mode=pacing_mode,
                 audition_mode=audition_mode,
+                audition_candidates=int(audition_candidates or 4),
                 use_storyboard=bool(use_storyboard),
                 preset_key=preset_key,
                 scene_lock=scene_lock,
                 acts=acts,
+                act_envs=act_envs,
                 soundscape=soundscape,
                 seed=int(seed),
                 title=title,
@@ -628,6 +1365,9 @@ def create_app(
                 goal_max_hours=float(goal_max_hours),
                 goal_min_ccu_guard=float(goal_min_ccu_guard),
                 user_ref=ref_tuple,
+                user_refs=multi_ref_tuples or None,
+                multi_ref_mode=multi_ref_mode,
+                multi_ref_aspect=multi_ref_aspect,
                 user_bgm=bgm_tuple,
                 reuse_warm_job_id=reuse_warm_job_id,
                 job_type=job_type,
@@ -640,6 +1380,50 @@ def create_app(
                 check_updates=bool(drive_check_updates),
             )
             return {"ok": True, "job": job}
+        except AccountConflictError as exc:
+            confs = exc.conflicts or []
+            has_overlap = any(c.get("account_overlap", True) for c in confs)
+            has_local_overlap = any(c.get("account_overlap", True) and c.get("kind") == "local_job" for c in confs)
+            has_remote_overlap = any(c.get("account_overlap", True) and c.get("kind") == "remote_runtime" for c in confs)
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "code": "ACCOUNT_BUSY",
+                    "detail": str(exc),
+                    "conflicts": confs,
+                    "has_account_overlap": has_overlap,
+                    "can_parallel_after_remote_stop": (not has_local_overlap) and has_remote_overlap,
+                },
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/jobs/{job_id}/handoff-pro")
+    def api_handoff_job_to_pro(job_id: str, payload: Optional[Dict[str, Any]] = None):
+        body = payload if isinstance(payload, dict) else {}
+        target_gpu = str(body.get("target_gpu") or "l4")
+        preset_key_val = str(body["preset_key"]).strip() if body.get("preset_key") else None
+        reuse_anchor_id = str(body["reuse_anchor_job_id"]).strip() if body.get("reuse_anchor_job_id") else None
+        auto_start_val = bool(body.get("auto_start", True))
+        try:
+            res = job_mgr.handoff_job_to_pro(
+                source_job_id=job_id,
+                target_gpu=target_gpu,
+                preset_key=preset_key_val,
+                reuse_anchor_job_id=reuse_anchor_id,
+                auto_start=auto_start_val,
+            )
+            return {
+                "ok": True,
+                "job_id": res["job_id"],
+                "source_job_id": res["source_job_id"],
+                "reused_anchor": res["reused_anchor"],
+                "auto_started": res["auto_started"],
+                "job": res["job"],
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except AccountConflictError as exc:
             confs = exc.conflicts or []
             has_overlap = any(c.get("account_overlap", True) for c in confs)
@@ -697,7 +1481,13 @@ def create_app(
         if len(raw) > max_bytes:
             raise HTTPException(status_code=413, detail="分镜图片不能超过 20 MB")
         try:
-            job = job_mgr.upload_storyboard_keyframe(job_id, kf_index, image.filename or "kf.png", raw)
+            job = await asyncio.to_thread(
+                job_mgr.upload_storyboard_keyframe,
+                job_id,
+                kf_index,
+                image.filename or "kf.png",
+                raw,
+            )
             return {"ok": True, "job": job}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -790,7 +1580,7 @@ def create_app(
                     "can_parallel_after_remote_stop": (not has_local_overlap) and has_remote_overlap,
                 },
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.post("/api/jobs/{job_id}/release")
@@ -824,7 +1614,8 @@ def create_app(
                 subprocess.Popen(["explorer.exe", "/select,", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 subprocess.Popen(["explorer.exe", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return {"ok": True, "path": str(target)}
+            return {"ok": True, "path": str(target)}
+        return {"ok": False, "unsupported": True, "message": "当前运行在 Linux 容器/局域网模式，请在任务卡片直接下载成片。"}
 
     @api.post("/api/system/open-gui")
     def api_open_gui():
@@ -832,7 +1623,9 @@ def create_app(
         return {"ok": True, "url": RUNTIME_STATE["url"]}
 
     @api.post("/api/system/shutdown")
-    def api_shutdown():
+    def api_shutdown(request: Request):
+        if not _is_loopback_request(request):
+            raise HTTPException(status_code=403, detail="出于安全保护，局域网远程访问禁止关闭服务，请在本机或容器宿主机操作。")
         RUNTIME_STATE["stop_event"].set()
         job_mgr.shutdown()
         cleanup_runtime_files()
@@ -1105,7 +1898,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     ACTIVE_PORT_FILE.write_text(str(port), encoding="utf-8")
 
-    app = create_app(cfg)
+    app = create_app(config_override=cfg, config_file=CONFIG_FILE)
     log_line(f"{APP_TITLE} 启动 (PID={os.getpid()}, URL={app_url})")
 
     threading.Thread(

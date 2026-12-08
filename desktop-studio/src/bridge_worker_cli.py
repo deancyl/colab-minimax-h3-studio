@@ -60,7 +60,91 @@ def _patch_bridge_storage_retries(storage_mod: Any) -> None:
     storage_mod.atomic_write_bytes = _retrying_atomic_write_bytes
 
 
+def _parse_env_ws_proxy() -> Dict[str, Any]:
+    raw = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+        or ""
+    ).strip()
+    if not raw:
+        return {}
+    from urllib.parse import unquote, urlparse
+
+    url_s = raw if "://" in raw else f"http://{raw}"
+    parsed = urlparse(url_s)
+    if not parsed.hostname or not parsed.port:
+        return {}
+    scheme = (parsed.scheme or "http").lower()
+    if scheme in {"http", "https"}:
+        ptype = "http"
+    elif scheme in {"socks5h", "socks5", "socks4", "socks4a"}:
+        ptype = scheme
+    else:
+        ptype = "http"
+    opts: Dict[str, Any] = {
+        "http_proxy_host": parsed.hostname,
+        "http_proxy_port": int(parsed.port),
+        "proxy_type": ptype,
+    }
+    if parsed.username is not None:
+        opts["http_proxy_auth"] = (unquote(parsed.username), unquote(parsed.password or ""))
+    no_raw = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if no_raw:
+        no_list = [item.strip() for item in no_raw.split(",") if item.strip()]
+        if no_list:
+            opts["http_no_proxy"] = no_list
+    return opts
+
+
+def _patch_websocket_env_proxy(ws_mod: Any = None) -> bool:
+    """Make websocket-client honor HTTP_PROXY/HTTPS_PROXY when callers omit http_proxy_host."""
+    proxy_opts = _parse_env_ws_proxy()
+    if not proxy_opts:
+        return False
+    if ws_mod is None:
+        try:
+            import websocket as ws_mod  # type: ignore[no-redef]
+        except Exception:
+            return False
+
+    def _inject(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        if kwargs.get("http_proxy_host"):
+            return kwargs
+        merged = dict(kwargs)
+        for k, v in proxy_opts.items():
+            merged.setdefault(k, v)
+        return merged
+
+    ws_app = getattr(ws_mod, "WebSocketApp", None)
+    orig_rf = getattr(ws_app, "run_forever", None) if ws_app is not None else None
+    if callable(orig_rf) and not getattr(orig_rf, "_h3_ws_proxy_patched", False):
+        def _patched_run_forever(self_app: Any, *args: Any, **kwargs: Any) -> Any:
+            return orig_rf(self_app, *args, **_inject(kwargs))
+        setattr(_patched_run_forever, "_h3_ws_proxy_patched", True)
+        ws_app.run_forever = _patched_run_forever
+
+    ws_cls = getattr(ws_mod, "WebSocket", None)
+    orig_conn = getattr(ws_cls, "connect", None) if ws_cls is not None else None
+    if callable(orig_conn) and not getattr(orig_conn, "_h3_ws_proxy_patched", False):
+        def _patched_connect(self_ws: Any, url: str, **options: Any) -> Any:
+            return orig_conn(self_ws, url, **_inject(options))
+        setattr(_patched_connect, "_h3_ws_proxy_patched", True)
+        ws_cls.connect = _patched_connect
+
+    orig_create = getattr(ws_mod, "create_connection", None)
+    if callable(orig_create) and not getattr(orig_create, "_h3_ws_proxy_patched", False):
+        def _patched_create_connection(url: str, *args: Any, **options: Any) -> Any:
+            return orig_create(url, *args, **_inject(options))
+        setattr(_patched_create_connection, "_h3_ws_proxy_patched", True)
+        ws_mod.create_connection = _patched_create_connection
+
+    return True
+
+
 def _build_local_service(bridge_home: Path) -> Any:
+    _patch_websocket_env_proxy()
     import storage as _bridge_storage
     _patch_bridge_storage_retries(_bridge_storage)
 
@@ -86,6 +170,23 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
     if action in {"create_runtime", "exec_code", "exec_file"}:
         os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 0)))
     svc = _build_local_service(bridge_home)
+
+    if action == "get_access_token":
+        acc_name = str(params.get("account") or "").strip()
+        if not acc_name:
+            raise ValueError("get_access_token requires account")
+        creds = svc.auth_manager.get_credentials(acc_name)
+        tok = str(getattr(creds, "token", "") or "").strip()
+        if not tok:
+            raise RuntimeError(f"账号 {acc_name} 缺少有效 Google OAuth 令牌")
+        expiry_obj = getattr(creds, "expiry", None)
+        expiry_iso = expiry_obj.isoformat() if hasattr(expiry_obj, "isoformat") else ""
+        return {
+            "ok": True,
+            "account": acc_name,
+            "token": tok,
+            "expiry": expiry_iso,
+        }
 
     if action == "list_accounts":
         return svc.list_accounts(refresh_usage=bool(params.get("refresh_usage", False)))
