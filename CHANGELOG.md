@@ -2,6 +2,63 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.7.0] - 2026-12-10
+
+大版本合流升级（同步 `colab-minimax-h3-gui` 主线 `v0.6.0` → `v0.7.0` 并收归单一 `main` 分支）：**5 档位双引擎视觉导演（0 Pro CCU）**、**60s 图间转场编排与本地自定义视觉模型库**、**防冻结/反重力提示词引擎**、**官方 Colab Remote MCP 客户端** 与 **工作台 UI/UX 全面重构**。
+
+### Added
+- **👁️ 5 档位双引擎视觉导演（0 Pro CCU）**：
+  - 支持 Free CPU 3B（GGUF）、Free T4 7B（GGUF `cu130`），以及 Free T4 `transformers` 4-bit NF4（`torch.float16` + `sdpa`/`eager` + 动态 `max_pixels` 防 OOM）内置 `Qwen3-VL-8B-Instruct`、`Qwen3-VL-8B-Thinking`（含 `<think>` 剥离与 `4096` token 预算）、`MiniCPM-V 4.5`。
+  - Free T4 下单图升级至 `1008px`，2–6 图走原生多图无裁切输入；多图模式支持 `60s` 完整时长并在 JSON 中前置 `story_transitions` 逐对分析图间视觉差异、剧情因果与转场桥接。
+- **🧩 本地多槽位自定义视觉模型库 (`POST /api/director/vision-custom-models`)**：
+  - 支持最多 12 个本地自定义槽位与 4 套 T4 参数模板，配置严格隔离在 `.gitignore` 的 `data/local_config.json`，不再回写 `config/config.json`。
+- **📝 MiniMax-H3 提示词工程引擎 (`src/prompt_engine.py`)**：
+  - 内置静态冻结词 / 反重力词检测与自动改写、确定性镜头编译器与 BYO-Chat 导演包，从源头压低滑窗 PPT 冻结与空中漂浮伪影。
+- **🔌 官方 Colab Remote MCP 客户端 (`src/colab_mcp_client.py`)**：
+  - 基于纯 Python 标准库实现 Google 托管 Colab Remote MCP JSON-RPC 2.0 协议与官方分块文件传输 REST 接口，兼容 HTTP/HTTPS 代理且无 WebSocket 握手依赖。
+- **🎨 工作台 UI/UX 全面重构 (`src/static/workbench_ux.js`, `app.js`, `index.html`, `styles.css`)**：
+  - 支持极简/专业双模式与移动端适配、统一 `i` 提示浮层、任务分组与一键清理（`POST /api/jobs/cleanup`）、有图自动路由视觉导演、分幕精确时间段标注（`0–5s` … `55–60s`）与导演内联停止控制。
+
+### Changed & Fixed
+- 修复隐藏表单 `max_pixels` 步进校验、去重极简模式配置项、同进程重装 CUDA 轮子 `sys.modules` 缓存、T4 降级 CPU 缓存键污染及 `_is_transient_rpc_error` 未定义等缺陷。
+- 自动化测试扩展至 **131 项全通过**（含 `test_colab_mcp_client.py`、`test_plan_v2_matrix_and_hybrid.py`、`test_prompt_engine_and_freeze.py`、`test_track_a_fixes.py`）。
+
+---
+
+## [0.6.0] - 2026-12-06
+
+> 注：本版本演进自 `colab-minimax-h3-gui` 主线，已随 `v0.7.0` 完整合入本仓库 `main`。
+
+### Added & Changed
+- **🆓 Free T4 单模型 `FL2VA-14B` 锁死与 3 档分层**：
+  - 视频生成阶段全程锁定 `FL2VA-14B`（消除幕间切模型导致的 14.5GB 二次下载与甩镜），连续拍摄第 2 幕起仅传尾帧 `act_XX_last.png`；新增 `director_cut`（导演正反打档）与分幕自定义起止帧 / 可选分幕环境字段 `act_envs`。
+- **⚡ Pro 三卡 9 档实证算力矩阵 (`L4 / A100 40G / A100·H100 80G`)**：
+  - 全档锁定 `guidance_scale=1`，补齐 `A100/H100 80G quality` 专属非蒸馏电影终稿分支（`20B Pruned`、18 步 `res_multistep`、`BF16`）与 `/api/presets` `gpu_preset_matrix`。
+- **🔀 三种算力模式收敛与 Free→Pro 混合流硬熔断**：
+  - 前端收敛为「纯 Free / 纯 Pro / Free→Pro 混合」3 模式；混合流 Phase 1 强制 `2 轮 / 180s` 短熔断，新增 `POST /api/jobs/{job_id}/handoff-pro` 两段解耦派生独立 Pro 任务。
+- **🎞️ 真无缝音画合片与重复首帧剥离 (`src/video_media.py`)**：
+  - 新增 `detect_duplicate_leading_frames()`（灰度 `MAD < 1.0` 自适应剥离 1–4 帧重复首帧）与 `acrossfade=d=0.06` 前置音轨预延伸补偿，将连续拼接音画漂移压回 `< 0.08s`。
+- **🔍 Free 编辑实时软校验与幕前可观测性**：
+  - 新增 `W_CONT_SHOT_JUMP`、`W_SHORT_VERB`、`W_AUDITION_RISK` 3 条非阻塞软告警、模式联动常驻引导条以及幕前 4 步耗时打点（`worker / img / spec / drive_auth / total`）。
+
+---
+
+## [0.4.0] - 2026-12-04
+
+重磅架构与创作流升级：**三阶段文生图/分镜 FL2VA 工作流**、**4 帧实时预览轮播**、**`job_manager` 七模块解耦重构** 与 **外审 Phase 1–4 全链路加固**。
+
+### Added
+- **🖼️ 三阶段 T2I / 分镜 FL2VA 工作流**：支持按分镜先出定妆静帧再进 FL2VA 连拍，降低多幕主体漂移。
+- **🎞️ 4 帧实时预览轮播**：任务监控区新增 4 帧实时去噪/分镜预览轮播，生成过程即时可见。
+- **🧱 `job_manager` 七模块解耦重构**：将原单体 `job_manager.py` 拆分为 `job_manager.py` + `jm_common.py`、`jm_drive.py`、`jm_pipeline.py`、`jm_pro_runtime.py`、`jm_remote_exec.py`、`jm_aux_jobs.py`。
+
+### Fixed
+- **🛡️ 外审 Phase 1–4 Colab 保命与韧性加固**：
+  - 修复 Linux 僵尸进程（`Z`）检测与安装阶段状态识别、预热任务子进程崩溃静默假完成、上传文件无界读取内存峰值（`max_bytes + 1` 上限）、热机心跳失败时自动清理失效 `touched_pro_sessions`、`jm_drive` 独立导入空指针防护，以及 `probe_media` 全路径 `fps` 解析。
+- 自动化测试扩展至 **86 项全通过**（新增 `test_audit_fixes.py`、`test_storyboard_and_preview.py`）。
+
+---
+
 ## [0.3.0] - 2026-12-04
 
 重磅功能与稳定性迭代：**0-CCU 免费 CPU 预热 5TB 缓存**、**0-CCU 无审查 4B AI 导演与 PW 四拍工作流**、**三关键帧桥接二创 (Remix)**、**Pro 热卡宽限续拍 (Warm-Lease)**、**工作台 UI/UX 全面重构** 与 **Windows `[WinError 5]` 多层韧性修复**。
