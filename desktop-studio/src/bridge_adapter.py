@@ -38,6 +38,17 @@ _IDEMPOTENT_READ_ACTIONS = frozenset({
     "download_file",
     "upload_file",
 })
+HIGH_MEM_ONLY_PRO_GPUS = frozenset({"L4", "G4", "H100"})
+
+
+def normalize_effective_high_mem(gpu: Optional[str], high_mem: bool) -> bool:
+    """Omit redundant shape=HIGH_RAM for accelerators that are always high-RAM."""
+    if not high_mem:
+        return False
+    gpu_norm = str(gpu or "").strip().upper()
+    if gpu_norm in HIGH_MEM_ONLY_PRO_GPUS:
+        return False
+    return True
 
 
 def _is_transient_windows_access_error(text: str, code: str = "") -> bool:
@@ -254,7 +265,8 @@ class ColabBridgeAdapter:
             return best_name
         if want_cpu:
             return "runtimeSpecs/cpu-highmem" if high_mem else "runtimeSpecs/cpu"
-        suffix = "-highmem" if high_mem else ""
+        effective_high_mem = normalize_effective_high_mem(gpu, high_mem)
+        suffix = "-highmem" if effective_high_mem else ""
         return f"runtimeSpecs/{gpu_norm.lower()}{suffix}"
 
     def _mcp_ensure_session(
@@ -587,13 +599,14 @@ class ColabBridgeAdapter:
         gpu: Optional[str] = None,
         high_mem: bool = False,
     ) -> Dict[str, Any]:
+        effective_high_mem = normalize_effective_high_mem(gpu, high_mem)
         if self._should_use_official_mcp(account):
             try:
                 entry = self._mcp_ensure_session(
                     account=account,
                     session_name=session_name,
                     gpu=gpu,
-                    high_mem=high_mem,
+                    high_mem=effective_high_mem,
                     auto_create=True,
                 )
                 return {
@@ -616,7 +629,7 @@ class ColabBridgeAdapter:
                 "account": account,
                 "session_name": session_name,
                 "gpu": gpu,
-                "high_mem": high_mem,
+                "high_mem": effective_high_mem,
             },
             timeout_sec=180.0,
         )
@@ -773,13 +786,14 @@ class ColabBridgeAdapter:
         auto_create: bool = True,
         timeout_sec: float = 60.0,
     ) -> Dict[str, Any]:
+        effective_high_mem = normalize_effective_high_mem(gpu, high_mem)
         if self._should_use_official_mcp(account):
             try:
                 entry = self._mcp_ensure_session(
                     account=account,
                     session_name=session_name,
                     gpu=gpu,
-                    high_mem=high_mem,
+                    high_mem=effective_high_mem,
                     auto_create=auto_create,
                 )
                 client = self._get_mcp_client(account)
@@ -815,7 +829,7 @@ class ColabBridgeAdapter:
                 "session_name": session_name,
                 "code": code,
                 "gpu": gpu,
-                "high_mem": high_mem,
+                "high_mem": effective_high_mem,
                 "auto_create": auto_create,
                 "timeout_sec": timeout_sec,
             },

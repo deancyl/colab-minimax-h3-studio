@@ -2,6 +2,21 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.7.1] - 2026-12-11
+
+Pro 模式专项修复与体验微调（不影响纯 Free T4 链路）：**修复勾选「高内存」启动 `G4 / H100` 失败** 与 **A100 40GB / 80GB CCU 消耗速率细分显示**。
+
+### Fixed & Changed
+- **🛡️ 修复 Pro 模式勾选「高内存」启动 `G4 / H100` 失败 (`src/bridge_adapter.py`)**：
+  - 新增 `HIGH_MEM_ONLY_PRO_GPUS = frozenset({"L4", "G4", "H100"})` 与 `normalize_effective_high_mem(gpu, high_mem)`。
+  - 在 `create_runtime()`、`exec_code()`（Legacy `colab-bridge` 与官方 Remote MCP 两条路径）及 `_resolve_mcp_runtime_spec()` 回退路径中自动省略固定高内存卡的多余 `high_mem` / `-highmem` 参数，避免 `/tun/m/assign` 拒绝分配；`A100 / T4 / CPU` 保持原样透传。
+- **📊 A100 40GB / 80GB 消耗速率细分与未知速率提示 (`src/static/app.js`)**：
+  - 将 `GPU_CCU_RATE_PER_HR` 细分为 `A100_40G`（`5.5–8.5 CCU/h`）与 `A100_80G`（`10.0–14.5 CCU/h`），新增 `resolveProCcuRate(gpu, highMem)` 按高内存勾选状态实时切换显示；无预设速率的型号明确标注 `消耗速率未知（以 Colab 实时扣费为准）`。
+  - 新增 `syncProHighMemHint()` 并在模式/GPU/高内存切换时联动提示固定高内存卡自动省略参数。
+- **✅ 回归测试**：新增 2 项 TDD 单测，全量单元测试扩展至 **133 项全通过**。
+
+---
+
 ## [0.7.0] - 2026-12-10
 
 大版本合流升级（同步 `colab-minimax-h3-gui` 主线 `v0.6.0` → `v0.7.0` 并收归单一 `main` 分支）：**5 档位双引擎视觉导演（0 Pro CCU）**、**60s 图间转场编排与本地自定义视觉模型库**、**防冻结/反重力提示词引擎**、**官方 Colab Remote MCP 客户端** 与 **工作台 UI/UX 全面重构**。

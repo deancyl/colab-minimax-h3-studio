@@ -1,5 +1,16 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-11 · v0.7.1 Pro 模式 `G4 / H100` 高内存开卡修复与 A100 40G/80G 消耗速率细分
+
+### 变更摘要
+1. **后端高内存参数归一化 (`src/bridge_adapter.py`)**：
+   - 新增 `HIGH_MEM_ONLY_PRO_GPUS = frozenset({"L4", "G4", "H100"})` 与 `normalize_effective_high_mem(gpu, high_mem)`，在 `create_runtime()`、`exec_code()` 与 `_resolve_mcp_runtime_spec()` 回退路径中自动省略固定高内存卡的多余 `shape=HIGH_RAM` / `-highmem` 参数，避免勾选高内存启动 `G4 / H100` 失败；`A100 / T4 / CPU` 保持原样透传。
+2. **前端速率细分与高内存联动提示 (`src/static/app.js`)**：
+   - 将 `GPU_CCU_RATE_PER_HR` 细分为 `A100_40G`（`5.5–8.5 CCU/h`）与 `A100_80G`（`10.0–14.5 CCU/h`），新增 `resolveProCcuRate(gpu, highMem)` 与 `syncProHighMemHint()`，对无固定速率型号显式标注“消耗速率未知”。
+3. **回归测试 (`tests/test_audit_fixes.py`)**：新增 2 项 TDD 单测，全量 **133/133 PASS**。
+
+---
+
 ## 2026-12-05 · Free T4 单模型零切换 3 档 + Pro 三卡 9 档矩阵 + 真无缝拼接 + 混合流短熔断解耦
 
 ### 变更摘要

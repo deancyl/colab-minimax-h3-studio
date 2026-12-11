@@ -79,13 +79,42 @@ const state = {
 
 const HALLUCINATION_WORDS = ["骑马", "horse", "riding", "reins", "gallop", "马匹"];
 const GPU_SPEED_MULT = { T4: 1.0, L4: 0.48, G4: 0.42, A100: 0.25, H100: 0.16 };
+const HIGH_MEM_ONLY_PRO_GPUS = new Set(["L4", "G4", "H100"]);
 const GPU_CCU_RATE_PER_HR = {
   T4: [1.2, 1.8],
   L4: [2.0, 4.8],
   G4: [4.5, 10.0],
-  A100: [5.5, 13.0],
+  A100_40G: [5.5, 8.5],
+  A100_80G: [10.0, 14.5],
   H100: [10.0, 18.0],
 };
+
+function resolveProCcuRate(gpu, highMem) {
+  const g = String(gpu || "").trim().toUpperCase();
+  if (g === "A100") {
+    return highMem
+      ? { label: "A100 80GB", rates: GPU_CCU_RATE_PER_HR.A100_80G }
+      : { label: "A100 40GB", rates: GPU_CCU_RATE_PER_HR.A100_40G };
+  }
+  const rates = GPU_CCU_RATE_PER_HR[g] || null;
+  return { label: g || "Pro GPU", rates };
+}
+
+function syncProHighMemHint() {
+  const chk = $("highMemCheck");
+  const gpuSel = $("gpuSelect");
+  if (!chk || !gpuSel) return;
+  const label = chk.closest("label");
+  if (!label) return;
+  const gpu = String(gpuSel.value || "").trim().toUpperCase();
+  if (state.mode === "pro" && HIGH_MEM_ONLY_PRO_GPUS.has(gpu)) {
+    label.title = `${gpu} 自带高内存，启动时自动省略多余 High-RAM 参数（避免 Colab 开卡失败）`;
+  } else if (state.mode === "pro" && gpu === "A100") {
+    label.title = "A100 勾选高内存通常分配 80GB High-RAM（消耗速率高于 40GB）";
+  } else {
+    label.title = "启用 High-RAM 高系统内存，Pro GPU 加速模型常驻";
+  }
+}
 const A100_CLASS_REL_MULT = { A100: 1.0, G4: 1.35, H100: 0.68 };
 
 const GPU_PRESET_MATRIX = {
@@ -784,11 +813,18 @@ function updateEtaBadge() {
         : `（第 1 步试镜约 ${audMin} 分钟）`;
 
   let ccuTip = "";
+  let gpuDisplayLabel = gpu;
   if (state.mode === "pro") {
-    const rates = GPU_CCU_RATE_PER_HR[gpu] || [2.0, 5.0];
-    const ccuLo = Math.max(0.2, (totalMin / 60.0) * rates[0]);
-    const ccuHi = Math.max(ccuLo + 0.3, (maxMin / 60.0) * rates[1]);
-    ccuTip = ` · 预计热机消耗约 ${ccuLo.toFixed(1)}–${ccuHi.toFixed(1)} CCU`;
+    const isHighMem = Boolean($("highMemCheck") && $("highMemCheck").checked);
+    const rateInfo = resolveProCcuRate(gpu, isHighMem);
+    gpuDisplayLabel = rateInfo.label;
+    if (Array.isArray(rateInfo.rates) && rateInfo.rates.length === 2) {
+      const ccuLo = Math.max(0.2, (totalMin / 60.0) * rateInfo.rates[0]);
+      const ccuHi = Math.max(ccuLo + 0.3, (maxMin / 60.0) * rateInfo.rates[1]);
+      ccuTip = ` · 预计热机消耗约 ${ccuLo.toFixed(1)}–${ccuHi.toFixed(1)} CCU（${rateInfo.rates[0]}–${rateInfo.rates[1]} CCU/h）`;
+    } else {
+      ccuTip = " · 消耗速率未知（以 Colab 实时扣费为准）";
+    }
   }
 
   const coldTip = state.mode === "pro"
@@ -816,8 +852,8 @@ function updateEtaBadge() {
 
   const badgeEl = $("etaBadge");
   if (badgeEl) {
-    badgeEl.textContent = `${scopePrefix}${dur}s (${segLabel}) · ${gpu} 约 ${totalMin}–${maxMin}m${ccuTip}${reuseTip}`;
-    badgeEl.title = `${scopePrefix}${dur} 秒 (${segLabel}) · ${gpu} 预计 ${totalMin}–${maxMin} 分钟${ccuTip}${reuseTip}${coldTip}${modeExtraTip}`;
+    badgeEl.textContent = `${scopePrefix}${dur}s (${segLabel}) · ${gpuDisplayLabel} 约 ${totalMin}–${maxMin}m${ccuTip}${reuseTip}`;
+    badgeEl.title = `${scopePrefix}${dur} 秒 (${segLabel}) · ${gpuDisplayLabel} 预计 ${totalMin}–${maxMin} 分钟${ccuTip}${reuseTip}${coldTip}${modeExtraTip}`;
   }
 }
 
@@ -826,6 +862,7 @@ function renderModeControls() {
   const isHybrid = state.mode === "hybrid";
   $("freeGpuBox").hidden = isPro;
   $("proGpuBox").hidden = !isPro;
+  syncProHighMemHint();
 
   const notice = $("modeNotice");
   const noticeText = $("modeNoticeText");
@@ -3133,10 +3170,18 @@ function wireEvents() {
   });
 
   $("gpuSelect").addEventListener("change", () => {
+    syncProHighMemHint();
     syncPresetOptionLabels();
     updateEtaBadge();
     markSpecFormEditedByUser();
   });
+  if ($("highMemCheck")) {
+    $("highMemCheck").addEventListener("change", () => {
+      syncProHighMemHint();
+      updateEtaBadge();
+      markSpecFormEditedByUser();
+    });
+  }
   $("presetSelect").addEventListener("change", () => {
     renderPresetTierCards();
     updateEtaBadge();

@@ -829,5 +829,51 @@ class AuditFixesTests(unittest.TestCase):
         self.assertNotIn("await rf.read()", main_src)
         self.assertIn("await source_video.read(max_bytes + 1)", main_src)
 
+    def test_normalize_effective_high_mem_omits_high_mem_for_g4_h100_l4(self):
+        import types
+        import bridge_adapter
+
+        for gpu in ("G4", "H100", "L4", "g4", "h100"):
+            self.assertFalse(
+                bridge_adapter.normalize_effective_high_mem(gpu, True),
+                f"{gpu} should omit redundant high_mem",
+            )
+        for gpu in ("A100", "T4", "CPU", None, ""):
+            self.assertTrue(bridge_adapter.normalize_effective_high_mem(gpu, True))
+            self.assertFalse(bridge_adapter.normalize_effective_high_mem(gpu, False))
+
+        # Verify create_runtime & exec_code normalize high_mem before calling colab-bridge
+        captured = []
+        adapter = bridge_adapter.ColabBridgeAdapter.__new__(bridge_adapter.ColabBridgeAdapter)
+        adapter._should_use_official_mcp = lambda _acct: False
+        adapter._call = lambda action, params, timeout_sec=60.0: (captured.append((action, dict(params))) or {"ok": True})
+
+        adapter.create_runtime(account="pro_acct", session_name="s1", gpu="G4", high_mem=True)
+        adapter.create_runtime(account="pro_acct", session_name="s2", gpu="H100", high_mem=True)
+        adapter.create_runtime(account="pro_acct", session_name="s3", gpu="A100", high_mem=True)
+        adapter.exec_code(account="pro_acct", session_name="s1", code="print(1)", gpu="H100", high_mem=True)
+
+        self.assertEqual(captured[0][1]["high_mem"], False)
+        self.assertEqual(captured[1][1]["high_mem"], False)
+        self.assertEqual(captured[2][1]["high_mem"], True)
+        self.assertEqual(captured[3][1]["high_mem"], False)
+
+        # Verify MCP fallback spec name omits -highmem for G4/H100/L4
+        adapter._mcp_lock = threading.Lock()
+        adapter._mcp_specs_cache = {}
+        fake_client = types.SimpleNamespace(list_runtime_specs=lambda: [])
+        self.assertEqual(adapter._resolve_mcp_runtime_spec(fake_client, "pro_acct", "G4", True), "runtimeSpecs/g4")
+        self.assertEqual(adapter._resolve_mcp_runtime_spec(fake_client, "pro_acct", "H100", True), "runtimeSpecs/h100")
+        self.assertEqual(adapter._resolve_mcp_runtime_spec(fake_client, "pro_acct", "A100", True), "runtimeSpecs/a100-highmem")
+
+    def test_app_js_splits_a100_40g_80g_ccu_rates_and_guards_high_mem_only_gpus(self):
+        app_js = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("HIGH_MEM_ONLY_PRO_GPUS", app_js)
+        self.assertIn("A100_40G", app_js)
+        self.assertIn("A100_80G", app_js)
+        self.assertIn("resolveProCcuRate", app_js)
+        self.assertIn("速率未知", app_js)
+
+
 if __name__ == "__main__":
     unittest.main()
