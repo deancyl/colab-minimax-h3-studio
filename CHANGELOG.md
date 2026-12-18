@@ -2,6 +2,23 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.8.1] - 2026-12-18
+
+Pro 运行时防暗烧最后一块拼图闭环：**分配前原子预登记 (`pending: True`)**、**探活通过原地转正**、**分配前明确拒绝自动清理** 与 **超时/取消/崩溃保留记录以便精准停机止损**。
+
+### Fixed & Changed
+- **🛡️ Pro 运行时原子预登记防暗烧 (`src/jm_pro_runtime.py`)**：
+  - 新增 `_record_pending_pro_session()`、`_clear_pending_pro_session()` 与 `_is_definite_pro_reject()`，升级 `_record_touched_session()` 按 `(account, session_name)` 原地转正并清除 `pending` 标志（杜绝重复条目）。
+  - 优化 `_stop_all_pro_sessions_for_job()` 去重逻辑（按 `(account, session_name)` 归一化），确保含 `pending: True` 条目在停机时不重复请求。
+  - 在常规 Pro 路径 (`_run_remote_single_clip`) 与挂机守望路径 (`_run_pro_with_goal_watchdog`) 中：
+    - 发起 `create_runtime()` 前先原子写入 `{"account": ..., "session_name": ..., "pending": True}` 并落盘 `job.json`；
+    - 分配并完成 GPU 探活（`auto_create=False`）通过后转正并清除 `pending`；回落无卡 CPU 时立即停机止损；
+    - 分配前明确拒绝（`401` / `need_auth` / `412` / `too_many` / `invalid_hardware` / `quota` / `usage limit` / `ineligible` / `denylisted` / `low_ccu_protection`）立即清理预登记；
+    - 等待/探活窗口发生超时、取消或崩溃则保留记录，确保 `release_job_runtime()` / `_stop_all_pro_sessions_for_job()` / `shutdown()` 精准停机止损。
+- **✅ 回归测试**：新增 [tests/test_pro_pending_registration.py](desktop-studio/tests/test_pro_pending_registration.py) 4 项 TDD 用例，全量单元测试扩展至 **145 项全通过**。
+
+---
+
 ## [0.8.0] - 2026-12-18
 
 跨 6 大 Colab 桌面项目实战精华融合升级：**常驻 `--serve` NDJSON Bridge Worker 池（热复用提速 ~309×）**、**桌面外壳与托盘一键止费加固**、**GUI 账号解绑与 OAuth 复制链接**、**旧版 `google-colab-cli < 0.8.1` 零子进程探测提醒** 与 **极简模式 3 张傻瓜最优场景卡片**。

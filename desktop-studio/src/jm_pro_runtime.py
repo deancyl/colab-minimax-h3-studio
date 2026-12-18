@@ -457,6 +457,74 @@ class ProRuntimeMixin:
         return accounts
 
 
+    def _record_pending_pro_session(self, job_id: str, account: str, session_name: str) -> None:
+        acct = str(account or "").strip()
+        sess = str(session_name or "").strip()
+        if not acct or not sess:
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            touched = job.setdefault("touched_pro_sessions", [])
+            if not any(
+                isinstance(p, dict)
+                and str(p.get("account") or "") == acct
+                and str(p.get("session_name") or "") == sess
+                for p in touched
+            ):
+                touched.append({"account": acct, "session_name": sess, "pending": True})
+                self._save_job_locked(job)
+
+
+    def _clear_pending_pro_session(self, job_id: str, account: str, session_name: str) -> None:
+        acct = str(account or "").strip()
+        sess = str(session_name or "").strip()
+        if not acct or not sess:
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            touched = job.get("touched_pro_sessions")
+            if not isinstance(touched, list):
+                return
+            new_touched = [
+                p
+                for p in touched
+                if not (
+                    isinstance(p, dict)
+                    and str(p.get("account") or "") == acct
+                    and str(p.get("session_name") or "") == sess
+                    and bool(p.get("pending"))
+                )
+            ]
+            if len(new_touched) != len(touched):
+                job["touched_pro_sessions"] = new_touched
+                self._save_job_locked(job)
+
+
+    @staticmethod
+    def _is_definite_pro_reject(err_text: str, code: str = "") -> bool:
+        low_e = (err_text or "").lower()
+        code_e = (code or "").lower()
+        return any(
+            tok in low_e or tok in code_e
+            for tok in (
+                "401",
+                "need_auth",
+                "412",
+                "too_many",
+                "invalid_hardware",
+                "quota",
+                "usage limit",
+                "ineligible",
+                "denylisted",
+                "low_ccu_protection",
+            )
+        )
+
+
     def _record_touched_session(self, job_id: str, account: str, session_name: str, mode: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -466,7 +534,17 @@ class ProRuntimeMixin:
             if mode == "pro":
                 touched = job.setdefault("touched_pro_sessions", [])
                 pair = {"account": account, "session_name": session_name}
-                if pair not in touched:
+                replaced = False
+                for idx, existing in enumerate(touched):
+                    if (
+                        isinstance(existing, dict)
+                        and str(existing.get("account") or "") == account
+                        and str(existing.get("session_name") or "") == session_name
+                    ):
+                        touched[idx] = pair
+                        replaced = True
+                        break
+                if not replaced:
                     touched.append(pair)
             self._save_job_locked(job)
 
@@ -517,17 +595,26 @@ class ProRuntimeMixin:
             job = self._jobs.get(job_id)
             if not job:
                 return
-            pairs = list(job.get("touched_pro_sessions") or [])
+            pairs: List[Dict[str, str]] = []
+            seen_pair_keys = set()
+            for p in list(job.get("touched_pro_sessions") or []):
+                if isinstance(p, dict) and p.get("account") and p.get("session_name"):
+                    key = (str(p["account"]), str(p["session_name"]))
+                    if key not in seen_pair_keys:
+                        seen_pair_keys.add(key)
+                        pairs.append({"account": key[0], "session_name": key[1]})
             rt = job.get("active_runtime")
             if isinstance(rt, dict) and rt.get("account") and rt.get("session_name"):
-                p = {"account": str(rt["account"]), "session_name": str(rt["session_name"])}
-                if p not in pairs:
-                    pairs.append(p)
+                key = (str(rt["account"]), str(rt["session_name"]))
+                if key not in seen_pair_keys:
+                    seen_pair_keys.add(key)
+                    pairs.append({"account": key[0], "session_name": key[1]})
             wl = job.get("warm_lease") if isinstance(job.get("warm_lease"), dict) else None
             if wl and wl.get("account") and wl.get("session_name"):
-                p = {"account": str(wl["account"]), "session_name": str(wl["session_name"])}
-                if p not in pairs:
-                    pairs.append(p)
+                key = (str(wl["account"]), str(wl["session_name"]))
+                if key not in seen_pair_keys:
+                    seen_pair_keys.add(key)
+                    pairs.append({"account": key[0], "session_name": key[1]})
             if wl is not None:
                 wl["active"] = False
                 wl["remaining_sec"] = 0
@@ -660,20 +747,44 @@ class ProRuntimeMixin:
                         raise InterruptedError("任务已取消")
                     attempt_tag = f"（第 {_conn_idx + 1}/{total_conn_attempts} 次尝试）" if _conn_idx > 0 else ""
                     self._log(job_id, f"[{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）{attempt_tag}...")
+                    created_ok = False
+                    self._record_pending_pro_session(job_id, acct, sess)
                     try:
-                        ready_res = self.adapter.exec_code(
-                            account=acct,
-                            session_name=sess,
-                            code=_GPU_READY_PROBE_CODE,
-                            gpu=gpu,
-                            high_mem=high_mem,
-                            auto_create=True,
-                            timeout_sec=180.0,
-                        )
+                        create_fn = getattr(self.adapter, "create_runtime", None)
+                        if callable(create_fn):
+                            create_fn(
+                                account=acct,
+                                session_name=sess,
+                                gpu=gpu,
+                                high_mem=high_mem,
+                            )
+                            created_ok = True
+                            ready_res = self.adapter.exec_code(
+                                account=acct,
+                                session_name=sess,
+                                code=_GPU_READY_PROBE_CODE,
+                                gpu=gpu,
+                                high_mem=high_mem,
+                                auto_create=False,
+                                timeout_sec=45.0,
+                            )
+                        else:
+                            ready_res = self.adapter.exec_code(
+                                account=acct,
+                                session_name=sess,
+                                code=_GPU_READY_PROBE_CODE,
+                                gpu=gpu,
+                                high_mem=high_mem,
+                                auto_create=True,
+                                timeout_sec=180.0,
+                            )
+                            created_ok = True
                         break
                     except Exception as conn_exc:
                         low_c = str(conn_exc).lower()
                         code_c = str(getattr(conn_exc, "code", "") or "").lower()
+                        if (not created_ok) and self._is_definite_pro_reject(str(conn_exc), code_c):
+                            self._clear_pending_pro_session(job_id, acct, sess)
                         is_hard_block = any(
                             tok in low_c or tok in code_c
                             for tok in (
@@ -730,13 +841,13 @@ class ProRuntimeMixin:
                             continue
                         raise
 
-                self._record_touched_session(job_id, acct, sess, mode)
-                sess_may_be_live = True
                 if not _probe_result_has_gpu(ready_res):
                     self._release_failed_pro_session(job_id, acct, sess, True)
                     last_err = RuntimeError(f"Pro 账号 {acct} 分配到无卡 CPU 运行时（未检测到 {gpu}），已当场止损释放")
                     self._log(job_id, f"🚨 Pro 账号 {acct} 请求 {gpu} 却回落为无卡运行时（{sess}），已当场停机止损并切换账号...")
                     continue
+                self._record_touched_session(job_id, acct, sess, mode)
+                sess_may_be_live = True
                 for _pro_try in range(2):
                     try:
                         return self._execute_on_session(
@@ -932,19 +1043,43 @@ class ProRuntimeMixin:
                                         self._save_job_locked(j_clr)
                     if ready_res is None:
                         self._log(job_id, f"🎯 [挂机第 {round_num} 轮] [{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）...")
+                        created_ok = False
+                        self._record_pending_pro_session(job_id, acct, sess)
                         try:
-                            ready_res = self.adapter.exec_code(
-                                account=acct,
-                                session_name=sess,
-                                code=_GPU_READY_PROBE_CODE,
-                                gpu=gpu,
-                                high_mem=high_mem,
-                                auto_create=True,
-                                timeout_sec=180.0,
-                            )
+                            create_fn = getattr(self.adapter, "create_runtime", None)
+                            if callable(create_fn):
+                                create_fn(
+                                    account=acct,
+                                    session_name=sess,
+                                    gpu=gpu,
+                                    high_mem=high_mem,
+                                )
+                                created_ok = True
+                                ready_res = self.adapter.exec_code(
+                                    account=acct,
+                                    session_name=sess,
+                                    code=_GPU_READY_PROBE_CODE,
+                                    gpu=gpu,
+                                    high_mem=high_mem,
+                                    auto_create=False,
+                                    timeout_sec=45.0,
+                                )
+                            else:
+                                ready_res = self.adapter.exec_code(
+                                    account=acct,
+                                    session_name=sess,
+                                    code=_GPU_READY_PROBE_CODE,
+                                    gpu=gpu,
+                                    high_mem=high_mem,
+                                    auto_create=True,
+                                    timeout_sec=180.0,
+                                )
+                                created_ok = True
                         except Exception as conn_exc:
                             low_c = str(conn_exc).lower()
                             code_c = str(getattr(conn_exc, "code", "") or "").lower()
+                            if (not created_ok) and self._is_definite_pro_reject(str(conn_exc), code_c):
+                                self._clear_pending_pro_session(job_id, acct, sess)
                             if any(tok in low_c or tok in code_c for tok in ("401", "403", "need_auth")):
                                 raise
                             is_no_runtimes = ("no_runtimes" in low_c) or (code_c == "no_runtimes")
@@ -1003,12 +1138,12 @@ class ProRuntimeMixin:
 
                     if acct in blocked_412_accts:
                         blocked_412_accts.remove(acct)
-                    self._record_touched_session(job_id, acct, sess, "pro")
                     if not _probe_result_has_gpu(ready_res):
                         self._release_failed_pro_session(job_id, acct, sess, True)
                         last_err_text = f"Pro 账号 {acct} 分配到无卡 CPU 运行时（未检测到 {gpu}）"
                         self._log(job_id, f"🚨 [挂机] Pro 账号 {acct} 请求 {gpu} 却回落为无卡运行时（{sess}），已当场停机止损并切换账号...")
                         continue
+                    self._record_touched_session(job_id, acct, sess, "pro")
                     for _pro_try in range(2):
                         try:
                             return self._execute_on_session(

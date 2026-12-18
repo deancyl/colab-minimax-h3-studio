@@ -1,5 +1,16 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v0.8.1 Pro 原子预登记 (`pending: True`) 防暗烧闭环
+
+### 变更摘要
+1. **Pro 运行时原子预登记与精准清理 (`src/jm_pro_runtime.py`)**：
+   - 新增 `_record_pending_pro_session()`、`_clear_pending_pro_session()` 与 `_is_definite_pro_reject()`，在 `_record_touched_session()` 中按 `(account, session_name)` 原地转正并清除 `pending` 标志，消除重复条目。
+   - 同步优化 `_stop_all_pro_sessions_for_job()` 的会话去重逻辑（按 `(account, session_name)` 归一化），防止带 `pending` 与正式条目重复停机。
+   - 在常规 Pro 路径 (`_run_remote_single_clip`) 与挂机守望路径 (`_run_pro_with_goal_watchdog`) 中，发起 `create_runtime()` 前先原子写入 `pending: True` 并落盘 `job.json`；GPU 探活通过后原地转正并清除 `pending`；分配前明确拒绝（`401/412/invalid_hardware/quota/ineligible/denylisted/low_ccu_protection`）立即清理预登记；等待/探活窗口超时、取消或崩溃则保留记录，确保释放流程与退出钩子精准停机止损。
+2. **回归测试 (`tests/test_pro_pending_registration.py`)**：新增 4 项 TDD 专项单测，全量 **145/145 PASS**。
+
+---
+
 ## 2026-12-18 · v0.8.0 跨 6 大 Colab 项目底座融合升级（常驻 Worker 池 + 外壳/托盘/账号闭环 + 极简 3 场景卡）
 
 ### 变更摘要
