@@ -1,5 +1,18 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v0.7.2 官方 Colab API `ErrorInfo.reason` 精准分流与不可用规格过滤
+
+### 变更摘要
+1. **官方 `ErrorInfo.reason` 精准拆解 (`src/colab_mcp_client.py`, `src/jm_common.py`, `src/jm_pro_runtime.py`)**：
+   - `_classify_mcp_error_code` 在泛化 `FAILED_PRECONDITION` / `PERMISSION_DENIED` 之前优先识别 `NO_RUNTIMES`、`TOO_MANY_ACTIVE_RUNTIMES`、`QUOTA_EXCEEDED_USAGE_TIME`、`DENYLISTED`，且绝不误触发 MCP → Legacy 回退。
+   - `_classify_acquire_error`、`_is_failover_error`、`_is_non_retryable_remote_error` 同步对齐 4 类 reason：`NO_RUNTIMES` 归为瞬态缺货（继续抢/换号）、`TOO_MANY_ACTIVE_RUNTIMES` 归为 `too_many`、`QUOTA_EXCEEDED_USAGE_TIME` 归为 `quota`、`DENYLISTED` 归为 `fatal` 立刻止损。
+   - Pro 单次申请与挂机 Watchdog 排除上述非 412 reason 被 `"precondition"` 一刀切误判为 412，避免机房没货时误触发 `adopt_runtime` 或进入 `blocked_412_accounts`。
+2. **跳过不可用运行时规格 (`src/bridge_adapter.py`)**：
+   - `_resolve_mcp_runtime_spec()` 遍历 `list_runtime_specs()` 时跳过 `eligible is False` 的规格，并向后兼容未携带 `eligible` 键的返回。
+3. **回归测试 (`tests/test_audit_fixes.py`)**：新增 3 项 TDD 单测，全量 **136/136 PASS**。
+
+---
+
 ## 2026-12-11 · v0.7.1 Pro 模式 `G4 / H100` 高内存开卡修复与 A100 40G/80G 消耗速率细分
 
 ### 变更摘要

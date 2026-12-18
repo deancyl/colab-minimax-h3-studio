@@ -47,7 +47,15 @@ def _classify_mcp_error_code(text: str, http_status: int = 0) -> str:
         return "DEADLINE_EXCEEDED"
     if "unavailable" in low or http_status == 503:
         return "UNAVAILABLE"
-    if "failed_precondition" in low or "no capacity" in low or "quota" in low:
+    if "denylisted" in low:
+        return "DENYLISTED"
+    if "no_runtimes" in low or "no capacity" in low:
+        return "NO_RUNTIMES"
+    if "too_many_active_runtimes" in low or "too_many_assignments" in low or "too many active runtimes" in low:
+        return "TOO_MANY_ACTIVE_RUNTIMES"
+    if "quota_exceeded_usage_time" in low:
+        return "QUOTA_EXCEEDED_USAGE_TIME"
+    if "failed_precondition" in low or "quota" in low:
         return "FAILED_PRECONDITION"
     if "not_found" in low or http_status == 404:
         return "NOT_FOUND"

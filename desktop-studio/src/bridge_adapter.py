@@ -243,6 +243,8 @@ class ColabBridgeAdapter:
         for sp in specs:
             if not isinstance(sp, dict):
                 continue
+            if sp.get("eligible") is False:
+                continue
             sp_name = str(sp.get("name") or "").strip()
             if not sp_name:
                 continue

@@ -676,9 +676,21 @@ class ProRuntimeMixin:
                         code_c = str(getattr(conn_exc, "code", "") or "").lower()
                         is_hard_block = any(
                             tok in low_c or tok in code_c
-                            for tok in ("412", "too_many_assignments", "401", "403", "need_auth", "low_ccu_protection", "invalid_hardware")
+                            for tok in (
+                                "412",
+                                "too_many_assignments",
+                                "too_many_active_runtimes",
+                                "401",
+                                "403",
+                                "need_auth",
+                                "low_ccu_protection",
+                                "invalid_hardware",
+                                "denylisted",
+                                "quota_exceeded_usage_time",
+                            )
                         )
-                        is_ambiguous_assign = (not is_hard_block) and any(
+                        is_no_runtimes = ("no_runtimes" in low_c) or (code_c == "no_runtimes")
+                        is_ambiguous_assign = (not is_hard_block) and (not is_no_runtimes) and any(
                             tok in low_c or tok in code_c
                             for tok in ("timed out", "timeout", "rpc_timeout", "connection", "service unavailable", "503", "502", "504")
                         )
@@ -704,7 +716,9 @@ class ProRuntimeMixin:
                             )
                             self._log(job_id, f"⚡ 已领养 Pro 账号 {acct} 远端就绪的 {gpu}（{sess}），已纳入止损监管。")
                             break
-                        can_retry_same = (not is_hard_block) and (is_ambiguous_assign or code_c == "colab_api_error")
+                        can_retry_same = (not is_hard_block) and (
+                            is_ambiguous_assign or is_no_runtimes or code_c == "colab_api_error"
+                        )
                         if can_retry_same and _conn_idx < len(retry_delays):
                             wait_s = retry_delays[_conn_idx]
                             self._log(
@@ -933,9 +947,25 @@ class ProRuntimeMixin:
                             code_c = str(getattr(conn_exc, "code", "") or "").lower()
                             if any(tok in low_c or tok in code_c for tok in ("401", "403", "need_auth")):
                                 raise
-                            is_412 = any(
+                            is_no_runtimes = ("no_runtimes" in low_c) or (code_c == "no_runtimes")
+                            is_quota_or_denied = any(
                                 tok in low_c or tok in code_c
-                                for tok in ("412", "too_many_assignments", "too many assignments", "too_many", "precondition")
+                                for tok in ("quota_exceeded_usage_time", "denylisted")
+                            )
+                            is_412 = (
+                                (not is_no_runtimes)
+                                and (not is_quota_or_denied)
+                                and any(
+                                    tok in low_c or tok in code_c
+                                    for tok in (
+                                        "412",
+                                        "too_many_assignments",
+                                        "too many assignments",
+                                        "too_many_active_runtimes",
+                                        "too_many",
+                                        "precondition",
+                                    )
+                                )
                             )
                             is_transient = any(
                                 tok in low_c or tok in code_c
@@ -1027,9 +1057,25 @@ class ProRuntimeMixin:
                         self._stop_all_pro_sessions_for_job(job_id)
                         raise RuntimeError(f"确定性错误（已止损停止挂机防空烧 CCU）：{msg_s}") from exc
                     last_err_text = msg_s
-                    if any(
+                    is_no_runtimes_outer = ("no_runtimes" in low_s) or (code_s.lower() == "no_runtimes")
+                    is_quota_or_denied_outer = any(
                         tok in low_s or tok in code_s.lower()
-                        for tok in ("412", "too_many_assignments", "too many assignments", "too_many", "precondition")
+                        for tok in ("quota_exceeded_usage_time", "denylisted")
+                    )
+                    if (
+                        (not is_no_runtimes_outer)
+                        and (not is_quota_or_denied_outer)
+                        and any(
+                            tok in low_s or tok in code_s.lower()
+                            for tok in (
+                                "412",
+                                "too_many_assignments",
+                                "too many assignments",
+                                "too_many_active_runtimes",
+                                "too_many",
+                                "precondition",
+                            )
+                        )
                     ):
                         if acct not in blocked_412_accts:
                             blocked_412_accts.append(acct)

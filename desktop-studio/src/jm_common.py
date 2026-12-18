@@ -208,11 +208,12 @@ def validate_mode_and_accounts(
 
 def _is_failover_error(err_text: str, code: str = "") -> bool:
     c = (code or "").upper()
-    if c == "NO_GPU":
-        return False
     low = (err_text or "").lower()
+    if c in {"NO_GPU", "DENYLISTED"} or "denylisted" in low:
+        return False
     markers = (
         "503", "502", "504", "429", "412", "404", "rate_limit", "too many", "toomanyassignments",
+        "no_runtimes", "too_many_active_runtimes", "quota_exceeded_usage_time",
         "service unavailable", "connection was lost", "sessionnotfound", "not longer active",
         "no longer active", "rpc_timeout", "proxy", "unavail", "quota", "timeout", "timed out",
         "oom", "outofmemory", "sslerror", "ssleoferror", "unexpected_eof_while_reading",
@@ -237,6 +238,7 @@ def _is_non_retryable_remote_error(err_text: str, code: str = "") -> bool:
             "syntaxerror",
             "invalid_hardware",
             "no_gpu",
+            "denylisted",
             "止损红线",
             "授权失效",
             "最长守望时长",
@@ -251,19 +253,36 @@ def _is_non_retryable_remote_error(err_text: str, code: str = "") -> bool:
 
 def _classify_acquire_error(err_text: str, code: str = "") -> str:
     c = (code or "").upper()
-    if c == "NO_GPU":
-        return "fatal"
     low = (err_text or "").lower()
+    if c in {"NO_GPU", "DENYLISTED"} or "denylisted" in low:
+        return "fatal"
+    if c == "NO_RUNTIMES" or "no_runtimes" in low:
+        return "transient"
     if c in {"NEED_AUTH", "ACCOUNT_NOT_FOUND"} or any(
         m in low for m in ("401", "invalid_grant", "unauthorized", "need_auth", "re-authenticate", "token expired")
     ):
         return "auth"
     if "403" in low or "forbidden" in low:
         return "forbidden_transient"
-    if c == "TOO_MANY_ASSIGNMENTS" or "412" in low or "too many" in low or "toomanyassignments" in low:
+    if (
+        c in {"TOO_MANY_ASSIGNMENTS", "TOO_MANY_ACTIVE_RUNTIMES"}
+        or "412" in low
+        or "too many" in low
+        or "toomanyassignments" in low
+        or "too_many_active_runtimes" in low
+    ):
         return "too_many"
-    if c == "QUOTA_EXCEEDED" or any(
-        m in low for m in ("429", "usage limit", "quota", "insufficient", "cannot connect to gpu backend", "resource exhausted")
+    if c in {"QUOTA_EXCEEDED", "QUOTA_EXCEEDED_USAGE_TIME"} or any(
+        m in low
+        for m in (
+            "429",
+            "usage limit",
+            "quota",
+            "quota_exceeded_usage_time",
+            "insufficient",
+            "cannot connect to gpu backend",
+            "resource exhausted",
+        )
     ):
         return "quota"
     if _is_failover_error(err_text, code):

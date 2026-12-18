@@ -874,6 +874,148 @@ class AuditFixesTests(unittest.TestCase):
         self.assertIn("resolveProCcuRate", app_js)
         self.assertIn("速率未知", app_js)
 
+    def test_mcp_and_acquire_error_reason_classification(self):
+        import bridge_adapter
+        import colab_mcp_client
+        import jm_common
+
+        # 1) Official MCP error code classifier separates ErrorInfo reasons under FAILED_PRECONDITION
+        self.assertEqual(
+            colab_mcp_client._classify_mcp_error_code("FAILED_PRECONDITION [NO_RUNTIMES] no capacity"),
+            "NO_RUNTIMES",
+        )
+        self.assertEqual(
+            colab_mcp_client._classify_mcp_error_code("FAILED_PRECONDITION [TOO_MANY_ACTIVE_RUNTIMES] limit reached"),
+            "TOO_MANY_ACTIVE_RUNTIMES",
+        )
+        self.assertEqual(
+            colab_mcp_client._classify_mcp_error_code("FAILED_PRECONDITION [QUOTA_EXCEEDED_USAGE_TIME] usage limit"),
+            "QUOTA_EXCEEDED_USAGE_TIME",
+        )
+        self.assertEqual(
+            colab_mcp_client._classify_mcp_error_code("PERMISSION_DENIED [DENYLISTED] account restricted"),
+            "DENYLISTED",
+        )
+
+        # Business reasons must NOT trigger MCP -> legacy fallback
+        for code in ("NO_RUNTIMES", "TOO_MANY_ACTIVE_RUNTIMES", "QUOTA_EXCEEDED_USAGE_TIME", "DENYLISTED"):
+            err = colab_mcp_client.ColabMCPError(f"FAILED_PRECONDITION [{code}]", code=code)
+            self.assertFalse(bridge_adapter.ColabBridgeAdapter._is_mcp_fallback_error(err), code)
+
+        # 2) Acquire error classifier & failover / non-retryable helpers
+        self.assertEqual(
+            jm_common._classify_acquire_error("FAILED_PRECONDITION [NO_RUNTIMES] out of stock", "NO_RUNTIMES"),
+            "transient",
+        )
+        self.assertEqual(
+            jm_common._classify_acquire_error("FAILED_PRECONDITION [TOO_MANY_ACTIVE_RUNTIMES]", "TOO_MANY_ACTIVE_RUNTIMES"),
+            "too_many",
+        )
+        self.assertEqual(
+            jm_common._classify_acquire_error("FAILED_PRECONDITION [QUOTA_EXCEEDED_USAGE_TIME]", "QUOTA_EXCEEDED_USAGE_TIME"),
+            "quota",
+        )
+        self.assertEqual(
+            jm_common._classify_acquire_error("PERMISSION_DENIED [DENYLISTED]", "DENYLISTED"),
+            "fatal",
+        )
+        self.assertTrue(jm_common._is_failover_error("FAILED_PRECONDITION [NO_RUNTIMES]", "NO_RUNTIMES"))
+        self.assertFalse(jm_common._is_failover_error("PERMISSION_DENIED [DENYLISTED]", "DENYLISTED"))
+        self.assertTrue(jm_common._is_non_retryable_remote_error("PERMISSION_DENIED [DENYLISTED]", "DENYLISTED"))
+
+    def test_pro_watchdog_no_runtimes_not_misclassified_as_412(self):
+        from colab_mcp_client import ColabMCPError
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adapter = _StubAdapter()
+            adopt_calls = []
+
+            def spy_adopt(**kwargs):
+                adopt_calls.append(dict(kwargs))
+                return {"adopted": False}
+
+            adapter.adopt_runtime = spy_adopt
+            attempts = {"n": 0}
+
+            def fake_exec(**kwargs):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise ColabMCPError("FAILED_PRECONDITION [NO_RUNTIMES] no L4 available", code="NO_RUNTIMES")
+                return {"stdout": json.dumps({"ready": True, "has_gpu": True, "gpus": ["GPU 0: L4"]}) + "\n"}
+
+            adapter.exec_code = fake_exec
+            mgr = _make_manager(tmp, adapter)
+            mgr.pro_goal_wait_schedule_sec = (0.01,)
+            jid = "job_pro_no_runtimes"
+            mgr._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "accounts": ["pro_a"],
+                "account_tiers": {"pro_a": "pro"},
+                "active_runtime": None,
+                "touched_pro_sessions": [],
+                "gpu_wait": {},
+                "goal_stats": {},
+                "logs": [],
+            }
+            with mock.patch.object(mgr, "_execute_on_session", return_value=("pro_a", "h3-pro-1")):
+                acct, _ = mgr._run_pro_with_goal_watchdog(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertEqual(acct, "pro_a")
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(adopt_calls, [], "NO_RUNTIMES must not trigger 412 adopt_runtime")
+            self.assertEqual(mgr._jobs[jid].get("gpu_wait", {}).get("blocked_412_accounts", []), [])
+
+            # DENYLISTED must fail fast without retrying
+            def exec_denylisted(**kwargs):
+                raise ColabMCPError("PERMISSION_DENIED [DENYLISTED] restricted", code="DENYLISTED")
+
+            adapter.exec_code = exec_denylisted
+            with self.assertRaises(RuntimeError) as ctx:
+                mgr._run_pro_with_goal_watchdog(
+                    job_id=jid,
+                    step_tag="audition",
+                    spec={},
+                    local_out_mp4=tmp / "out2.mp4",
+                    uploads=[],
+                    cancel_ev=threading.Event(),
+                )
+            self.assertIn("确定性错误", str(ctx.exception))
+
+    def test_resolve_mcp_runtime_spec_skips_ineligible_specs(self):
+        import types
+        import bridge_adapter
+
+        adapter = bridge_adapter.ColabBridgeAdapter.__new__(bridge_adapter.ColabBridgeAdapter)
+        adapter._mcp_lock = threading.Lock()
+        adapter._mcp_specs_cache = {}
+        fake_specs = [
+            {"name": "runtimeSpecs/a100-highmem", "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM"}, "eligible": False},
+            {"name": "runtimeSpecs/a100", "key": {"accelerator": "A100", "shape": "SHAPE_STANDARD"}, "eligible": True},
+            {"name": "runtimeSpecs/t4", "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD"}},
+        ]
+        fake_client = types.SimpleNamespace(list_runtime_specs=lambda: fake_specs)
+
+        # Ineligible A100 HIGHMEM is skipped in favor of eligible A100 standard
+        self.assertEqual(
+            adapter._resolve_mcp_runtime_spec(fake_client, "pro_a", "A100", True),
+            "runtimeSpecs/a100",
+        )
+        # Specs without an `eligible` key remain accepted for backward compatibility
+        self.assertEqual(
+            adapter._resolve_mcp_runtime_spec(fake_client, "pro_a", "T4", False),
+            "runtimeSpecs/t4",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
