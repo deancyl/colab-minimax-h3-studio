@@ -1837,8 +1837,8 @@ class NewFeaturesTests(unittest.TestCase):
         html_txt = (SRC_DIR / "static" / "index.html").read_text(encoding="utf-8")
         js_txt = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn('/static/styles.css?v=16', html_txt)
-        self.assertIn('/static/app.js?v=39', html_txt)
+        self.assertIn('/static/styles.css?v=17', html_txt)
+        self.assertIn('/static/app.js?v=40', html_txt)
         self.assertIn('role="tablist"', html_txt)
         self.assertNotIn("innerHTML", js_txt)
         self.assertIn("humanizeStatusBody", js_txt)

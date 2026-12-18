@@ -164,12 +164,10 @@ def _build_local_service(bridge_home: Path) -> Any:
     return ColabService(paths, repo, token_store, config, auth_manager, router)
 
 
-def _dispatch(action: str, params: Dict[str, Any]) -> Any:
-    bridge_home = _setup_sys_path()
+def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any:
     # Fail fast inside colab_cli so job_manager handles Free T4 multi-round preemption directly.
     if action in {"create_runtime", "exec_code", "exec_file"}:
         os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 0)))
-    svc = _build_local_service(bridge_home)
 
     if action == "get_access_token":
         acc_name = str(params.get("account") or "").strip()
@@ -336,6 +334,18 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             account=params.get("account") or None,
             label=params.get("label") or None,
         )
+
+    if action == "remove_account":
+        acc_name = str(params.get("account") or "").strip()
+        if not acc_name:
+            raise ValueError("remove_account requires account")
+        if hasattr(svc.auth_manager, "remove_account"):
+            res = svc.auth_manager.remove_account(acc_name)
+            return res if isinstance(res, dict) else {"ok": True, "removed": acc_name}
+        if hasattr(svc, "remove_account"):
+            res = svc.remove_account(acc_name)
+            return res if isinstance(res, dict) else {"ok": True, "removed": acc_name}
+        raise RuntimeError("当前 colab-bridge 版本不支持 remove_account")
 
     if action == "prepare_drive_cache":
         import time as _time
@@ -825,7 +835,67 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
     raise ValueError(f"Unsupported bridge RPC action: {action!r}")
 
 
+def _dispatch(action: str, params: Dict[str, Any]) -> Any:
+    bridge_home = _setup_sys_path()
+    svc = _build_local_service(bridge_home)
+    return _dispatch_with_service(svc, action, params)
+
+
+def _serve_forever() -> int:
+    """Persistent NDJSON RPC loop keeping ColabService & imports warm across calls."""
+    proto_fd = os.dup(1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    # Isolate protocol stream from any stray third-party library print()
+    sys.stdout = sys.stderr
+
+    svc: Any = None
+
+    def _get_service() -> Any:
+        nonlocal svc
+        if svc is None:
+            bridge_home = _setup_sys_path()
+            svc = _build_local_service(bridge_home)
+        return svc
+
+    try:
+        for raw_bytes in sys.stdin.buffer:
+            line = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+            if not line:
+                continue
+            req_id: Any = None
+            try:
+                req = json.loads(line)
+                req_id = req.get("id")
+                action = str(req.get("action") or "").strip()
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                if action == "__shutdown__":
+                    proto_out.write(json.dumps({"id": req_id, "ok": True, "data": {"shutdown": True}}, ensure_ascii=False) + "\n")
+                    proto_out.flush()
+                    return 0
+                if action == "__ping__":
+                    data: Any = {"ok": True, "pid": os.getpid()}
+                else:
+                    data = _dispatch_with_service(_get_service(), action, params)
+                resp = {"id": req_id, "ok": True, "data": data}
+            except Exception as exc:
+                code = getattr(exc, "code", type(exc).__name__)
+                details = getattr(exc, "details", None)
+                resp = {"id": req_id, "ok": False, "error": str(exc), "code": str(code)}
+                if details is not None:
+                    resp["details"] = details
+            proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            proto_out.flush()
+        return 0
+    finally:
+        try:
+            proto_out.close()
+        except Exception:
+            pass
+
+
 def main() -> int:
+    if "--serve" in sys.argv[1:]:
+        return _serve_forever()
     raw = sys.stdin.buffer.read().decode("utf-8-sig").strip()
     if not raw:
         sys.stdout.write(json.dumps({"ok": False, "error": "Empty RPC request", "code": "EMPTY_REQUEST"}))

@@ -40,12 +40,35 @@ STATIC_DIR = SRC_DIR / "static"
 for _d in (CONFIG_DIR, DATA_DIR, LOGS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-if sys.stdout is None or sys.stderr is None:
-    _null_fp = open(os.devnull, "w", encoding="utf-8")
-    if sys.stdout is None:
-        sys.stdout = _null_fp
-    if sys.stderr is None:
-        sys.stderr = _null_fp
+def ensure_valid_stdio() -> None:
+    """Guarantee sys.stdout/sys.stderr are valid writable streams under pythonw.exe."""
+    if sys.stdout is None or sys.stderr is None:
+        null_fp = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = null_fp
+        if sys.stderr is None:
+            sys.stderr = null_fp
+
+
+def _install_crash_hook() -> None:
+    orig_hook = sys.excepthook
+
+    def _hook(exc_type, exc_value, exc_tb):
+        import traceback as _tb
+
+        with contextlib.suppress(Exception):
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] UNCAUGHT EXCEPTION:\n" + "".join(
+                _tb.format_exception(exc_type, exc_value, exc_tb)
+            )
+            append_bounded_log(LOGS_DIR / "crash.log", msg + "\n", max_bytes=1024 * 1024, keep_bytes=512 * 1024)
+        with contextlib.suppress(Exception):
+            orig_hook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _hook
+
+
+ensure_valid_stdio()
 
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -99,10 +122,15 @@ ACTIVE_PORT_FILE = DATA_DIR / "active_port.txt"
 
 def _compute_disk_build_id() -> str:
     h = hashlib.sha256()
-    for p in sorted(SRC_DIR.glob("*.py")):
+    watched: List[Path] = list(sorted(SRC_DIR.glob("*.py")))
+    if STATIC_DIR.is_dir():
+        for ext in ("*.html", "*.js", "*.css"):
+            watched.extend(sorted(STATIC_DIR.glob(ext)))
+    for p in watched:
         try:
             st = p.stat()
-            h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+            rel = p.relative_to(SRC_DIR).as_posix()
+            h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
         except OSError:
             continue
     return h.hexdigest()[:12]
@@ -131,11 +159,32 @@ def _is_runtime_token_expired(rt: Dict[str, Any], grace_sec: float = 60.0) -> bo
         return False
 
 
+def append_bounded_log(
+    log_path: Path,
+    text: str,
+    *,
+    max_bytes: int = 2 * 1024 * 1024,
+    keep_bytes: int = 1 * 1024 * 1024,
+) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if log_path.is_file():
+        with contextlib.suppress(OSError):
+            size = log_path.stat().st_size
+            if size > max_bytes:
+                raw = log_path.read_bytes()
+                tail = raw[-max(256, int(keep_bytes)):]
+                nl = tail.find(b"\n")
+                if 0 <= nl < len(tail) - 1:
+                    tail = tail[nl + 1:]
+                log_path.write_bytes(tail)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def log_line(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
     with contextlib.suppress(Exception):
-        with open(LOGS_DIR / "app.log", "a", encoding="utf-8") as fh:
-            fh.write(line)
+        append_bounded_log(LOGS_DIR / "app.log", line)
     with contextlib.suppress(Exception):
         print(msg, flush=True)
 
@@ -576,13 +625,18 @@ def create_app(
 
     @api.get("/api/health")
     def api_health(request: Request):
+        disk_bid = _compute_disk_build_id()
+        stale = bool(disk_bid != STARTUP_BUILD_ID)
         return {
             "ok": True,
             "app": APP_ID,
             "title": APP_TITLE,
             "api_version": API_VERSION,
             "build_id": STARTUP_BUILD_ID,
-            "disk_build_id": _compute_disk_build_id(),
+            "disk_build_id": disk_bid,
+            "buildStale": stale,
+            "build_stale": stale,
+            "needs_restart": stale,
             "pid": os.getpid(),
             "port": RUNTIME_STATE["port"],
             "os_name": os.name,
@@ -1041,6 +1095,17 @@ def create_app(
                 account=payload.get("account") or None,
                 label=payload.get("label") or None,
             )
+            return {"ok": True, "data": res}
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/accounts/remove")
+    def api_remove_account(payload: Dict[str, Any]):
+        account = str(payload.get("account") or "").strip()
+        if not account:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            res = adapter.remove_account(account)
             return {"ok": True, "data": res}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1628,6 +1693,9 @@ def create_app(
             raise HTTPException(status_code=403, detail="出于安全保护，局域网远程访问禁止关闭服务，请在本机或容器宿主机操作。")
         RUNTIME_STATE["stop_event"].set()
         job_mgr.shutdown()
+        if hasattr(adapter, "close"):
+            with contextlib.suppress(Exception):
+                adapter.close()
         cleanup_runtime_files()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
         return {"ok": True}
@@ -1804,7 +1872,10 @@ def find_available_port(start_port: int = 18775, max_tries: int = 25) -> int:
     for offset in range(max_tries):
         port = start_port + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("127.0.0.1", port))
                 return port
@@ -1832,15 +1903,31 @@ def cleanup_runtime_files() -> None:
                 p.unlink()
 
 
-def run_tray_main_loop(url: str, stop_event: threading.Event, job_mgr: H3JobManager) -> None:
+def _build_tray_icon_image() -> Any:
+    from PIL import Image, ImageDraw
+
+    ico_cand = BASE_DIR / "assets" / "colab-minimax-h3-studio.ico"
+    if ico_cand.is_file():
+        with contextlib.suppress(Exception):
+            with Image.open(ico_cand) as im:
+                return im.convert("RGBA").resize((64, 64))
+    img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(37, 99, 235, 255))
+    draw.polygon([(22, 18), (48, 32), (22, 46)], fill=(255, 255, 255, 255))
+    return img
+
+
+def run_tray_main_loop(
+    url: str,
+    stop_event: threading.Event,
+    job_mgr: H3JobManager,
+    adapter: Optional[ColabBridgeAdapter] = None,
+) -> None:
     try:
         import pystray
-        from PIL import Image, ImageDraw
 
-        img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
-        draw = ImageDraw.Draw(img)
-        draw.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(37, 99, 235, 255))
-        draw.polygon([(22, 18), (48, 32), (22, 46)], fill=(255, 255, 255, 255))
+        img = _build_tray_icon_image()
 
         def on_open(_icon, _item):
             threading.Thread(target=launch_edge_app, args=(url,), daemon=True).start()
@@ -1849,9 +1936,26 @@ def run_tray_main_loop(url: str, stop_event: threading.Event, job_mgr: H3JobMana
             if os.name == "nt":
                 subprocess.Popen(["explorer.exe", str(job_mgr.jobs_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        def on_release_gpu(_icon, _item):
+            def _release_bg():
+                released = 0
+                with contextlib.suppress(Exception):
+                    for j in job_mgr.list_jobs():
+                        jid = str(j.get("job_id") or "")
+                        if jid and (j.get("active_runtime") or j.get("warm_lease", {}).get("active")):
+                            with contextlib.suppress(Exception):
+                                job_mgr.release_job_runtime(jid)
+                                released += 1
+                log_line(f"托盘一键释放云端 GPU 完成（释放 {released} 个活跃/热机会话）。")
+
+            threading.Thread(target=_release_bg, daemon=True).start()
+
         def on_exit(icon, _item):
             stop_event.set()
             job_mgr.shutdown()
+            if adapter is not None and hasattr(adapter, "close"):
+                with contextlib.suppress(Exception):
+                    adapter.close()
             cleanup_runtime_files()
             icon.stop()
             os._exit(0)
@@ -1859,7 +1963,8 @@ def run_tray_main_loop(url: str, stop_event: threading.Event, job_mgr: H3JobMana
         menu = pystray.Menu(
             pystray.MenuItem("打开 Colab MiniMax-H3 Studio", on_open, default=True),
             pystray.MenuItem("打开成片目录", on_open_jobs),
-            pystray.MenuItem("退出程序", on_exit),
+            pystray.MenuItem("释放云端 GPU（止费）", on_release_gpu),
+            pystray.MenuItem("退出程序（释放算力）", on_exit),
         )
         icon = pystray.Icon("ColabMiniMaxH3Studio", img, f"{APP_TITLE} (云端连贯视频客户端)", menu)
 
@@ -1877,13 +1982,16 @@ def run_tray_main_loop(url: str, stop_event: threading.Event, job_mgr: H3JobMana
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    ensure_valid_stdio()
+    _install_crash_hook()
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--port", type=int, default=0, help="Override listen port")
     parser.add_argument("--no-browser", action="store_true", help="Run server without opening desktop GUI window")
     parser.add_argument("--no-tray", action="store_true", help="Disable system tray loop")
     args = parser.parse_args(argv)
 
-    if not args.no_browser and not acquire_single_instance_mutex():
+    owns_pid_files = not args.no_browser
+    if owns_pid_files and not acquire_single_instance_mutex():
         wake_existing_instance()
         return 0
 
@@ -1895,16 +2003,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     RUNTIME_STATE["url"] = app_url
     stop_event = RUNTIME_STATE["stop_event"]
 
-    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
-    ACTIVE_PORT_FILE.write_text(str(port), encoding="utf-8")
+    if owns_pid_files:
+        PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        ACTIVE_PORT_FILE.write_text(str(port), encoding="utf-8")
 
     app = create_app(config_override=cfg, config_file=CONFIG_FILE)
     log_line(f"{APP_TITLE} 启动 (PID={os.getpid()}, URL={app_url})")
 
-    threading.Thread(
-        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning"),
-        daemon=True,
-    ).start()
+    def _run_uvicorn():
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
+        uvicorn.Server(uv_cfg).run()
+
+    threading.Thread(target=_run_uvicorn, daemon=True).start()
 
     if not args.no_browser:
         def _open_when_ready():
@@ -1918,13 +2028,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             while not stop_event.is_set():
                 time.sleep(0.4)
         else:
-            run_tray_main_loop(app_url, stop_event, app.state.job_mgr)
+            run_tray_main_loop(app_url, stop_event, app.state.job_mgr, adapter=app.state.adapter)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
         app.state.job_mgr.shutdown()
-        cleanup_runtime_files()
+        if hasattr(app.state, "adapter") and hasattr(app.state.adapter, "close"):
+            with contextlib.suppress(Exception):
+                app.state.adapter.close()
+        if owns_pid_files:
+            cleanup_runtime_files()
         log_line(f"{APP_TITLE} 已优雅退出")
 
     return 0

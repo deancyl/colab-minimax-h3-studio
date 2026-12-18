@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Colab MiniMax-H3 Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=16">
+  <link rel="stylesheet" href="/static/styles.css?v=17">
 </head>
 <body class="ui-simple">
   <header class="topbar">
@@ -29,17 +29,25 @@
   </header>
 
   <div id="readinessBar" class="readiness-bar pro-only-control" role="status" aria-live="polite">
-    <div class="readiness-item" id="readyAccountItem">
-      <span class="ready-dot" id="readyAccountDot"></span>
-      <span id="readyAccountText">① Google 账号检测中...</span>
+    <div id="readyChecklistBar" class="readiness-checklist">
+      <div class="readiness-item" id="readyAccountItem">
+        <span class="ready-dot" id="readyAccountDot"></span>
+        <span id="readyAccountText">① Google 账号检测中...</span>
+      </div>
+      <div class="readiness-item" id="readyNetItem">
+        <span class="ready-dot" id="readyNetDot"></span>
+        <span id="readyNetText">② 云端通道检测中...</span>
+      </div>
+      <div class="readiness-item" id="readyCacheItem">
+        <span class="ready-dot" id="readyCacheDot"></span>
+        <span id="readyCacheText">③ 加速缓存检测中...</span>
+      </div>
     </div>
-    <div class="readiness-item" id="readyNetItem">
-      <span class="ready-dot" id="readyNetDot"></span>
-      <span id="readyNetText">② 云端通道检测中...</span>
-    </div>
-    <div class="readiness-item" id="readyCacheItem">
-      <span class="ready-dot" id="readyCacheDot"></span>
-      <span id="readyCacheText">③ 加速缓存检测中...</span>
+  </div>
+
+  <div id="cliOutdatedBanner" class="alert-box warn sticky-banner" hidden role="status" aria-live="polite">
+    <div class="banner-row">
+      <span id="cliOutdatedText">⚠️ 检测到底层 google-colab-cli 版本低于 0.8.1，请升级以兼容最新 Colab 协议（pip install -U "google-colab-cli>=0.8.1"）。</span>
     </div>
   </div>
 
@@ -67,6 +75,44 @@
     </div>
     <button type="button" id="btnToggleSimpleConfig" class="btn xs" aria-expanded="false">配置</button>
   </div>
+
+  <section id="quickScenarioCards" class="quick-scenario-bar" aria-label="傻瓜最优场景预设">
+    <button type="button" class="scenario-card is-active" data-scenario="free_fast">
+      <div class="scenario-head">
+        <span class="scenario-title">⚡ 免费极速试拍</span>
+        <span class="scenario-cost">0 CCU</span>
+      </div>
+      <div class="scenario-desc">15s 快速验证构图与动作 · 完片自动释放</div>
+      <div class="scenario-badges">
+        <span class="sc-badge">Free T4</span>
+        <span class="sc-badge">锁单模型 FL2VA-14B</span>
+      </div>
+    </button>
+    <button type="button" class="scenario-card" data-scenario="free_story">
+      <div class="scenario-head">
+        <span class="scenario-title">🎬 免费连贯长片</span>
+        <span class="scenario-cost">0 CCU</span>
+      </div>
+      <div class="scenario-desc">60s 多幕连贯成片 · 多号接力与网盘断点续拍</div>
+      <div class="scenario-badges">
+        <span class="sc-badge">Free T4</span>
+        <span class="sc-badge">Drive 缓存开</span>
+        <span class="sc-badge">60s 长片</span>
+      </div>
+    </button>
+    <button type="button" class="scenario-card" data-scenario="pro_cinema">
+      <div class="scenario-head">
+        <span class="scenario-title">🏆 Pro 电影终稿</span>
+        <span class="scenario-cost">Pro 止损</span>
+      </div>
+      <div class="scenario-desc">高画质 20B 终稿 · 3 分钟热机续拍后自动止费</div>
+      <div class="scenario-badges">
+        <span class="sc-badge pro">L4 / A100</span>
+        <span class="sc-badge pro">高画质</span>
+        <span class="sc-badge pro">热机宽限</span>
+      </div>
+    </button>
+  </section>
 
   <main class="workspace">
     <aside class="sidebar">
@@ -942,7 +988,10 @@
       <button type="button" id="btnLoginStart" class="btn primary small">1. 生成授权链接</button>
     </div>
     <div id="loginUrlBox" class="alert-box" hidden style="margin-top:10px;word-break:break-all;">
-      <div>请点击打开授权页并登录 Google 账号：</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+        <span>请点击打开授权页并登录 Google 账号：</span>
+        <button type="button" id="btnCopyOAuthUrl" class="btn xs">📋 复制链接</button>
+      </div>
       <a id="loginAuthUrl" href="#" target="_blank" rel="noopener noreferrer">打开 Google OAuth 页面</a>
     </div>
     <div class="field">
@@ -976,7 +1025,7 @@
   </div>
 
   <script src="/static/workbench_ux.js?v=17"></script>
-  <script src="/static/app.js?v=39"></script>
+  <script src="/static/app.js?v=40"></script>
 </body>
 </html>
 

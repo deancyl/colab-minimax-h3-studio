@@ -2388,3 +2388,92 @@ body:not(.ui-simple) .studio-columns {
     position: static;
   }
 }
+
+/* ===== v0.8.0 Readiness Checklist, Quick Scenario Cards & Account Unbind ===== */
+.readiness-checklist {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+}
+.quick-scenario-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  max-width: 1480px;
+  margin: 8px auto 0;
+  padding: 0 2px;
+}
+body:not(.ui-simple) #quickScenarioCards {
+  display: none;
+}
+.scenario-card {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+.scenario-card:hover {
+  border-color: var(--accent, #2563eb);
+  transform: translateY(-1px);
+}
+.scenario-card.is-active {
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+}
+.scenario-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.scenario-title {
+  font-weight: 700;
+  font-size: 0.88rem;
+}
+.scenario-cost {
+  font-size: 0.72rem;
+  font-weight: 600;
+  opacity: 0.85;
+}
+.scenario-desc {
+  font-size: 0.76rem;
+  opacity: 0.78;
+  line-height: 1.35;
+  margin-bottom: 6px;
+}
+.scenario-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sc-badge {
+  font-size: 0.68rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+  font-weight: 600;
+}
+.sc-badge.pro {
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+}
+.acc-remove-btn {
+  margin-left: 4px;
+  opacity: 0.75;
+}
+.acc-remove-btn:hover {
+  opacity: 1;
+}
+@media (max-width: 768px) {
+  .quick-scenario-bar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

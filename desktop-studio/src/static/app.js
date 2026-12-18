@@ -1019,6 +1019,32 @@ function renderAccountList() {
       row.appendChild(stopBtn);
     }
 
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn xs acc-remove-btn";
+    rmBtn.textContent = "解绑";
+    rmBtn.title = `从本地算力池解绑 ${acc.account}`;
+    rmBtn.addEventListener("click", async () => {
+      if (!window.confirm(`确认解绑 Google 账号「${acc.account}」吗？\n（仅清除本地授权凭据，不会删除你的 Google 账号）`)) {
+        return;
+      }
+      rmBtn.disabled = true;
+      try {
+        await apiJson("/api/accounts/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account: acc.account }),
+        });
+        state.selectedAccounts.delete(acc.account);
+        await loadAccounts(true);
+      } catch (err) {
+        showFormError(`解绑账号失败: ${err.message}`);
+      } finally {
+        rmBtn.disabled = false;
+      }
+    });
+    row.appendChild(rmBtn);
+
     container.appendChild(row);
   }
 }
@@ -2548,9 +2574,26 @@ async function loadHealth() {
     }
     const rb = $("restartBanner");
     if (rb) {
-      const staleBuild = Boolean(data.build_id && data.disk_build_id && data.build_id !== data.disk_build_id);
+      const staleBuild = Boolean(
+        data.buildStale ||
+        data.build_stale ||
+        data.needs_restart ||
+        (data.build_id && data.disk_build_id && data.build_id !== data.disk_build_id)
+      );
       const staleApi = Number(data.api_version || 1) < 2;
       rb.hidden = !(staleBuild || staleApi);
+    }
+    const cliBanner = $("cliOutdatedBanner");
+    if (cliBanner) {
+      const b = data.bridge || {};
+      const outdated = Boolean(b.colab_cli_outdated);
+      cliBanner.hidden = !outdated;
+      const cliTxt = $("cliOutdatedText");
+      if (outdated && cliTxt) {
+        const curV = b.colab_cli_version || "未知";
+        const minV = b.colab_cli_min_version || "0.8.1";
+        cliTxt.textContent = `⚠️ 检测到底层 google-colab-cli 版本为 ${curV}（低于 ${minV}），建议升级以兼容最新 Colab 协议（pip install -U "google-colab-cli>=${minV}"）。`;
+      }
     }
   } catch {
     $("bridgePill").className = "pill err";
@@ -3917,6 +3960,67 @@ function wireEvents() {
   $("btnLoginClose").addEventListener("click", () => {
     dlg.close("cancel");
   });
+
+  const btnCopyOAuth = $("btnCopyOAuthUrl");
+  if (btnCopyOAuth) {
+    btnCopyOAuth.addEventListener("click", async () => {
+      const url = ($("loginAuthUrl") && $("loginAuthUrl").href) || "";
+      if (!url || url === "#") return;
+      try {
+        await navigator.clipboard.writeText(url);
+        const orig = btnCopyOAuth.textContent;
+        btnCopyOAuth.textContent = "✅ 已复制";
+        setTimeout(() => {
+          btnCopyOAuth.textContent = orig;
+        }, 1600);
+      } catch {
+        window.prompt("请手动复制下方授权链接：", url);
+      }
+    });
+  }
+
+  const scenarioBox = $("quickScenarioCards");
+  if (scenarioBox) {
+    scenarioBox.addEventListener("click", (ev) => {
+      const card = ev.target && ev.target.closest ? ev.target.closest(".scenario-card[data-scenario]") : null;
+      if (!card) return;
+      const key = card.getAttribute("data-scenario") || "";
+      scenarioBox.querySelectorAll(".scenario-card").forEach((el) => {
+        el.classList.toggle("is-active", el === card);
+      });
+      if (key === "free_fast") {
+        const r = $("modeFree");
+        if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
+        const d = $("durationSelect");
+        if (d) { d.value = "15"; d.dispatchEvent(new Event("change", { bubbles: true })); }
+        const p = $("presetSelect");
+        if (p && [...p.options].some((o) => o.value === "speed_480p")) {
+          p.value = "speed_480p";
+          p.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      } else if (key === "free_story") {
+        const r = $("modeFree");
+        if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
+        const d = $("durationSelect");
+        if (d) { d.value = "60"; d.dispatchEvent(new Event("change", { bubbles: true })); }
+        const p = $("presetSelect");
+        if (p && [...p.options].some((o) => o.value === "balanced_480p")) {
+          p.value = "balanced_480p";
+          p.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        const dc = $("driveCacheCheck");
+        if (dc && !dc.checked) { dc.checked = true; dc.dispatchEvent(new Event("change", { bubbles: true })); }
+      } else if (key === "pro_cinema") {
+        const r = $("modePro");
+        if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
+        const p = $("presetSelect");
+        if (p && [...p.options].some((o) => o.value === "quality_720p")) {
+          p.value = "quality_720p";
+          p.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+    });
+  }
 
   $("btnLoginStart").addEventListener("click", async () => {
     const status = $("loginStatus");

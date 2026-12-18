@@ -1,5 +1,23 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v0.8.0 跨 6 大 Colab 项目底座融合升级（常驻 Worker 池 + 外壳/托盘/账号闭环 + 极简 3 场景卡）
+
+### 变更摘要
+1. **常驻 `--serve` NDJSON Bridge Worker 池 (`src/bridge_worker_cli.py`, `src/bridge_adapter.py`)**：
+   - 新增 `--serve` 常驻循环（`os.dup(1)` 独占协议句柄 + `sys.stdout = sys.stderr` 隔离杂散输出 + `__ping__` / `__shutdown__`），并保持 one-shot 向后兼容。
+   - 新增线程安全 `_PersistentBridgeWorkerPool(max_workers=4, idle_ttl_sec=300s)` 与 `is_transport_error()` 异常淘汰重建、`atexit` / `close()` 对称回收。
+   - 实测连续 3 次 `list_accounts(False)` 延迟由 One-shot `[873.8, 744.5, 742.4] ms` 降至 Persistent `[658.8, 2.7, 2.4] ms`（热复用提速 **~309×**）。
+2. **桌面外壳与托盘稳健加固 (`src/main.py`)**：
+   - 补齐 `ensure_valid_stdio()`、`uvicorn.Config(..., log_config=None)`（防 `pythonw.exe` `isatty()` 崩溃）、`sys.excepthook` 崩溃落盘 `logs/crash.log`、`append_bounded_log()`（2 MB 有界日志）、Windows `SO_EXCLUSIVEADDRUSE` 端口独占探测、`owns_pid_files = not args.no_browser` 防探活覆写主实例 PID。
+   - `_compute_disk_build_id()` 扩展至 `.py / .html / .js / .css` 全后缀，`/api/health` 同步输出 `buildStale` / `build_stale` / `needs_restart` / `colab_cli_version` / `colab_cli_outdated`。
+   - 托盘菜单升级为 4 项（新增 **「释放云端 GPU（止费）」** 与明确 **「退出程序（释放算力）」**），优先加载 `.ico` 图标，退出对称调用 `adapter.close()`。
+3. **账号闭环、顶部引导与极简 3 场景卡 (`src/static/index.html`, `styles.css`, `app.js`, `src/main.py`)**：
+   - 新增 GUI 解绑账号（`POST /api/accounts/remove` + 账号行「解绑」按钮）与 OAuth 绑定弹窗「📋 复制链接」按钮。
+   - 新增顶部旧版 `google-colab-cli < 0.8.1` 黄色提醒条、`#readyChecklistBar` 就绪清单、以及极简模式 **3 张一键傻瓜最优场景卡片**（免费极速试拍 / 免费连贯长片 / Pro 电影终稿）。
+4. **回归测试 (`tests/test_v080_core_and_ux.py`)**：新增 5 项 TDD 专项单测，全量 **141/141 PASS**。
+
+---
+
 ## 2026-12-18 · v0.7.2 官方 Colab API `ErrorInfo.reason` 精准分流与不可用规格过滤
 
 ### 变更摘要
