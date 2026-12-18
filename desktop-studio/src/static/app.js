@@ -3981,6 +3981,25 @@ function wireEvents() {
 
   const scenarioBox = $("quickScenarioCards");
   if (scenarioBox) {
+    const _selectDurationRadio = (val) => {
+      const radio = document.querySelector(`input[name="duration_sec"][value="${val}"]`);
+      if (radio) {
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    };
+    const _selectPresetOption = (preferredValues) => {
+      const p = $("presetSelect");
+      if (!p) return;
+      const optVals = new Set([...p.options].map((o) => o.value));
+      for (const candidate of preferredValues) {
+        if (optVals.has(candidate)) {
+          p.value = candidate;
+          p.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+      }
+    };
     scenarioBox.addEventListener("click", (ev) => {
       const card = ev.target && ev.target.closest ? ev.target.closest(".scenario-card[data-scenario]") : null;
       if (!card) return;
@@ -3991,33 +4010,22 @@ function wireEvents() {
       if (key === "free_fast") {
         const r = $("modeFree");
         if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
-        const d = $("durationSelect");
-        if (d) { d.value = "15"; d.dispatchEvent(new Event("change", { bubbles: true })); }
-        const p = $("presetSelect");
-        if (p && [...p.options].some((o) => o.value === "speed_480p")) {
-          p.value = "speed_480p";
-          p.dispatchEvent(new Event("change", { bubbles: true }));
-        }
+        _selectDurationRadio("15");
+        _selectPresetOption(["speed", "balanced"]);
       } else if (key === "free_story") {
         const r = $("modeFree");
         if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
-        const d = $("durationSelect");
-        if (d) { d.value = "60"; d.dispatchEvent(new Event("change", { bubbles: true })); }
-        const p = $("presetSelect");
-        if (p && [...p.options].some((o) => o.value === "balanced_480p")) {
-          p.value = "balanced_480p";
-          p.dispatchEvent(new Event("change", { bubbles: true }));
-        }
+        _selectDurationRadio("60");
+        _selectPresetOption(["balanced", "speed"]);
         const dc = $("driveCacheCheck");
         if (dc && !dc.checked) { dc.checked = true; dc.dispatchEvent(new Event("change", { bubbles: true })); }
       } else if (key === "pro_cinema") {
         const r = $("modePro");
         if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
-        const p = $("presetSelect");
-        if (p && [...p.options].some((o) => o.value === "quality_720p")) {
-          p.value = "quality_720p";
-          p.dispatchEvent(new Event("change", { bubbles: true }));
-        }
+        _selectPresetOption(["quality", "quality_480p", "balanced"]);
+      }
+      if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.refreshFlowUi === "function") {
+        window.H3WorkbenchUx.refreshFlowUi();
       }
     });
   }

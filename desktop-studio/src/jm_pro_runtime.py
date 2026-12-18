@@ -709,10 +709,11 @@ class ProRuntimeMixin:
         last_err: Optional[Exception] = None
 
         warm_rt_cur = job.get("active_runtime") if isinstance(job.get("active_runtime"), dict) else None
-        for acct in candidates:
+        for acct_idx, acct in enumerate(candidates):
             if cancel_ev.is_set() or self._shutting_down:
                 raise InterruptedError("任务已取消")
 
+            has_next_candidate = acct_idx < (len(candidates) - 1)
             reuse_warm_sess = (
                 warm_rt_cur
                 and str(warm_rt_cur.get("account") or "") == acct
@@ -720,6 +721,7 @@ class ProRuntimeMixin:
             )
             sess = str(reuse_warm_sess) if reuse_warm_sess else f"h3-{mode}-{job_id[-6:]}"
             sess_may_be_live = False
+            pending_tracked = False
             ready_res: Any = None
             try:
                 if reuse_warm_sess:
@@ -749,6 +751,7 @@ class ProRuntimeMixin:
                     self._log(job_id, f"[{acct}] 正在连接 {gpu}{' + 高RAM' if high_mem else ''} 运行时（{sess}）{attempt_tag}...")
                     created_ok = False
                     self._record_pending_pro_session(job_id, acct, sess)
+                    pending_tracked = True
                     try:
                         create_fn = getattr(self.adapter, "create_runtime", None)
                         if callable(create_fn):
@@ -759,6 +762,7 @@ class ProRuntimeMixin:
                                 high_mem=high_mem,
                             )
                             created_ok = True
+                            sess_may_be_live = True
                             ready_res = self.adapter.exec_code(
                                 account=acct,
                                 session_name=sess,
@@ -779,12 +783,14 @@ class ProRuntimeMixin:
                                 timeout_sec=180.0,
                             )
                             created_ok = True
+                            sess_may_be_live = True
                         break
                     except Exception as conn_exc:
                         low_c = str(conn_exc).lower()
                         code_c = str(getattr(conn_exc, "code", "") or "").lower()
                         if (not created_ok) and self._is_definite_pro_reject(str(conn_exc), code_c):
                             self._clear_pending_pro_session(job_id, acct, sess)
+                            pending_tracked = False
                         is_hard_block = any(
                             tok in low_c or tok in code_c
                             for tok in (
@@ -887,7 +893,11 @@ class ProRuntimeMixin:
             except BridgeAdapterError as exc:
                 last_err = exc
                 if _is_failover_error(str(exc), exc.code):
-                    if sess_may_be_live:
+                    is_uncertain_timeout = any(
+                        tok in f"{exc} {exc.code}".lower()
+                        for tok in ("timed out", "timeout", "rpc_timeout", "connection reset", "broken pipe")
+                    )
+                    if sess_may_be_live or (pending_tracked and has_next_candidate and is_uncertain_timeout):
                         self._release_failed_pro_session(job_id, acct, sess)
                     if len(candidates) > 1:
                         self._log(job_id, f"⚠️ 账号 {acct} 遭遇可恢复异常 ({exc.code})，自动切换下一个同级账号重试...")
@@ -901,7 +911,11 @@ class ProRuntimeMixin:
                 if msg_s.startswith("NO_GPU::"):
                     raise RuntimeError(msg_s.split("NO_GPU::", 1)[1]) from exc
                 if _is_failover_error(msg_s):
-                    if sess_may_be_live:
+                    is_uncertain_timeout = any(
+                        tok in msg_s.lower()
+                        for tok in ("timed out", "timeout", "rpc_timeout", "connection reset", "broken pipe")
+                    )
+                    if sess_may_be_live or (pending_tracked and has_next_candidate and is_uncertain_timeout):
                         self._release_failed_pro_session(job_id, acct, sess)
                     self._log(job_id, f"⚠️ 账号 {acct} 中断（{msg_s}），自动切换下一个账号接力...")
                     continue
@@ -1080,7 +1094,7 @@ class ProRuntimeMixin:
                             code_c = str(getattr(conn_exc, "code", "") or "").lower()
                             if (not created_ok) and self._is_definite_pro_reject(str(conn_exc), code_c):
                                 self._clear_pending_pro_session(job_id, acct, sess)
-                            if any(tok in low_c or tok in code_c for tok in ("401", "403", "need_auth")):
+                            if any(tok in low_c or tok in code_c for tok in ("401", "need_auth", "invalid_grant")):
                                 raise
                             is_no_runtimes = ("no_runtimes" in low_c) or (code_c == "no_runtimes")
                             is_quota_or_denied = any(
@@ -1184,7 +1198,7 @@ class ProRuntimeMixin:
                     msg_s = str(exc)
                     code_s = str(getattr(exc, "code", "") or "")
                     low_s = msg_s.lower()
-                    if any(tok in low_s or tok in code_s.lower() for tok in ("401", "403", "need_auth")):
+                    if any(tok in low_s or tok in code_s.lower() for tok in ("401", "need_auth", "invalid_grant")):
                         raise RuntimeError(f"Pro 账号 {acct} 授权失效，请重新登录：{msg_s}") from exc
                     if msg_s.startswith("NO_GPU::"):
                         raise RuntimeError(msg_s.split("NO_GPU::", 1)[1]) from exc

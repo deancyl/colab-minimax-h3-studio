@@ -931,9 +931,15 @@
     const acctChecks = document.querySelectorAll('#accountList input[type="checkbox"]:checked');
     const acctTxt = acctChecks.length > 0 ? ` (${acctChecks.length}号)` : "";
     const dur = getSelectedDurationSafe();
-    const presetSel = document.querySelector('input[name="preset_key"]:checked');
-    const presetMap = { fast: "极速", balanced: "均衡画质", quality_480p: "精细480p", hd_720p: "720p高清" };
-    const presetTxt = presetSel ? (presetMap[presetSel.value] || presetSel.value) : "均衡画质";
+    const presetSel = $("presetSelect");
+    const presetMap = {
+      speed: "极速验证",
+      balanced: "均衡画质",
+      director_cut: "导演正反打",
+      quality_480p: "精细480p",
+      quality: "720p电影级",
+    };
+    const presetTxt = presetSel && presetSel.value ? (presetMap[presetSel.value] || presetSel.value) : "均衡画质";
     const driveOn = Boolean($("driveCacheCheck") && $("driveCacheCheck").checked);
     el.textContent = `${modeTxt}${acctTxt} · ${dur}s · ${presetTxt} · 网盘缓存${driveOn ? "开" : "关"}`;
     document.querySelectorAll("#quickDurationBar .quick-dur-btn").forEach((btn) => {
@@ -1138,7 +1144,7 @@
     const btnClean = $("btnCleanupJobs");
     if (btnClean) btnClean.addEventListener("click", _handleCleanupJobs);
 
-    document.querySelectorAll('input[name="compute_mode"], input[name="duration_sec"], input[name="preset_key"], #driveCacheCheck, #goalModeCheck, #goalAutoAnchorCheck, #simpleAutoFinishCheck').forEach((inp) => {
+    document.querySelectorAll('input[name="compute_mode"], input[name="duration_sec"], #presetSelect, #driveCacheCheck, #goalModeCheck, #goalAutoAnchorCheck, #simpleAutoFinishCheck').forEach((inp) => {
       inp.addEventListener("change", refreshFlowUi);
     });
     const acctList = $("accountList");

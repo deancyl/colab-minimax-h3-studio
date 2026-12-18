@@ -295,6 +295,7 @@ class _PersistentBridgeWorkerPool:
         self._cond = threading.Condition()
         self._idle: deque[_PersistentBridgeWorker] = deque()
         self._in_use: set[_PersistentBridgeWorker] = set()
+        self._spawning: int = 0
         self._closed = False
 
     def active_count(self) -> int:
@@ -334,7 +335,8 @@ class _PersistentBridgeWorkerPool:
                     w = self._idle.pop()
                     self._in_use.add(w)
                     worker_found: Optional[_PersistentBridgeWorker] = w
-                elif len(self._in_use) < self.max_workers:
+                elif (len(self._in_use) + self._spawning) < self.max_workers:
+                    self._spawning += 1
                     spawn_new = True
                     worker_found = None
                 else:
@@ -348,12 +350,22 @@ class _PersistentBridgeWorkerPool:
             if worker_found is not None:
                 return worker_found
             if spawn_new:
-                new_w = _PersistentBridgeWorker(python_exe, worker_cli, env, config_key)
+                new_w: Optional[_PersistentBridgeWorker] = None
+                try:
+                    new_w = _PersistentBridgeWorker(python_exe, worker_cli, env, config_key)
+                except Exception:
+                    with self._cond:
+                        self._spawning = max(0, self._spawning - 1)
+                        self._cond.notify_all()
+                    raise
                 with self._cond:
+                    self._spawning = max(0, self._spawning - 1)
                     if self._closed:
+                        self._cond.notify_all()
                         new_w.close()
                         raise BridgeAdapterError("Bridge worker 池已关闭", code="RPC_PROCESS_ERROR")
                     self._in_use.add(new_w)
+                    self._cond.notify_all()
                 return new_w
 
     def _release(self, worker: _PersistentBridgeWorker, *, healthy: bool) -> None:
@@ -1330,4 +1342,8 @@ class ColabBridgeAdapter:
         if not acc:
             raise BridgeAdapterError("account 不能为空", code="INVALID_ARGUMENT")
         res = self._call("remove_account", {"account": acc}, timeout_sec=30.0)
+        with self._mcp_lock:
+            self._mcp_token_cache.pop(acc, None)
+            self._mcp_specs_cache.pop(acc, None)
+            self._account_quota_projects.pop(acc, None)
         return res if isinstance(res, dict) else {"ok": True, "removed": acc}

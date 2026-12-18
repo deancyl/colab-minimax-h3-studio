@@ -688,7 +688,7 @@ def create_app(
 
     def _build_gpu_preset_matrix() -> Dict[str, Any]:
         all_keys = list(PRESET_MAP.keys())
-        free_keys = [k for k in ("fast", "balanced", "quality_480p") if k in PRESET_MAP]
+        free_keys = [k for k in ("speed", "balanced", "quality_480p") if k in PRESET_MAP]
         if len(free_keys) < 3:
             for k in all_keys:
                 if k not in free_keys:
@@ -696,14 +696,27 @@ def create_app(
                 if len(free_keys) >= 3:
                     break
 
+        def _parse_wh(cfg_p: Dict[str, Any]) -> tuple[int, int]:
+            w = int(cfg_p.get("width") or 0)
+            h = int(cfg_p.get("height") or 0)
+            if w > 0 and h > 0:
+                return w, h
+            res_s = str(cfg_p.get("resolution") or "").lower()
+            if "x" in res_s:
+                parts = res_s.split("x", 1)
+                if parts[0].strip().isdigit() and parts[1].strip().isdigit():
+                    return int(parts[0].strip()), int(parts[1].strip())
+            return w, h
+
         def _tier_item(pk: str, *, label_field: str = "label", recommended_key: str = "balanced") -> Dict[str, Any]:
             cfg_p = PRESET_MAP[pk]
+            w, h = _parse_wh(cfg_p)
             return {
                 "preset_key": pk,
                 "label": str(cfg_p.get(label_field) or cfg_p.get("label") or pk),
                 "description": str(cfg_p.get("description") or ""),
-                "width": int(cfg_p.get("width") or 0),
-                "height": int(cfg_p.get("height") or 0),
+                "width": w,
+                "height": h,
                 "steps": int(cfg_p.get("steps") or 0),
                 "recommended": pk == recommended_key,
             }
@@ -766,28 +779,7 @@ def create_app(
 
     @api.get("/api/config")
     def api_config():
-        with cfg_lock:
-            vision_models = _build_public_vision_models(cfg)
-            custom_slots = list(cfg.get("vision_director_custom_models") or [])
-        return {
-            "ok": True,
-            "presets": PRESET_MAP,
-            "gpu_preset_matrix": _build_gpu_preset_matrix(),
-            "compute_modes": ["free", "pro", "hybrid"],
-            "durations": DURATION_MAP,
-            "pacing_modes": PACING_MODES,
-            "director_models": DIRECTOR_MODELS,
-            "vision_director_models": vision_models,
-            "vision_director_custom": _get_vision_custom_cfg(),
-            "vision_director_custom_models": custom_slots,
-            "templates": TEMPLATES,
-            "h3_blueprints": H3_BLUEPRINTS,
-            "shot_sizes": SHOT_SIZES,
-            "camera_motions": CAMERA_MOTIONS,
-            "pro_gpus": list(VALID_PRO_GPUS),
-            "wait_policies": WAIT_POLICY_MAP,
-            "drive_preferences": _get_drive_prefs(),
-        }
+        return api_presets()
 
     @api.post("/api/prompt/lint")
     def api_prompt_lint(payload: Optional[Dict[str, Any]] = None):
@@ -1104,11 +1096,43 @@ def create_app(
         account = str(payload.get("account") or "").strip()
         if not account:
             raise HTTPException(status_code=400, detail="account 不能为空")
+        busy_jobs = []
+        for j in job_mgr.list_jobs(limit=100):
+            if not isinstance(j, dict):
+                continue
+            if str(j.get("state") or "") not in {"running", "waiting_gpu", "pending"}:
+                continue
+            j_accts = [str(a) for a in (j.get("accounts") or [])]
+            rt = j.get("active_runtime") if isinstance(j.get("active_runtime"), dict) else {}
+            if account in j_accts or str(rt.get("account") or "") == account:
+                busy_jobs.append(str(j.get("job_id") or ""))
+        if busy_jobs:
+            raise HTTPException(
+                status_code=409,
+                detail=f"账号「{account}」正在执行活跃任务（{', '.join(busy_jobs[:3])}），请先停止任务后再解绑。",
+            )
         try:
             res = adapter.remove_account(account)
-            return {"ok": True, "data": res}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with cfg_lock:
+            changed = False
+            if str(cfg.get("drive_cache_account") or "").strip() == account:
+                cfg["drive_cache_account"] = "auto"
+                changed = True
+            if str(cfg.get("drive_cache_preferred") or "").strip() == account:
+                cfg["drive_cache_preferred"] = "auto"
+                changed = True
+            qp_map = cfg.get("drive_quota_projects")
+            if isinstance(qp_map, dict) and account in qp_map:
+                qp_map.pop(account, None)
+                changed = True
+            pref_now = str(cfg.get("drive_cache_preferred") or "auto")
+            if changed:
+                _save_cfg_locked()
+        if changed:
+            job_mgr.set_drive_cache_preferred(pref_now)
+        return {"ok": True, "data": res}
 
     @api.post("/api/runtimes/stop")
     def api_stop_runtime(payload: Dict[str, Any]):
@@ -1918,6 +1942,17 @@ def _build_tray_icon_image() -> Any:
     return img
 
 
+def _job_needs_gpu_release(job: Any) -> bool:
+    if not isinstance(job, dict) or not str(job.get("job_id") or "").strip():
+        return False
+    wl = job.get("warm_lease") if isinstance(job.get("warm_lease"), dict) else {}
+    return bool(
+        job.get("active_runtime")
+        or wl.get("active")
+        or job.get("touched_pro_sessions")
+    )
+
+
 def run_tray_main_loop(
     url: str,
     stop_event: threading.Event,
@@ -1939,26 +1974,40 @@ def run_tray_main_loop(
         def on_release_gpu(_icon, _item):
             def _release_bg():
                 released = 0
+                jobs_snapshot: List[Dict[str, Any]] = []
                 with contextlib.suppress(Exception):
-                    for j in job_mgr.list_jobs():
+                    jobs_snapshot = list(job_mgr.list_jobs() or [])
+                for j in jobs_snapshot:
+                    if _job_needs_gpu_release(j):
                         jid = str(j.get("job_id") or "")
-                        if jid and (j.get("active_runtime") or j.get("warm_lease", {}).get("active")):
-                            with contextlib.suppress(Exception):
-                                job_mgr.release_job_runtime(jid)
-                                released += 1
-                log_line(f"托盘一键释放云端 GPU 完成（释放 {released} 个活跃/热机会话）。")
+                        with contextlib.suppress(Exception):
+                            job_mgr.release_job_runtime(jid)
+                            released += 1
+                log_line(f"托盘一键释放云端 GPU 完成（释放 {released} 个活跃/预登记/热机会话）。")
 
             threading.Thread(target=_release_bg, daemon=True).start()
 
         def on_exit(icon, _item):
             stop_event.set()
-            job_mgr.shutdown()
-            if adapter is not None and hasattr(adapter, "close"):
+            with contextlib.suppress(Exception):
+                icon.stop()
+
+            def _shutdown_bg():
                 with contextlib.suppress(Exception):
-                    adapter.close()
-            cleanup_runtime_files()
-            icon.stop()
-            os._exit(0)
+                    job_mgr.shutdown()
+                if adapter is not None and hasattr(adapter, "close"):
+                    with contextlib.suppress(Exception):
+                        adapter.close()
+                cleanup_runtime_files()
+
+            th = threading.Thread(target=_shutdown_bg, daemon=True)
+            th.start()
+
+            def _force_exit_after_wait():
+                th.join(timeout=8.0)
+                os._exit(0)
+
+            threading.Thread(target=_force_exit_after_wait, daemon=True).start()
 
         menu = pystray.Menu(
             pystray.MenuItem("打开 Colab MiniMax-H3 Studio", on_open, default=True),

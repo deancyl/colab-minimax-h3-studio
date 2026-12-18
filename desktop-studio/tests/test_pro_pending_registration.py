@@ -265,6 +265,111 @@ class ProPendingRegistrationTests(unittest.TestCase):
             disk_after = json.loads((tmp / "job_654321" / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(disk_after["touched_pro_sessions"], [])
 
+    def test_pro_failover_releases_pending_or_created_session_before_switching_account(self):
+        # Multi-Pro account pool: pro_a times out on create_runtime (or fails GPU probe after create) -> must stop pro_a BEFORE switching to pro_b
+        for scenario in ("create_timeout", "probe_timeout_after_create"):
+            with self.subTest(scenario=scenario):
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    events = []
+
+                    def _on_create(acct, sess, gpu, hm):
+                        events.append(("create", acct, sess))
+                        if acct == "pro_a" and scenario == "create_timeout":
+                            raise BridgeAdapterError("RPC timed out while waiting for assignment", code="RPC_TIMEOUT")
+                        return {"ok": True, "account": acct, "session_name": sess, "gpu": gpu}
+
+                    def _on_probe(acct, sess, code, auto_create):
+                        events.append(("probe", acct, sess))
+                        if acct == "pro_a" and scenario == "probe_timeout_after_create":
+                            raise BridgeAdapterError("503 service unavailable during probe", code="RPC_TIMEOUT")
+                        return {"stdout": '{"ready": true, "has_gpu": true, "gpus": ["GPU 0: NVIDIA L4"]}\n'}
+
+                    class _MultiProAdapter(_PendingProbeAdapter):
+                        def list_accounts(self, refresh_usage=False):
+                            return {"accounts": [{"account": "pro_a", "tier": "pro"}, {"account": "pro_b", "tier": "pro"}]}
+
+                        def stop_runtime(self, *, account: str, session_name=None, stop_all_for_account: bool = False):
+                            events.append(("stop", account, session_name))
+                            return super().stop_runtime(account=account, session_name=session_name, stop_all_for_account=stop_all_for_account)
+
+                    adapter = _MultiProAdapter(create_behavior=_on_create, probe_behavior=_on_probe)
+                    mgr = H3JobManager(adapter=adapter, jobs_dir=tmp, pro_assign_retry_delays_sec=())
+                    mgr._execute_on_session = lambda **kw: (kw["acct"], kw["sess"])  # type: ignore[method-assign]
+                    job = _make_pro_job(mgr, jid="job_multi1")
+                    with mgr._lock:
+                        job["accounts"] = ["pro_a", "pro_b"]
+                        mgr._save_job_locked(job)
+
+                    acct, sess = mgr._run_remote_single_clip(
+                        job_id="job_multi1",
+                        step_tag="act1",
+                        spec={},
+                        local_out_mp4=tmp / "out.mp4",
+                        uploads=[],
+                        cancel_ev=threading.Event(),
+                    )
+                    self.assertEqual(acct, "pro_b")
+                    stop_idx = next((i for i, e in enumerate(events) if e[0] == "stop" and e[1] == "pro_a"), None)
+                    create_b_idx = next((i for i, e in enumerate(events) if e[0] == "create" and e[1] == "pro_b"), None)
+                    self.assertIsNotNone(stop_idx, f"pro_a must be stopped on failover ({scenario}), events={events}")
+                    self.assertIsNotNone(create_b_idx)
+                    self.assertLess(stop_idx, create_b_idx, f"pro_a must be stopped BEFORE creating pro_b ({scenario}), events={events}")
+
+    def test_pro_goal_watchdog_403_rotates_epoch_instead_of_aborting(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            seen_sessions = []
+
+            def _on_create(acct, sess, gpu, hm):
+                seen_sessions.append(sess)
+                if len(seen_sessions) == 1:
+                    raise BridgeAdapterError("403 Forbidden: proxy token expired", code="FORBIDDEN")
+                return {"ok": True, "account": acct, "session_name": sess, "gpu": gpu}
+
+            adapter = _PendingProbeAdapter(create_behavior=_on_create)
+            mgr = H3JobManager(adapter=adapter, jobs_dir=tmp, pro_assign_retry_delays_sec=())
+            mgr.pro_goal_wait_schedule_sec = (0.01,)
+            mgr._execute_on_session = lambda **kw: (kw["acct"], kw["sess"])  # type: ignore[method-assign]
+            _make_pro_job(mgr, jid="job_403rot", goal_mode=True)
+
+            acct, sess = mgr._run_pro_with_goal_watchdog(
+                job_id="job_403rot",
+                step_tag="act1",
+                spec={},
+                local_out_mp4=tmp / "out.mp4",
+                uploads=[],
+                cancel_ev=threading.Event(),
+            )
+            self.assertEqual(acct, "pro_a")
+            self.assertEqual(len(seen_sessions), 2)
+            self.assertIn("-e1", seen_sessions[1], "403 in goal watchdog must rotate session epoch and self-heal")
+
+    def test_tray_release_helper_covers_pending_pro_and_none_warm_lease(self):
+        import main as app_main
+
+        self.assertTrue(callable(getattr(app_main, "_job_needs_gpu_release", None)))
+        self.assertTrue(
+            app_main._job_needs_gpu_release(
+                {
+                    "job_id": "j1",
+                    "active_runtime": None,
+                    "warm_lease": None,
+                    "touched_pro_sessions": [{"account": "pro_a", "session_name": "s1", "pending": True}],
+                }
+            )
+        )
+        self.assertFalse(
+            app_main._job_needs_gpu_release(
+                {
+                    "job_id": "j2",
+                    "active_runtime": None,
+                    "warm_lease": None,
+                    "touched_pro_sessions": [],
+                }
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

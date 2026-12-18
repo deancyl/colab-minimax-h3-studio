@@ -2,6 +2,37 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.8.2] - 2026-12-18
+
+全量质量审计（`/ponytail-audit`）12 项缺陷彻底闭环：**修复傻瓜场景卡与极简摘要“点了没变”的前端脱节**、**堵死多 Pro 账号切号与托盘止费的最后两处暗烧死角**、**锁定常驻 Worker 池并发上限**、**账号解绑防误删与 40 分钟旧令牌自动清理**，以及**开箱装机 CLI 版本一步对齐**。
+
+### Fixed & Changed（白话体验 + 技术细节）
+- **🎬 顶部 3 张「傻瓜最优场景预设」卡真正一键到位 (`src/static/app.js`)**：
+  - **大白话**：以前点顶部「⚡ 免费极速试拍 (15s)」「🎬 免费连贯长片 (60s)」「🏆 Pro 电影终稿」三张大卡片时，只有高亮框和 Free/Pro 切了，视频时长和画质其实纹丝不动。现在点哪张卡，算力、时长、画质和网盘缓存都会一步到位切换好。
+  - **技术细节**：修复了 `#quickScenarioCards` 误查不存在的 `#durationSelect` 和非法预设键（`speed_480p`/`balanced_480p`/`quality_720p`）的问题；改为严格按序派发 `compute_mode`（先让 `syncPresetOptionLabels()` 重建对应显卡的 `<option>`）→ 选中 `input[name="duration_sec"]` 单选框 → 按真实 `PRESET_MAP` 键（`speed`/`balanced`/`quality`/`quality_480p`）设置 `#presetSelect` 并调用 `H3WorkbenchUx.refreshFlowUi()`。
+- **🏷️ 极简模式顶部配置摘要实时同步画质 (`src/static/workbench_ux.js`)**：
+  - **大白话**：极简模式下切了极速或 720p，顶栏那一行摘要以前永远死死显示「均衡画质」。现在切什么画质，顶栏立刻同步显示什么画质。
+  - **技术细节**：将 `_updateSimpleConfigSummary()` 和事件绑定从不存在的 `input[name="preset_key"]` 修正为 `#presetSelect`，并对齐 5 个真实画质档位映射。
+- **🛡️ Pro 多账号切号 & 托盘一键止费：零死角防暗烧 CCU (`src/jm_pro_runtime.py`, `src/main.py`)**：
+  - **大白话**：① 多 Pro 账号拍片时，如果账号 A 开卡超时失联或开完卡探活失败，系统切去账号 B 之前会先把账号 A 的付费卡当场停掉，不再让它在后台白烧几十分钟；② 右下角托盘点「释放云端 GPU（止费）」时，就算任务还卡在刚申请显卡的阶段也能精准停掉，且点「退出程序」不会再把托盘菜单卡死几秒；③ 挂机守望遇到临时 `403` 会自动换新会话重连，不再整单报错退出。
+  - **技术细节**：
+    - `_run_remote_single_clip()` 在 `create_runtime()` 成功后立即置 `sess_may_be_live = True`；多候选账号切号前若 `sess_may_be_live` 或遭遇客户端超时/断连（`RPC_TIMEOUT`/`timed out`/`connection reset`/`broken pipe`），立刻调 `_release_failed_pro_session()` 止损，同时保留 Google 明确 `503 Service Unavailable` 不发多余 `stop_runtime` 的契约。
+    - `_run_pro_with_goal_watchdog()` 将永久鉴权中止收窄为 `401`/`need_auth`/`invalid_grant`，释放原被提前截胡的 `403` `pro_session_epochs[acct] += 1` 自愈分支。
+    - 托盘新增 `_job_needs_gpu_release()` 覆盖 `touched_pro_sessions`（含 `pending: True`）并做 `isinstance(warm_lease, dict)` 双级守卫；`on_exit` 先 `icon.stop()` 再在后台线程完成 `job_mgr.shutdown()` + `adapter.close()`（上限 8s）。
+- **⚡ 常驻 Worker 池严格守住并发上限 (`src/bridge_adapter.py`)**：
+  - **大白话**：刚打开软件或多账号并发抢免费 T4 时，后台不会再瞬间飙出 6–8 个多余的 Python 进程卡顿占内存了。
+  - **技术细节**：`_PersistentBridgeWorkerPool` 在条件变量锁内新增 `_spawning` 占位计数，按 `len(self._in_use) + self._spawning < self.max_workers` 控流，并在 `try/finally` 中原子扣减与 `notify_all()`，彻底消除并发超额 `Popen` 竞态。
+- **🔐 账号解绑防误删与 40 分钟旧令牌自动清理 (`src/main.py`, `src/bridge_adapter.py`)**：
+  - **大白话**：账号正在跑任务时点解绑会被礼貌拦截提醒先停任务；解绑后立刻换新号重绑，不会再被旧账号残留的 40 分钟缓存令牌或旧网盘偏好坑到报 401。
+  - **技术细节**：`POST /api/accounts/remove` 校验 `running`/`waiting_gpu`/`pending` 活跃任务并返回 HTTP 409；解绑成功后同步清理 `adapter._mcp_token_cache` / `_mcp_specs_cache` / `_account_quota_projects` 并把命中的 `drive_cache_account` / `drive_cache_preferred` 重置为 `"auto"`。
+- **🔧 后端画质矩阵、重复路由精简与装机脚本对齐 (`src/main.py`, `install.ps1`, `run.ps1`)**：
+  - **大白话**：便携版空白电脑首次装机一步到位装上 `google-colab-cli>=0.8.1`，不再刚打开软件就弹升级警告横幅；同时修复了后端画质矩阵返回 `0×0` 分辨率和排序错乱的问题。
+  - **技术细节**：`_build_gpu_preset_matrix()` 将无效键 `"fast"` 修正为 `"speed"` 并从 `resolution` 解析真实整数 `width`/`height`；`api_config()` 直接复用 `api_presets()` 净删 22 行重复代码；`install.ps1` 与 `run.ps1` 下限统一更新为 `"google-colab-cli>=0.8.1"`。
+- **✅ 前端契约测试与全量回归 (`tests/test_v080_core_and_ux.py`, `tests/test_pro_pending_registration.py`)**：
+  - **技术细节**：前端单测升级为 DOM ID + `PRESET_MAP` 契约校验（防止再次出现不存在的元素 ID 或预设键），新增 6 项专项 TDD 用例，全量单元测试扩展至 **151 项全通过**。
+
+---
+
 ## [0.8.1] - 2026-12-18
 
 Pro 运行时防暗烧最后一块拼图闭环：**分配前原子预登记 (`pending: True`)**、**探活通过原地转正**、**分配前明确拒绝自动清理** 与 **超时/取消/崩溃保留记录以便精准停机止损**。

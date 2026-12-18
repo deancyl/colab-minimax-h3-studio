@@ -170,8 +170,12 @@ class V080CoreAndUxTests(unittest.TestCase):
         self.assertIn("退出程序（释放算力）", src_main)
 
     def test_frontend_v080_ux_anchors_present(self):
+        import re
+        from remote_worker import PRESET_MAP
+
         html = (SRC_DIR / "static" / "index.html").read_text(encoding="utf-8")
         app_js = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        ux_js = (SRC_DIR / "static" / "workbench_ux.js").read_text(encoding="utf-8")
         self.assertIn("btnCopyOAuthUrl", html)
         self.assertIn("cliOutdatedBanner", html)
         self.assertIn("readyChecklistBar", html)
@@ -181,6 +185,124 @@ class V080CoreAndUxTests(unittest.TestCase):
         self.assertIn("buildStale", app_js)
         self.assertIn("colab_cli_outdated", app_js)
         self.assertIn("quickScenarioCards", app_js)
+
+        # Contract check: quickScenarioCards must not reference non-existent DOM IDs or invalid preset keys
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+        self.assertNotIn("durationSelect", app_js, "duration_sec uses radio inputs, not #durationSelect")
+        for invalid_key in ("speed_480p", "balanced_480p", "quality_720p"):
+            self.assertNotIn(f'"{invalid_key}"', app_js, f"Invalid preset key {invalid_key} not in PRESET_MAP")
+
+        # Contract check: workbench_ux.js must read #presetSelect (not input[name=preset_key]) and use valid PRESET_MAP keys
+        self.assertIn("presetSelect", html_ids)
+        self.assertNotIn('input[name="preset_key"]', ux_js, "preset_key is <select id='presetSelect'>, not <input>")
+        self.assertIn('$("presetSelect")', ux_js)
+        for valid_k in ("speed", "balanced", "quality_480p", "quality"):
+            self.assertIn(valid_k, PRESET_MAP)
+
+    def test_persistent_worker_pool_respects_max_workers_under_concurrency(self):
+        import concurrent.futures
+        import threading
+        import time
+        import bridge_adapter
+
+        created_count = 0
+        created_lock = threading.Lock()
+
+        class _SlowFakeWorker:
+            def __init__(self, python_exe, worker_cli, env, config_key):
+                nonlocal created_count
+                time.sleep(0.06)
+                with created_lock:
+                    created_count += 1
+                self.config_key = config_key
+                self.last_used_mono = time.monotonic()
+                self._alive = True
+
+            def is_alive(self):
+                return self._alive
+
+            def call(self, action, params, timeout_sec):
+                time.sleep(0.02)
+                self.last_used_mono = time.monotonic()
+                return {"id": "1", "ok": True, "data": {"ok": True}}
+
+            def close(self):
+                self._alive = False
+
+        orig_cls = bridge_adapter._PersistentBridgeWorker
+        bridge_adapter._PersistentBridgeWorker = _SlowFakeWorker
+        pool = bridge_adapter._PersistentBridgeWorkerPool(max_workers=2, idle_ttl_sec=60.0)
+        try:
+            def _one(_i):
+                return pool.call(
+                    python_exe="py",
+                    worker_cli="cli.py",
+                    env={},
+                    config_key=("k",),
+                    action="__ping__",
+                    params={},
+                    timeout_sec=5.0,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(_one, range(8)))
+            self.assertEqual(len(results), 8)
+            self.assertLessEqual(created_count, 2, f"Pool spawned {created_count} workers exceeding max_workers=2")
+        finally:
+            pool.close()
+            bridge_adapter._PersistentBridgeWorker = orig_cls
+
+    def test_presets_matrix_valid_keys_and_remove_account_guards(self):
+        import main as app_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = app_main.load_config(tmp / "cfg.json")
+            cfg["drive_cache_account"] = "acct_x"
+            cfg["drive_cache_preferred"] = "acct_x"
+            cfg["drive_quota_projects"] = {"acct_x": "proj-123"}
+            app = app_main.create_app(config_override=cfg, config_file=tmp / "cfg.json")
+            app.state.adapter._mcp_token_cache["acct_x"] = ("tok_old", 9999999999.0)
+            app.state.adapter._mcp_specs_cache["acct_x"] = ([], 9999999999.0)
+            app.state.adapter._call = lambda action, params=None, timeout_sec=30.0: {"ok": True, "removed": (params or {}).get("account")}
+
+            client = TestClient(app)
+            p_res = client.get("/api/presets").json()
+            c_res = client.get("/api/config").json()
+            self.assertEqual(p_res["gpu_preset_matrix"], c_res["gpu_preset_matrix"])
+            free_tiers = p_res["gpu_preset_matrix"]["free_t4"]["tiers"]
+            self.assertEqual(free_tiers[0]["preset_key"], "speed")
+            self.assertGreater(free_tiers[0]["width"], 0)
+            self.assertGreater(free_tiers[0]["height"], 0)
+
+            # Active job using acct_x must block account removal with 409
+            with app.state.job_mgr._lock:
+                app.state.job_mgr._jobs["job_busy"] = {
+                    "job_id": "job_busy",
+                    "state": "running",
+                    "accounts": ["acct_x"],
+                    "active_runtime": {"account": "acct_x", "session_name": "s1", "mode": "free"},
+                }
+            busy_resp = client.post("/api/accounts/remove", json={"account": "acct_x"})
+            self.assertEqual(busy_resp.status_code, 409)
+
+            # Once job is completed, removal succeeds and clears MCP token cache & Drive preferences
+            with app.state.job_mgr._lock:
+                app.state.job_mgr._jobs["job_busy"]["state"] = "completed"
+                app.state.job_mgr._jobs["job_busy"]["active_runtime"] = None
+            ok_resp = client.post("/api/accounts/remove", json={"account": "acct_x"})
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertNotIn("acct_x", app.state.adapter._mcp_token_cache)
+            self.assertNotIn("acct_x", app.state.adapter._mcp_specs_cache)
+            after_presets = client.get("/api/presets").json()
+            self.assertEqual(after_presets["drive_preferences"]["drive_cache_account"], "auto")
+            self.assertEqual(after_presets["drive_preferences"]["drive_cache_preferred"], "auto")
+
+    def test_install_and_run_scripts_require_colab_cli_081(self):
+        for name in ("install.ps1", "run.ps1"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("google-colab-cli>=0.8.1", text, f"{name} must require google-colab-cli>=0.8.1")
+            self.assertNotIn("google-colab-cli>=0.8.0", text, f"{name} still has outdated >=0.8.0")
 
 
 if __name__ == "__main__":

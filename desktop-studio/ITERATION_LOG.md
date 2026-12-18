@@ -1,5 +1,25 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v0.8.2 `/ponytail-audit` 全量 12 项缺陷修复与防回归加固
+
+### 变更摘要
+1. **前端所见即所行修复 (`src/static/app.js`, `src/static/workbench_ux.js`)**：
+   - 修复顶部 3 张「傻瓜最优场景预设」卡点击不切时长/画质的缺陷：按严格顺序先切 `compute_mode`（触发 `syncPresetOptionLabels` 重建选项），再选中 `input[name="duration_sec"]` 单选框（15s/60s），最后按真实 `PRESET_MAP` 键（`speed` / `balanced` / `quality` / `quality_480p`）切换 `#presetSelect` 并刷新极简摘要。
+   - 修复极简模式顶栏 `#simpleConfigSummary` 永远显示「均衡画质」的缺陷：改为读取 `#presetSelect` 并绑定 `change` 监听，映射表对齐全部 5 个真实画质档位。
+2. **Pro 止费防暗烧与挂机自愈闭环 (`src/jm_pro_runtime.py`, `src/main.py`)**：
+   - 多 Pro 账号切号前：当 `create_runtime()` 已成功（`sess_may_be_live=True`）或遭遇客户端超时/断连（`RPC_TIMEOUT`/`timed out`/`connection reset`）且存在下一候选账号时，立即调用 `_release_failed_pro_session()` 释放前一个异常账号，杜绝切号期间暗烧 CCU；同时保留 Google 服务端明确拒绝（`503 Service Unavailable`）不发多余停机请求的契约。
+   - Pro 挂机守望外层异常分类收窄为 `401`/`need_auth`/`invalid_grant`，使运行时级 `403` 正确落入 `pro_session_epochs[acct] += 1` 自愈重连分支。
+   - 右下角托盘「释放云端 GPU（止费）」提取 `_job_needs_gpu_release()`：覆盖 `touched_pro_sessions`（含 `pending: True`）并对 `warm_lease: None` 做安全类型守卫；托盘退出先 `icon.stop()` 再后台优雅停机（最长等待 8s），避免网络慢时托盘菜单假死。
+3. **底层运行与账号管理稳健 (`src/bridge_adapter.py`, `src/main.py`, `install.ps1`, `run.ps1`)**：
+   - `_PersistentBridgeWorkerPool` 增加 `_spawning` 锁内占位计数与 `try/finally` 释放，杜绝并发请求突破 `max_workers` 上限。
+   - `POST /api/accounts/remove` 增加活跃任务（`running`/`waiting_gpu`/`pending`）409 拦截；解绑成功后自动清理 `adapter._mcp_token_cache` / `_mcp_specs_cache` / `_account_quota_projects` 与 `drive_cache_account` / `drive_cache_preferred` 残留引用。
+   - 修复 `_build_gpu_preset_matrix()` 无效键 `"fast"` -> `"speed"` 并从 `resolution` 正确解析 `width`/`height`；`api_config()` 直接复用 `api_presets()` 消除 22 行重复代码。
+   - `install.ps1` 与 `run.ps1` 便携依赖下限对齐至 `"google-colab-cli>=0.8.1"`。
+4. **TDD 回归门禁 (`tests/test_v080_core_and_ux.py`, `tests/test_pro_pending_registration.py`)**：
+   - 升级前端测试为 DOM ID + `PRESET_MAP` 契约校验，新增并发池上限、Pro 切号止费、403 自愈、托盘 pending 释放、解绑保护与脚本版本等 6 项测试，总用例数增至 **151 项**。
+
+---
+
 ## 2026-12-18 · v0.8.1 Pro 原子预登记 (`pending: True`) 防暗烧闭环
 
 ### 变更摘要
