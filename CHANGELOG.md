@@ -2,6 +2,32 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.8.3] - 2026-12-20
+
+基于 Free T4 与 Pro L4 真实云端实测，合入 **Pro 专属注意力加速（`SparseGP v1.2.2` + `SageGP v1.0.6` 预编译 Wheel）**：**Pro `sol` 档注意力层由 `2.0×–2.4×` 升级至 `3.7×–4.7×`（`packed CUDA`）**、**Pro L4 / A100 40G 的 `quality`（720p 两阶段）自动启用无稀疏近似误差的 `sage2`（提速 `1.5×–1.7×`）**，同时 **Free T4 保持锁定 `sdpa` 避开实测崩溃与降速**，并新增多显卡 A/B 测速脚本。
+
+### Added & Changed（白话体验 + 技术细节）
+- **⚡ Pro 模式自动启用预编译注意力加速（省时间、省计算单元） (`src/remote_worker.py`)**：
+  - **大白话**：用 Pro L4 / A100 拍片时，系统现在会按需自动装两个小巧的官方加速包（合计约 **47 MB**、免编译约 10 秒），不用折腾环境：平时拍片（`speed` / `balanced` / `director_cut` / `quality_480p`）注意力算子直接快一倍左右；拍 **720p 高画质两阶段**（`quality`）也会自动切到几乎无损的新算子加速，并且连背景音的注意力也一起提速。如果装不上或环境不匹配，会自动默默退回原模式，绝不会把任务跑崩。
+  - **技术细节**：
+    - 固定版本拉取官方预编译包：`SparseGP v1.2.2`（`sparsegp-1.2.2-py3-none-any.whl`，`9.64 MB`）与 `SageGP v1.0.6`（`sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl`，`37.48 MB`）。
+    - 新增 `_is_sagegp_platform_compatible()` 硬校验 `linux` + `torch >= 2.10` + `cuda 13.x` + `sm_major >= 8`；`_probe_sage2_numeric()` 在 GPU 上执行约 1 秒小张量数值自检（`torch.isfinite` 且余弦相似度 `> 0.99`），通过才向 `resolve_runtime_plan(..., sage2_available=True)` 放行。
+    - 调整启动时序为 `_ensure_wan2gp()` → `_ensure_pro_attn_wheels()` → `resolve_runtime_plan()` → `_write_wgp_config()`，保证首轮 Pro 任务即生效且 `wgp_config.json` 与 `--attention` 参数一致。
+    - `speed` / `balanced` / `director_cut` / `quality_480p` 保持 `attention_override="sol"`（装好 `SparseGP` 后 Wan2GP 自动从纯 Triton 升级至原生 `packed CUDA`）；Pro L4 与 A100 40G 的 `quality` 两阶段档在自检通过时切至 `attention_mode="sage2"`（保持 `attention_override=""` 兼容既有契约）；A100 80G 非蒸馏 18 步终稿档严格保留 `"sdpa"`。
+- **🛡️ Free T4 实测避坑：继续锁死 `sdpa`（零改动、零额外下载）**：
+  - **大白话**：很多人好奇“社区新出的 SageAttention 能不能救免费 T4”——我们专门上 Colab 真机实测了一遍：免费 T4 上装 `sageattention 1.0.6` 会直接编译报错崩溃，`sol3` 则比现在慢 **6～10 倍**。所以免费模式绝不盲目跟风，继续稳稳走最适合 T4 的 `sdpa`。
+  - **技术细节**：在 Colab `Tesla T4`（`15.0 GiB`, `sm_75`, `torch 2.14.1+cu130`, `triton 3.8.0`）实测：`sage 1.0.6` 在 `TritonGPUAccelerateMatmul` 编译报错 `PassManager::run failed`（`hdim=64/128` 均崩溃）；`sol3(tau=0.8)` 在 `T=16384/32768` 下耗时仅为 `sdpa` 的 `0.10×–0.16×`（慢 `6.2×–10.0×`）。
+- **📊 实测对比基准（Colab Pro `NVIDIA L4`, `22.49 GiB`, `sm_89`, `bf16`, `H=16, D=128`）**：
+  - `sdpa`：`T=16384` `34.80 ms` (`1.00×`) / `T=32768` `135.39 ms` (`1.00×`)
+  - `sage2`（SageGP 预编译，支持 `head_dim=64`）：`22.20 ms` (`1.57×`) / `80.11 ms` (`1.69×`)，聚类余弦 `0.9992`（随机噪声余弦 `0.9992`）
+  - `sol_classic`（纯 Triton，升级前）：`17.01 ms` (`2.02×`) / `57.29 ms` (`2.37×`)
+  - `sol_classic` + `SparseGP`（`packed CUDA`，升级后）：**`8.91 ms` (`3.90×`) / `29.12 ms` (`4.65×`)**，聚类余弦 `0.9993`
+- **🧪 新增独立多显卡 A/B 测速脚本与 TDD 单测 (`scripts/bench_attention_ab.py`, `tests/test_bench_attention_ab.py`, `tests/test_pro_attention_accel.py`)**：
+  - **大白话**：附带一个不碰主程序的独立小脚本，后续无论拿到 T4、L4、A100、H100 还是 Blackwell，都能一键跑测速体检并自动输出加速比表格。
+  - **技术细节**：支持 `--probe-only`（零模型下载自检）、`--install-pro-wheels`、`--quality-720p`、`--ref-image`（`custom_settings.h3_reference_compression` 对比）及 `--dry-run` 零 GPU 校验；新增 13 项专项单测，全量单元测试扩展至 **164 项**。
+
+---
+
 ## [0.8.2] - 2026-12-18
 
 全量质量审计（`/ponytail-audit`）12 项缺陷彻底闭环：**修复傻瓜场景卡与极简摘要“点了没变”的前端脱节**、**堵死多 Pro 账号切号与托盘止费的最后两处暗烧死角**、**锁定常驻 Worker 池并发上限**、**账号解绑防误删与 40 分钟旧令牌自动清理**，以及**开箱装机 CLI 版本一步对齐**。

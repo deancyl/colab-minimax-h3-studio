@@ -1,5 +1,20 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-20 · Pro 专属注意力加速（SparseGP v1.2.2 + SageGP v1.0.6）与 T4/L4 实证闭环
+
+### 变更摘要
+1. **Free T4 / Pro L4 云端实测结论（基于 `deepbeepmeep/Wan2GP` `mmgp 5.2.0` + Colab `cu130` / `triton 3.8.0`）**：
+   - **Free T4 (`sm_75`, `fp16`)**：PyPI `sageattention 1.0.6` 在 Triton 3.8.0 编译报错 `PassManager::run failed`；`sol3` 比 `sdpa` 慢 **6.2×～10.0×**。生产保持严格锁定 `sdpa`，零改动、零额外下载。
+   - **Pro L4 (`sm_89`, `bf16`)**：安装 Wan2GP 官方预编译包 `SparseGP v1.2.2`（9.64 MB）+ `SageGP v1.0.6`（37.48 MB，Linux `cu130`）后，`sol_classic` 注意力层由纯 Triton **`2.02×～2.37×`** 升级至 `packed CUDA` **`3.68×～4.65×`**（聚类余弦 `0.9993`）；`sage2`（稠密无稀疏误差，随机噪声余弦 `0.9992` 且兼容 `head_dim=64` 音频注意力）相对 `sdpa` 提速 **`1.53×～1.69×`**。
+2. **Pro 预编译 Wheel 按需安装与 `sage2` 数值自检 (`src/remote_worker.py`)**：
+   - 新增固定版本常量 `PRO_SPARSEGP_WHEEL_URL` / `PRO_SAGEGP_WHEEL_URL`、平台守卫 `_is_sagegp_platform_compatible()`（校验 `linux` + `torch>=2.10` + `cuda 13.x` + `sm>=8`）、1 秒数值自检 `_probe_sage2_numeric()`（校验 `isfinite` + `cosine_sim > 0.99`）与容错安装器 `_ensure_pro_attn_wheels()`（失败静默降级不阻断生成）。
+   - `resolve_runtime_plan()` 与 `build_wan2gp_task()` 新增 `sage2_available: bool = False`：仅在 Pro L4 与 A100 40G 的 `quality` 两阶段档位自检通过时将 `attention_mode` 切换为 `"sage2"`（保持 `attention_override=""` 零破坏旧契约）；A100 80G 非蒸馏 18 步终稿与 Free T4 严格锁定 `"sdpa"`。
+   - 调整启动顺序为 `_ensure_wan2gp()` → `_ensure_pro_attn_wheels()` → `resolve_runtime_plan(..., sage2_available=...)` → `_write_wgp_config()`，确保首轮 Pro 启动即享完整加速。
+3. **测速脚本同步 (`scripts/bench_attention_ab.py`) & TDD 单测 (`tests/test_pro_attention_accel.py`)**：
+   - 测速脚本新增 `--install-pro-wheels` 与 `sol_classic_packed` 探测；新增 6 项零 GPU 单测并见证红灯（6/6 ERROR）→ 绿灯（13/13 PASS），叠加 `test_audit_fixes` + `test_pro_pending_registration` + `test_v080_core_and_ux`（36/36 PASS）及 `test_gui_app` 4 项硬件/规划契约测试（4/4 PASS）。
+
+---
+
 ## 2026-12-18 · v0.8.2 `/ponytail-audit` 全量 12 项缺陷修复与防回归加固
 
 ### 变更摘要

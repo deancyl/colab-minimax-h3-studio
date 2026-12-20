@@ -78,6 +78,15 @@ CORE_PACKAGES = [
     "markdown",
 ]
 
+PRO_SPARSEGP_WHEEL_URL = (
+    "https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.2/"
+    "sparsegp-1.2.2-py3-none-any.whl"
+)
+PRO_SAGEGP_WHEEL_URL = (
+    "https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/"
+    "sagegp-1.0.6%2Bcu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl"
+)
+
 PRESET_MAP: Dict[str, Dict[str, Any]] = {
     "speed": {
         "key": "speed",
@@ -669,6 +678,7 @@ def resolve_runtime_plan(
     triton_available: Optional[bool] = None,
     use_32b_te: bool = False,
     lock_single_model: Optional[bool] = None,
+    sage2_available: bool = False,
 ) -> Dict[str, Any]:
     """Jointly resolve optimal Wan2GP model, VAE, attention & mmgp profile for the actual GPU tier.
 
@@ -851,10 +861,13 @@ def resolve_runtime_plan(
                 "strategy_summary": f"L4 24GB 高清甜点（14B HyperFlow 8步 + 原生 X2-Detail INT8 VAE 直出 1664×960 + {'Sol-Attn' if can_sol else 'SDPA'} · Profile 4 Dynamic）",
             }
 
-        # quality: 14B 720p 2-phase (6+3) + staggered 32B Q4 (falls back to 4B TE if RAM < 28GB) + Sol VAE + pure SDPA
+        # quality: 14B 720p 2-phase (6+3) + staggered 32B Q4 (falls back to 4B TE if RAM < 28GB) + Sol VAE + Sage2 (if probed) or SDPA
         q_use_32b_te = ram_gb >= 28.0
         q_cfg = "gguf_q4_k_m,sol_int8" if q_use_32b_te else "distilled_4b,lower_ram,sol_int8"
         te_tag = "32B Q4 错峰卸载" if q_use_32b_te else "4B 省内存回退"
+        q_use_sage2 = bool(sage2_available) and sm_major >= 8
+        q_attn_mode = "sage2" if q_use_sage2 else "sdpa"
+        q_attn_tag = "Sage2 (SageGP)" if q_use_sage2 else "纯 SDPA"
         return {
             "a100_optimized": False,
             "l4_optimized": True,
@@ -871,7 +884,7 @@ def resolve_runtime_plan(
             "video_preload_mode": "dynamic",
             "transformer_quantization": "int8",
             "text_encoder_quantization": "int8",
-            "attention_mode": "sdpa",
+            "attention_mode": q_attn_mode,
             "attention_override": "",
             "attention_sparsity": None,
             "spatial_upsampling": "",
@@ -886,7 +899,7 @@ def resolve_runtime_plan(
             "sample_solver": "euler",
             "lock_single_model": locked_l4,
             "director_cut_mode": False,
-            "strategy_summary": f"L4 24GB 电影极致（14B 720p 两阶段 6+3步 + {te_tag} + Sol VAE + 纯 SDPA · Profile 4 Dynamic）",
+            "strategy_summary": f"L4 24GB 电影极致（14B 720p 两阶段 6+3步 + {te_tag} + Sol VAE + {q_attn_tag} · Profile 4 Dynamic）",
         }
 
     if not is_a100_class:
@@ -1174,6 +1187,9 @@ def resolve_runtime_plan(
     prof = 3
     vae_tag = "sol_int8"
     vae_label = "Sol VAE INT8"
+    a40_use_sage2 = bool(sage2_available) and sm_major >= 8
+    a40_attn_mode = "sage2" if a40_use_sage2 else "sdpa"
+    a40_attn_tag = " + Sage2 (SageGP)" if a40_use_sage2 else ""
     if eff_ref2va_a100:
         loras = [LORA_HYPERFLOW_8STEP, LORA_REGEN_2K_IC, LORA_LMS_R64]
         mults = "1;1 0;1 0;1"
@@ -1199,7 +1215,7 @@ def resolve_runtime_plan(
         "video_preload_mode": "dynamic",
         "transformer_quantization": "int8",
         "text_encoder_quantization": "int8",
-        "attention_mode": "sdpa",
+        "attention_mode": a40_attn_mode,
         "attention_override": "",
         "attention_sparsity": None,
         "spatial_upsampling": "",
@@ -1214,7 +1230,7 @@ def resolve_runtime_plan(
         "sample_solver": "euler",
         "lock_single_model": locked_a100,
         "director_cut_mode": False,
-        "strategy_summary": f"{card_tag} 电影极致（20B Pruned 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4 + {vae_label} · Profile {prof} Dynamic）",
+        "strategy_summary": f"{card_tag} 电影极致（20B Pruned 720p 两阶段 Regenerate 2K 8+3步 + 32B Q4 + {vae_label}{a40_attn_tag} · Profile {prof} Dynamic）",
     }
 
 
@@ -1484,6 +1500,7 @@ def build_wan2gp_task(
     lock_single_model: Optional[bool] = None,
     use_32b_te: bool = False,
     act_env: str = "",
+    sage2_available: bool = False,
 ) -> Dict[str, Any]:
     cleaned_lock, _ = guard_prompt_text(scene_lock)
     cleaned_lock = re.sub(r"[\r\n]+", " ", cleaned_lock).strip()
@@ -1513,6 +1530,7 @@ def build_wan2gp_task(
         triton_available=triton_available,
         use_32b_te=use_32b_te,
         lock_single_model=lock_single_model,
+        sage2_available=sage2_available,
     )
     locked_single = (
         bool(plan.get("lock_single_model", False))
@@ -1687,6 +1705,153 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
+def _is_sagegp_platform_compatible(
+    sys_platform: str,
+    torch_ver: str,
+    cuda_ver: str,
+    sm_major: int,
+) -> bool:
+    """Guard SageGP v1.0.6 cu130 Linux prebuilt wheel compatibility."""
+    if not str(sys_platform or "").lower().startswith("linux"):
+        return False
+    if int(sm_major or 0) < 8:
+        return False
+    if not str(cuda_ver or "").strip().startswith("13."):
+        return False
+    m = re.match(r"^\s*(\d+)\.(\d+)", str(torch_ver or ""))
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2))) >= (2, 10)
+
+
+def _probe_sage2_numeric(sm_major: int) -> bool:
+    """Run a ~1s numerical sanity check comparing SageGP sageattn vs SDPA."""
+    if int(sm_major or 0) < 8:
+        return False
+    try:
+        import torch  # type: ignore
+        import torch.nn.functional as F  # type: ignore
+        import sagegp  # type: ignore
+
+        if not torch.cuda.is_available():
+            return False
+        with torch.inference_mode():
+            torch.manual_seed(0)
+            q = torch.randn(1, 2048, 8, 128, device="cuda", dtype=torch.bfloat16)
+            k = torch.randn(1, 2048, 8, 128, device="cuda", dtype=torch.bfloat16)
+            v = torch.randn(1, 2048, 8, 128, device="cuda", dtype=torch.bfloat16)
+            ref = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+            out = sagegp.sageattn(q, k, v, tensor_layout="NHD", is_causal=False)
+            torch.cuda.synchronize()
+            if not bool(torch.isfinite(out).all().item()):
+                return False
+            cos = float(F.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0).item())
+            return cos > 0.99
+    except Exception:
+        return False
+
+
+def _ensure_pro_attn_wheels(
+    hw: Dict[str, Any],
+    compute_mode: str,
+    status_path: Path,
+    t0: float,
+) -> Dict[str, Any]:
+    """Install prebuilt SparseGP v1.2.2 + SageGP v1.0.6 on compatible Pro GPUs with soft fallback."""
+    hw_d = hw if isinstance(hw, dict) else {}
+    mode_clean = str(compute_mode or "free").strip().lower()
+    sm_major = int(hw_d.get("sm_major") or 0)
+    res: Dict[str, Any] = {
+        "sparsegp_ready": False,
+        "sagegp_ready": False,
+        "sage2_probe_ok": False,
+        "notes": "",
+    }
+    if mode_clean != "pro" or sm_major < 8:
+        res["notes"] = "skipped (free or sm<8)"
+        return res
+
+    notes: List[str] = []
+    has_triton = importlib.util.find_spec("triton") is not None
+    if has_triton:
+        if importlib.util.find_spec("sparsegp") is not None:
+            res["sparsegp_ready"] = True
+        else:
+            try:
+                _atomic_write_json(
+                    status_path,
+                    {
+                        "stage": "installing",
+                        "pid": os.getpid(),
+                        "step_pct": 7.0,
+                        "message": "⚡ 正在安装 Pro 注意力加速包 SparseGP v1.2.2（9.6 MB）...",
+                        "elapsed_sec": round(time.time() - t0, 1),
+                    },
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", PRO_SPARSEGP_WHEEL_URL],
+                    capture_output=True,
+                    timeout=90,
+                )
+                if proc.returncode == 0:
+                    res["sparsegp_ready"] = True
+                    notes.append("sparsegp=ok")
+                else:
+                    notes.append(f"sparsegp=rc{proc.returncode}")
+            except Exception as exc:
+                notes.append(f"sparsegp=err({type(exc).__name__})")
+    else:
+        notes.append("sparsegp=skip(no_triton)")
+
+    torch_ver = ""
+    cuda_ver = ""
+    try:
+        import torch  # type: ignore
+
+        torch_ver = str(getattr(torch, "__version__", "") or "")
+        cuda_ver = str(getattr(getattr(torch, "version", None), "cuda", "") or "")
+    except Exception:
+        pass
+
+    if _is_sagegp_platform_compatible(sys.platform, torch_ver, cuda_ver, sm_major):
+        if importlib.util.find_spec("sagegp") is not None:
+            res["sagegp_ready"] = True
+        else:
+            try:
+                _atomic_write_json(
+                    status_path,
+                    {
+                        "stage": "installing",
+                        "pid": os.getpid(),
+                        "step_pct": 8.0,
+                        "message": "⚡ 正在安装 Pro 注意力加速包 SageGP v1.0.6（37.5 MB）...",
+                        "elapsed_sec": round(time.time() - t0, 1),
+                    },
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", PRO_SAGEGP_WHEEL_URL],
+                    capture_output=True,
+                    timeout=90,
+                )
+                if proc.returncode == 0:
+                    res["sagegp_ready"] = True
+                    notes.append("sagegp=ok")
+                else:
+                    notes.append(f"sagegp=rc{proc.returncode}")
+            except Exception as exc:
+                notes.append(f"sagegp=err({type(exc).__name__})")
+
+        if res["sagegp_ready"]:
+            probe_ok = _probe_sage2_numeric(sm_major)
+            res["sage2_probe_ok"] = probe_ok
+            notes.append("sage2_probe=ok" if probe_ok else "sage2_probe=fallback_sdpa")
+    else:
+        notes.append(f"sagegp=skip({sys.platform},torch={torch_ver},cuda={cuda_ver})")
+
+    res["notes"] = ", ".join(notes)
+    return res
+
+
 def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optional[Dict[str, Any]] = None) -> None:
     if not WAN2GP_DIR.exists():
         _atomic_write_json(status_path, {"stage": "installing", "pid": os.getpid(), "step_pct": 3.0, "message": "正在克隆 Wan2GP 引擎...", "elapsed_sec": round(time.time() - t0, 1)})
@@ -1703,6 +1868,11 @@ def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optio
         _atomic_write_json(status_path, {"stage": "installing", "pid": os.getpid(), "step_pct": 6.0, "message": "正在安装云端推理依赖...", "elapsed_sec": round(time.time() - t0, 1)})
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES])
 
+    if isinstance(plan, dict):
+        _write_wgp_config(hw, plan)
+
+
+def _write_wgp_config(hw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> None:
     plan_d = plan if isinstance(plan, dict) else {}
     prof = int(plan_d.get("profile", hw.get("profile", 5)))
     v_preload_mode = str(plan_d.get("video_preload_mode") or hw.get("preload_mode") or "default")
@@ -3193,6 +3363,9 @@ def _run_remote_spec_impl(
     target_preset_key = str(spec.get("target_preset_key") or "")
     lock_single_opt = spec.get("lock_single_model")
     use_32b_te_opt = bool(spec.get("use_32b_te", False))
+    _ensure_wan2gp(hw, status_path, t0)
+    pro_accel = _ensure_pro_attn_wheels(hw, compute_mode, status_path, t0)
+    sage2_ok = bool(pro_accel.get("sage2_probe_ok", False))
     plan = resolve_runtime_plan(
         hw,
         preset_key,
@@ -3202,8 +3375,9 @@ def _run_remote_spec_impl(
         target_preset_key=target_preset_key,
         use_32b_te=use_32b_te_opt,
         lock_single_model=lock_single_opt,
+        sage2_available=sage2_ok,
     )
-    _ensure_wan2gp(hw, status_path, t0, plan=plan)
+    _write_wgp_config(hw, plan)
     work_dir = spec_path.parent / "wgp_out"
     work_dir.mkdir(parents=True, exist_ok=True)
     preview_path = spec_path.parent / "live_preview.jpg"
@@ -3260,6 +3434,7 @@ def _run_remote_spec_impl(
                 lock_single_model=sub.get("lock_single_model", lock_single_opt),
                 use_32b_te=bool(sub.get("use_32b_te", use_32b_te_opt)),
                 act_env=str(sub.get("act_env", spec.get("act_env", "")) or ""),
+                sage2_available=sage2_ok,
             )
             batch_tasks_built.append(sub_task)
     task = (
@@ -3285,6 +3460,7 @@ def _run_remote_spec_impl(
             lock_single_model=lock_single_opt,
             use_32b_te=use_32b_te_opt,
             act_env=str(spec.get("act_env", "") or ""),
+            sage2_available=sage2_ok,
         )
     )
     task_file = spec_path.parent / "wgp_task.json"
@@ -3294,6 +3470,8 @@ def _run_remote_spec_impl(
     # Optional Google Drive checkpoint restore (non-fatal fallback to HuggingFace; skipped in checkpoint_only tier)
     init_pct = 9.0
     init_msg = f"已就绪 {hw.get('gpu_name')} · {plan.get('strategy_summary') or '准备加载模型'}..."
+    if pro_accel.get("sparsegp_ready") or pro_accel.get("sagegp_ready"):
+        init_msg += f"（⚡ {pro_accel.get('notes')}）"
     if drive_auth and bool(drive_auth.get("allow_ckpt_cache", True)):
         try:
             _atomic_write_json(
