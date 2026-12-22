@@ -1,5 +1,25 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-22 · 借鉴 `ComfyUI-Banzhang-All` 高价值思路独立落地与 Colab 真机闭环
+
+### 变更摘要
+1. **源码实证对照与边界收口（零 GPL 传染）**：
+   - 对照 `banzhangcaptain/ComfyUI-Banzhang-All` (`v2.2.6`) 与上游 `deepbeepmeep/Wan2GP` (`v22.02`, `mmgp 5.3.0`)：暂缓入侵主链路实现「动态前缀 Mask」（上游 `constants.py:L132-134` 明文 `H3_CONTROL_LATENT_CONTINUATION = False`）与「`TAEH3` 预览」（上游 `wgp.py:L9973-10021` 默认预览已是零 GPU/零显存纯 NumPy RGB 投影）。
+2. **中文参考标签自动纠偏 (`src/remote_worker.py`, `src/prompt_engine.py`)**：
+   - 在 `remote_worker.py` 新增 SSOT `normalize_h3_ref_tags()`，支持 `<图片1>`/`<图 01>`/`<图像3>`/`<视频1>`/`<音频2>` 及全角 `＜...＞` 幂等转为 `<Picture N>`/`<Video N>`/`<Audio N>`；`prompt_engine.py` 同步接入 `W_CN_REF_TAG` lint 警告与 `auto_fix_prompts()` 自动修复；`guard_prompt_text()` 与 `build_wan2gp_task()` 全分支兜底纠偏。
+3. **`17k+5` 帧栅格对齐与 `17k+1` overlap 守护 (`src/remote_worker.py`, `src/jm_pipeline.py`, `src/jm_aux_jobs.py`)**：
+   - 新增 `align_h3_frames()`（默认 `ceil` 对齐 Wan2GP `frame_scheduler.py`：`121→124`, `240→243`, `360→362`）与 `align_h3_overlap()`（`17k+1`）；`build_wan2gp_task()` 发送端与 `jm_pipeline.py` BGM 切片时间计算统一对齐，保留 `DURATION_MAP`/`PACING_MODES` 原契约不破坏既有单测；修正 `jm_aux_jobs.py` 中两处 `121` → `124`。
+4. **Wan2GP 原生加速开关与真机崩溃护栏 (`src/remote_worker.py`)**：
+   - 接入原生 `first_block_cache`（默认关，仅 Pro 非蒸馏多步如 A100 80G 18 步终稿允许合法阈值 `0.06..0.14`）与 `h3_reference_compression`（CodecOPSD：`off`/`on`/`strong`；支持环境变量 `H3_FBC_THRESHOLD` / `H3_REF_COMPRESSION`）。
+   - **Colab 真机闭环实测（Pro 测试账号 / `Tesla T4 15 GiB, 12.7 GB RAM`，消耗 `0.4215 CCU`，已停机双重核验 `assignments_count: 0`）**：
+     - `off` 基线组（传入 `121` 帧 + 中文 `<图片1>`）：成功对齐发送 `video_length=124` 与 `<Picture 1>`，`WanGP v22.02` 实际输出 **124 帧** MP4（`832×480 @ 24fps = 5.167s`，去噪 `485s` / 总耗时 `832.06s` / 峰值显存 `3.11 GiB`）。
+     - `on` 实验组（`h3_reference_compression="on"`）：真机触发 **`NotImplementedError` (`shared/attention_kit.py:L1934`: `lora_rows needs projections that mmgp computes by ranges of rows (offload.linear_rows_supported)`)**，且 CodecOPSD LoRA 额外占 `>510 MB` RAM 导致 `transformer` 可 Pin 内存从 `3342 MB` 跌至 `513 MB`；实测静态测试图裁掉 `98%` 参考 token（`9/390` kept）。据此立即收紧护栏：**`h3_reference_compression` 仅允许 `Pro` + `sm_major >= 8` + `vram_gb >= 20.0`（排除 T4）**。
+     - `a100_80g` `first_block_cache` 契约已在 Colab 环境验证通过（`video_length=124`, `skip_steps_cache_type="first_block"`, `threshold=0.08`）。
+5. **TDD 与回归验证**：
+   - 新增 `tests/test_h3_ideas_enhancements.py`（7 项测试，见证红灯 → 绿灯），全量回归 **`171/171 OK` (`97.032s`)**；补齐 T4 `ref_compression` 拒写护栏红灯 → 绿灯回归通过。
+
+---
+
 ## 2026-12-20 · Pro 专属注意力加速（SparseGP v1.2.2 + SageGP v1.0.6）与 T4/L4 实证闭环
 
 ### 变更摘要

@@ -21,7 +21,7 @@ from PIL import Image
 
 try:
     from .bridge_adapter import BridgeAdapterError
-    from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, guard_prompt_text, split_action_into_beats
+    from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, align_h3_frames, guard_prompt_text, split_action_into_beats
     from .video_media import (
         convert_audio_to_wav32k,
         detect_freeze_segments,
@@ -37,7 +37,7 @@ try:
     )
 except (ImportError, ValueError):
     from bridge_adapter import BridgeAdapterError
-    from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, guard_prompt_text, split_action_into_beats
+    from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, align_h3_frames, guard_prompt_text, split_action_into_beats
     from video_media import (
         convert_audio_to_wav32k,
         detect_freeze_segments,
@@ -1126,9 +1126,10 @@ class ProductionPipelineMixin:
 
                     r_audio = ""
                     if bgm_wav is not None:
-                        act_step_sec = max(4.8, round((frames_per_act / 24.0) - 0.15, 2))
+                        aligned_frames = align_h3_frames(frames_per_act)
+                        act_step_sec = max(4.8, round((aligned_frames / 24.0) - 0.15, 2))
                         slice_start = (idx - 1) * act_step_sec
-                        slice_dur = max(6.0, frames_per_act / 24.0 + 1.5)
+                        slice_dur = max(6.0, aligned_frames / 24.0 + 1.5)
                         local_slice = job_dir / "input" / f"bgm_act_{idx:02d}.wav"
                         _jm_fn('slice_audio_wav', slice_audio_wav)(bgm_wav, local_slice, slice_start, slice_dur)
                         r_audio = f"content/h3_jobs/{job_id}/bgm_act_{idx:02d}.wav"

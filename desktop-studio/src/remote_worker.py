@@ -658,10 +658,52 @@ def detect_runtime_hardware() -> Dict[str, Any]:
     return resolve_hardware_profile(gpu_name, vram_mb, ram_gb, sm_major=sm_major, has_tpu=has_tpu)
 
 
+FIRST_BLOCK_CACHE_VALID_THRESHOLDS: Tuple[float, ...] = (0.06, 0.08, 0.10, 0.12, 0.14)
+H3_REF_COMPRESSION_MODES: Tuple[str, ...] = ("off", "on", "strong")
+
+_CN_PIC_TAG_RE = re.compile(r"[<＜]\s*(?:图片|图像|图)\s*0*(\d+)\s*[>＞]")
+_CN_VID_TAG_RE = re.compile(r"[<＜]\s*视频\s*0*(\d+)\s*[>＞]")
+_CN_AUD_TAG_RE = re.compile(r"[<＜]\s*音频\s*0*(\d+)\s*[>＞]")
+
+
+def normalize_h3_ref_tags(text: str) -> Tuple[str, int]:
+    """Convert Chinese reference tags (<图片1>/<图1>/<视频1>/<音频1>, full/half brackets) to H3 English tags."""
+    out = str(text or "")
+    out, n1 = _CN_PIC_TAG_RE.subn(r"<Picture \1>", out)
+    out, n2 = _CN_VID_TAG_RE.subn(r"<Video \1>", out)
+    out, n3 = _CN_AUD_TAG_RE.subn(r"<Audio \1>", out)
+    return out, n1 + n2 + n3
+
+
+def align_h3_frames(frame_count: int, *, rounding: str = "ceil", min_frames: int = 5) -> int:
+    """Align pixel frame count to MiniMax-H3 VAE grid 17k+5 (matching Wan2GP frame_scheduler.py)."""
+    n = max(int(min_frames), int(frame_count))
+    mode = str(rounding or "ceil").strip().lower()
+    if mode == "floor":
+        lower = ((n - 5) // 17) * 17 + 5
+        return lower if lower >= min_frames else int(math.ceil(max(0, min_frames - 5) / 17.0) * 17 + 5)
+    if mode == "nearest":
+        lower = ((n - 5) // 17) * 17 + 5
+        upper = int(math.ceil(max(0, n - 5) / 17.0) * 17 + 5)
+        if lower < min_frames:
+            return upper
+        return lower if (n - lower) <= (upper - n) else upper
+    return int(math.ceil(max(0, n - 5) / 17.0) * 17 + 5)
+
+
+def align_h3_overlap(overlap: int) -> int:
+    """Align sliding-window overlap to MiniMax-H3 17k+1 pattern (0, 1, 18, 35, ...)."""
+    n = int(overlap)
+    if n <= 0:
+        return 0
+    return max(1, ((n - 1 + 8) // 17) * 17 + 1)
+
+
 def guard_prompt_text(text: str) -> Tuple[str, bool]:
-    low = (text or "").lower()
+    normalized, _ = normalize_h3_ref_tags(text or "")
+    low = normalized.lower()
     hit = any(tok in low for tok in HALLUCINATION_TRIGGERS)
-    cleaned = (text or "").strip()
+    cleaned = normalized.strip()
     if hit and "no animals" not in low:
         cleaned = f"{cleaned} (solo human subject only, empty floor, no animals)"
     return cleaned, hit
@@ -1501,6 +1543,8 @@ def build_wan2gp_task(
     use_32b_te: bool = False,
     act_env: str = "",
     sage2_available: bool = False,
+    first_block_cache_threshold: Optional[float] = None,
+    ref_compression: str = "off",
 ) -> Dict[str, Any]:
     cleaned_lock, _ = guard_prompt_text(scene_lock)
     cleaned_lock = re.sub(r"[\r\n]+", " ", cleaned_lock).strip()
@@ -1509,6 +1553,7 @@ def build_wan2gp_task(
         cleaned_env = re.sub(r"[\r\n]+", " ", cleaned_env).strip()
         if cleaned_env:
             cleaned_lock = f"{cleaned_lock}. {cleaned_env}".strip(". ").strip()
+    action_text, _ = normalize_h3_ref_tags(action_text)
     cleaned_soundscape = re.sub(r"[\r\n]+", " ", str(soundscape or "")).strip() or "Clean natural ambient sound matching the action."
     refs = [r for r in (image_refs or []) if r]
     has_image_start = bool(str(image_start or "").strip())
@@ -1516,7 +1561,7 @@ def build_wan2gp_task(
     raw_use_ref2va = bool(refs) and not has_image_end
     img_mode = int(image_mode or 0)
     is_still = img_mode > 0
-    nf = 1 if is_still else int(num_frames)
+    nf = 1 if is_still else align_h3_frames(int(num_frames), rounding="ceil")
     is_pw = (not is_still) and nf > 124
     num_windows = _calc_pw_window_count(nf) if is_pw else 1
 
@@ -1670,8 +1715,8 @@ def build_wan2gp_task(
             task["attention_sparsity"] = float(plan["attention_sparsity"])
 
     if is_pw:
-        task["sliding_window_size"] = 124
-        task["sliding_window_overlap"] = 18
+        task["sliding_window_size"] = align_h3_frames(124)
+        task["sliding_window_overlap"] = align_h3_overlap(18)
         task["sliding_window_discard_last_frames"] = 5
         task["multi_prompts_gen_type"] = "PW"
 
@@ -1695,6 +1740,52 @@ def build_wan2gp_task(
     elif audio_guide:
         task["audio_guide"] = audio_guide
         task["audio_prompt_type"] = "AS"
+
+    # Optional Wan2GP native First Block Cache: strictly non-distilled multi-step runs only.
+    if (not is_still) and first_block_cache_threshold is not None:
+        try:
+            fbc_thr = float(first_block_cache_threshold)
+        except (TypeError, ValueError):
+            fbc_thr = -1.0
+        has_distill_lora = any(
+            tok in str(lora).lower()
+            for lora in (task.get("activated_loras") or [])
+            for tok in ("hyperflow", "dwd", "turbo", "lightx2v", "dmad", "pika", "regenerate")
+        )
+        is_nondistilled = (
+            str(compute_mode or "free").strip().lower() == "pro"
+            and (not has_distill_lora)
+            and (
+                int(task.get("guidance_phases", 1)) >= 2
+                or int(task.get("num_inference_steps", 0)) >= 16
+            )
+            and (not bool(plan.get("lock_single_model", False)))
+        )
+        if is_nondistilled and fbc_thr in FIRST_BLOCK_CACHE_VALID_THRESHOLDS:
+            task["skip_steps_cache_type"] = "first_block"
+            task["skip_steps_multiplier"] = fbc_thr
+            task["skip_steps_start_step_perc"] = 20
+
+    # Optional Wan2GP native Ref2VA reference compression (CodecOPSD).
+    # Guard: verified on Colab T4 (sm_75, 15 GiB, 12.7 GB RAM) that WanGP v22.02 + mmgp 5.3.0 throws
+    # NotImplementedError in shared/attention_kit.py:1934 (lora_rows needs offload.linear_rows_supported)
+    # and the extra >510 MB CodecOPSD LoRA starves RAM pinning. Restrict to Pro sm_80+ (>=20 GiB).
+    rc_mode = str(ref_compression or "off").strip().lower()
+    vpt = str(task.get("video_prompt_type") or "")
+    has_compressible_ref = ("I" in vpt) or ("V" in vpt and "G" not in vpt and "2" not in vpt)
+    hw_d = hw if isinstance(hw, dict) else {}
+    hw_tier = str(hw_d.get("device_tier") or "")
+    hw_vram_gb = float(hw_d.get("vram_gb") or 0.0)
+    hw_sm_major = int(hw_d.get("sm_major") or (8 if hw_tier in {"l4_24g", "a100_40g", "a100_80g"} else 0))
+    rc_hw_ok = (
+        str(compute_mode or "free").strip().lower() == "pro"
+        and hw_sm_major >= 8
+        and hw_vram_gb >= 20.0
+    )
+    if (not is_still) and rc_hw_ok and rc_mode in {"on", "strong"} and has_compressible_ref:
+        custom = task.setdefault("custom_settings", {})
+        if isinstance(custom, dict):
+            custom["h3_reference_compression"] = rc_mode
     return task
 
 
@@ -3408,6 +3499,14 @@ def _run_remote_spec_impl(
             }
             for idx in range(n_expand)
         ]
+    env_fbc_raw = os.environ.get("H3_FBC_THRESHOLD", "").strip()
+    env_fbc_thr: Optional[float] = None
+    if env_fbc_raw:
+        try:
+            env_fbc_thr = float(env_fbc_raw)
+        except ValueError:
+            env_fbc_thr = None
+    env_ref_comp = os.environ.get("H3_REF_COMPRESSION", "off").strip().lower() or "off"
     batch_tasks_built: List[Dict[str, Any]] = []
     if raw_batch_tasks:
         for sub in raw_batch_tasks:
@@ -3435,6 +3534,8 @@ def _run_remote_spec_impl(
                 use_32b_te=bool(sub.get("use_32b_te", use_32b_te_opt)),
                 act_env=str(sub.get("act_env", spec.get("act_env", "")) or ""),
                 sage2_available=sage2_ok,
+                first_block_cache_threshold=sub.get("first_block_cache_threshold", spec.get("first_block_cache_threshold", env_fbc_thr)),
+                ref_compression=str(sub.get("ref_compression", spec.get("ref_compression", env_ref_comp)) or "off"),
             )
             batch_tasks_built.append(sub_task)
     task = (
@@ -3461,6 +3562,8 @@ def _run_remote_spec_impl(
             use_32b_te=use_32b_te_opt,
             act_env=str(spec.get("act_env", "") or ""),
             sage2_available=sage2_ok,
+            first_block_cache_threshold=spec.get("first_block_cache_threshold", env_fbc_thr),
+            ref_compression=str(spec.get("ref_compression", env_ref_comp) or "off"),
         )
     )
     task_file = spec_path.parent / "wgp_task.json"

@@ -2,6 +2,28 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.8.4] - 2026-12-22
+
+基于对 `ComfyUI-Banzhang-All` (`v2.2.6`) 与上游 `deepbeepmeep/Wan2GP` (`v22.02`, `mmgp 5.3.0`) 的一手源码核查与 Colab 真机闭环测试，**零 GPL 传染独立重写**落地：**中文参考标签自动纠偏**、**`17k+5` 帧栅格与音频切片精准对齐**、**Wan2GP 原生加速开关受控接入（`first_block_cache` / `h3_reference_compression`）**，并在真机实测中**提前抓到并堵死了 `CodecOPSD` 在 T4 上必崩的 `NotImplementedError`**。
+
+### Added & Fixed（白话体验 + 技术细节）
+- **🏷️ 中文参考标签自动纠偏，再也不怕“写了 `<图片1>` 模型没认出来” (`src/remote_worker.py`, `src/prompt_engine.py`)**：
+  - **大白话**：以前中文提示词里习惯写 `<图片1>`、`<图 02>`、`<视频1>`、`<音频2>` 甚至全角 `＜图片1＞`，但 MiniMax-H3 底层分词器只认英文标签，写中文会直接对不上号。现在体检器会自动提醒并一键修复，发往云端前也会兜底自动转成标准英文标签，彻底杜绝参考图/音视频失效。
+  - **技术细节**：在 `remote_worker.py` 新增 SSOT `normalize_h3_ref_tags(text) -> (str, int)`，覆盖半/全角尖括号 `<\s*(?:图片|图像|图|视频|音频)\s*0*(\d+)\s*>` → `<Picture N>` / `<Video N>` / `<Audio N>`（幂等）；`prompt_engine.py` 在 `lint_prompts()` 中新增 `W_CN_REF_TAG` 警告并在 `auto_fix_prompts()` 自动纠偏；`guard_prompt_text()` 与 `build_wan2gp_task()` 全分支执行归一化。
+- **🎞️ 帧数栅格与配乐切片严丝合缝 (`src/remote_worker.py`, `src/jm_pipeline.py`, `src/jm_aux_jobs.py`)**：
+  - **大白话**：MiniMax-H3 对视频帧数有固定“格子”（`17n+5`），以前本地按 `121 / 240 / 360` 帧规划并切配乐，但云端实际按 `124 / 243 / 362` 帧出画，长片多幕累积会有微妙的音画错位。现在发送给云端和本地切 BGM 全部统一按真实帧格算齐，同时保持旧任务存档格式兼容不报错。
+  - **技术细节**：新增 `align_h3_frames(n, rounding="ceil"|"floor"|"nearest")` 与 `align_h3_overlap(overlap)`（`17k+1`：`0, 1, 18, 35...`），与 `Wan2GP` `frame_scheduler.py` / `video_autoencoder.py` 完全对齐（`121→124`, `240→243`, `360→362`）。`build_wan2gp_task()` 非 `is_still` 场景自动对齐 `video_length` 与滑窗参数；`jm_pipeline.py` 的 `act_step_sec` / `slice_dur` 改用对齐后帧数；`jm_aux_jobs.py` 两处 `121` 修正为 `124`；保留 `DURATION_MAP`/`PACING_MODES` 原值确保旧单测契约无破损。
+- **🚀 接入 Wan2GP 原生加速开关 + T4 真机崩溃护栏 (`src/remote_worker.py`)**：
+  - **大白话**：为后续高阶加速预留了两个“默认关闭、稳字当头”的安全开关（暂不给小白界面塞多余按钮）：一个是 **A100 80G 18 步终稿专用**的步间缓存；另一个是 **参考图/视频静态区压缩（CodecOPSD）**。我们专门上 Colab 真机跑了对比，**当场抓出参考压缩在 T4 上会直接崩溃且抢占内存拖慢速度**，所以立刻加上了硬件闸门，T4 绝不会误触发。
+  - **技术细节**：
+    - `first_block_cache_threshold`（环境变量 `H3_FBC_THRESHOLD`）：仅允许 `Pro` 非蒸馏多步（无 `hyperflow`/`dwd`/`turbo`/`lightx2v`/`dmad`/`pika`/`regenerate` LoRA 且 `guidance_phases>=2` 或 `steps>=16`）与合法阈值 `(0.06, 0.08, 0.10, 0.12, 0.14)` 时写入 `skip_steps_cache_type="first_block"`。
+    - `ref_compression`（环境变量 `H3_REF_COMPRESSION`）：在 Colab `Tesla T4`（`15 GiB`, `12.7 GB RAM`, `WanGP v22.02`, `mmgp 5.3.0`）真机实测 `h3_reference_compression="on"` 触发 `NotImplementedError`（`shared/attention_kit.py:1934`: `lora_rows needs projections that mmgp computes by ranges of rows (offload.linear_rows_supported)`），且 `minimax_h3_ref2va_codecopsd_lora_bf16.safetensors` 额外占用 `>510 MB` RAM 导致 `transformer` 可 Pin 内存从 `3342 MB` 跌至 `513 MB`（静态测试图裁掉 `98%` token：`9/390` kept）。已收紧护栏为 **仅 `Pro` + `sm_major >= 8` + `vram_gb >= 20.0`** 且 `video_prompt_type` 含 `I` 或纯 `V`。
+- **🧪 真机闭环与全量回归 (`tests/test_h3_ideas_enhancements.py`)**：
+  - **实测结果**：Colab `Tesla T4` `off` 基线组传入 `121` 帧 + `<图片1>` → 实发 `video_length=124` + `<Picture 1>` → **实际产出 124 帧 MP4**（`832×480 @ 24fps = 5.167s`，去噪 `485s` / 总耗时 `832.06s` / 峰值显存 `3.11 GiB`）；`a100_80g` `first_block_cache` 契约校验通过；全量单测扩充至 **171 项全绿**。
+  - **明确暂缓项（避免负优化与入侵主链路）**：动态前缀 Mask（上游 `Wan2GP` `constants.py:L132-134` 明文 `H3_CONTROL_LATENT_CONTINUATION = False`）；`TAEH3` 预览（上游 `wgp.py:L9973-10021` 默认预览已是零 GPU/零显存纯 NumPy 线性 RGB 投影）。
+
+---
+
 ## [0.8.3] - 2026-12-20
 
 基于 Free T4 与 Pro L4 真实云端实测，合入 **Pro 专属注意力加速（`SparseGP v1.2.2` + `SageGP v1.0.6` 预编译 Wheel）**：**Pro `sol` 档注意力层由 `2.0×–2.4×` 升级至 `3.7×–4.7×`（`packed CUDA`）**、**Pro L4 / A100 40G 的 `quality`（720p 两阶段）自动启用无稀疏近似误差的 `sage2`（提速 `1.5×–1.7×`）**，同时 **Free T4 保持锁定 `sdpa` 避开实测崩溃与降速**，并新增多显卡 A/B 测速脚本。

@@ -6,9 +6,9 @@ import re
 from typing import Any, Dict, List, Sequence, Tuple
 
 try:
-    from .remote_worker import build_director_messages, parse_director_json
+    from .remote_worker import build_director_messages, normalize_h3_ref_tags, parse_director_json
 except (ImportError, ValueError):
-    from remote_worker import build_director_messages, parse_director_json
+    from remote_worker import build_director_messages, normalize_h3_ref_tags, parse_director_json
 
 FREEZE_PATTERNS: List[Tuple[str, str, str]] = [
     (r"定格(?:画面|收尾|不动)?", "顺势推进并保持自然律动", "诱发滑窗冻结/PPT 画面"),
@@ -162,6 +162,19 @@ def lint_prompts(
         raw = str(text or "").strip()
         if not raw:
             return
+        normalized_ref, cn_ref_cnt = normalize_h3_ref_tags(raw)
+        if cn_ref_cnt > 0:
+            issues.append(
+                {
+                    "severity": "warning",
+                    "code": "W_CN_REF_TAG",
+                    "location": location,
+                    "act_index": act_index,
+                    "matched": f"{cn_ref_cnt} 个中文参考标签",
+                    "suggestion": normalized_ref,
+                    "message": f"{location} 含 {cn_ref_cnt} 个中文参考标签（如 <图片1>/<视频1>/<音频1>）：H3 分词器仅识别 <Picture N>/<Video N>/<Audio N>，可自动修复。",
+                }
+            )
         for pat, repl, reason in FREEZE_PATTERNS:
             m = re.search(pat, raw, re.IGNORECASE)
             if m:
@@ -303,7 +316,7 @@ def auto_fix_prompts(
 ) -> Dict[str, Any]:
     """Deterministically scrub freeze and anti-gravity triggers from scene_lock and acts."""
     def _clean(text: str) -> str:
-        out = str(text or "").strip()
+        out, _ = normalize_h3_ref_tags(str(text or "").strip())
         for pat, repl, _ in FREEZE_PATTERNS:
             out = re.sub(pat, repl, out, flags=re.IGNORECASE)
         for pat, repl, _ in ANTIGRAVITY_PATTERNS:
