@@ -31,7 +31,10 @@ try {
     }
 
     New-Item -ItemType Directory -Path (Join-Path $StageDir "config") -Force | Out-Null
-    Copy-Item (Join-Path $ScriptDir "config\config.json") -Destination (Join-Path $StageDir "config\config.json") -Force
+    $ExampleCfg = Join-Path $ScriptDir "config\config.example.json"
+    if (Test-Path $ExampleCfg) {
+        Copy-Item $ExampleCfg -Destination (Join-Path $StageDir "config\config.example.json") -Force
+    }
 
     New-Item -ItemType Directory -Path (Join-Path $StageDir "src") -Force | Out-Null
     Copy-Item (Join-Path $ScriptDir "src\*") -Destination (Join-Path $StageDir "src") -Recurse -Force

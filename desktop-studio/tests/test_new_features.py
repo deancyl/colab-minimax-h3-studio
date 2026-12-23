@@ -1736,7 +1736,7 @@ class NewFeaturesTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 probe_file = Path(td) / "probe_humanize.js"
                 probe_file.write_text(probe_js, encoding="utf-8")
-                proc = subprocess.run([node_bin, str(probe_file)], capture_output=True, check=True)
+                proc = subprocess.run([node_bin, str(probe_file)], capture_output=True, check=True, timeout=60)
                 out = json.loads(proc.stdout.decode("utf-8"))
                 self.assertIn("正在下载云端模型权重", out["dl"])
                 self.assertNotIn("搬进显卡", out["dl"])
@@ -1863,7 +1863,7 @@ class NewFeaturesTests(unittest.TestCase):
 
         node_bin = shutil.which("node")
         if node_bin:
-            subprocess.run([node_bin, "--check", str(SRC_DIR / "static" / "app.js")], check=True)
+            subprocess.run([node_bin, "--check", str(SRC_DIR / "static" / "app.js")], check=True, timeout=60)
             s_idx = js_txt.index("function getBeatTimeTags(")
             e_idx = js_txt.index("function renderBeatTimelineForAct(")
             beat_snippet = js_txt[s_idx:e_idx]
@@ -1878,7 +1878,7 @@ class NewFeaturesTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 pf = Path(td) / "probe_beats.js"
                 pf.write_text(probe_js, encoding="utf-8")
-                proc = subprocess.run([node_bin, str(pf)], capture_output=True, check=True)
+                proc = subprocess.run([node_bin, str(pf)], capture_output=True, check=True, timeout=60)
                 out = json.loads(proc.stdout.decode("utf-8"))
                 self.assertEqual(out["parsed4"], ["起手", "推进", "特写", "定格"])
                 self.assertEqual(out["sparse4"], ["起手", "", "特写", ""])

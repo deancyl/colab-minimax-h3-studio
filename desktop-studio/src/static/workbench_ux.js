@@ -225,7 +225,18 @@
   }
 
   async function apiJsonSafe(url, opts) {
-    const res = await fetch(url, opts || {});
+    const { timeoutMs = 120000, signal: userSignal, ...fetchOpts } = opts || {};
+    const controller = !userSignal && typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    let res;
+    try {
+      res = await fetch(url, {
+        ...fetchOpts,
+        signal: userSignal || (controller ? controller.signal : undefined),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || data.error || `HTTP ${res.status}`);

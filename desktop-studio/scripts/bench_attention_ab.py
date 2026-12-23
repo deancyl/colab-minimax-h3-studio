@@ -472,7 +472,7 @@ def _sample_peak_vram_mib(stop_evt: threading.Event, holder: Dict[str, float]) -
 def _ensure_wan2gp(wan2gp_dir: Path, matrix: Dict[str, Any], skip_install: bool) -> None:
     if not wan2gp_dir.exists():
         print(f"[setup] Cloning Wan2GP -> {wan2gp_dir}")
-        subprocess.check_call(["git", "clone", "--depth", "1", WAN2GP_REPO_URL, str(wan2gp_dir)])
+        subprocess.check_call(["git", "clone", "--depth", "1", WAN2GP_REPO_URL, str(wan2gp_dir)], timeout=180)
     if not skip_install:
         need = False
         for mod in ("optimum", "gguf", "comfy_kitchen", "git", "av"):
@@ -481,7 +481,7 @@ def _ensure_wan2gp(wan2gp_dir: Path, matrix: Dict[str, Any], skip_install: bool)
                 break
         if need:
             print("[setup] Installing Wan2GP core dependencies...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES])
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES], timeout=600)
 
     cfg = {
         "attention_mode": "sdpa",

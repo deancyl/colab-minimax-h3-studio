@@ -47,6 +47,7 @@ def _probe_stream_durations(mp4_path: Path, ffprobe_bin: str) -> Tuple[float, fl
         capture_output=True,
         text=True,
         creationflags=video_media.CREATE_NO_WINDOW,
+        timeout=60,
     )
     payload = json.loads(res.stdout or "{}")
     v_dur = 0.0
@@ -79,6 +80,7 @@ def _extract_gray_frames(mp4_path: Path, ffmpeg_bin: str, width: int, height: in
         check=True,
         capture_output=True,
         creationflags=video_media.CREATE_NO_WINDOW,
+        timeout=60,
     )
     raw = res.stdout
     frame_size = width * height
@@ -128,7 +130,7 @@ def _build_clip_with_duplicate_first_frame(
             "-shortest",
             str(dst_mp4),
         ]
-        subprocess.run(cmd, check=True, capture_output=True, creationflags=video_media.CREATE_NO_WINDOW)
+        subprocess.run(cmd, check=True, capture_output=True, creationflags=video_media.CREATE_NO_WINDOW, timeout=60)
         return dst_mp4
 
     last_png = tmp_dir / f"{dst_mp4.stem}_dup_first.png"
@@ -149,6 +151,7 @@ def _build_clip_with_duplicate_first_frame(
         check=True,
         capture_output=True,
         creationflags=video_media.CREATE_NO_WINDOW,
+        timeout=60,
     )
     one_frame_dur = 1.0 / float(fps)
     rest_dur = 1.0 - one_frame_dur
@@ -188,7 +191,7 @@ def _build_clip_with_duplicate_first_frame(
         "-shortest",
         str(dst_mp4),
     ]
-    subprocess.run(cmd, check=True, capture_output=True, creationflags=video_media.CREATE_NO_WINDOW)
+    subprocess.run(cmd, check=True, capture_output=True, creationflags=video_media.CREATE_NO_WINDOW, timeout=60)
     return dst_mp4
 
 

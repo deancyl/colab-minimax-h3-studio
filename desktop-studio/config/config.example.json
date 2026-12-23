@@ -12,5 +12,8 @@
   "drive_cache_enabled": true,
   "drive_cache_account": "auto",
   "drive_cache_preferred": "auto",
-  "drive_check_updates": true
+  "drive_check_updates": true,
+  "http_proxy": "",
+  "colab_backend": "bridge",
+  "colab_mcp_quota_project": ""
 }

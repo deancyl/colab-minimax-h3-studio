@@ -267,7 +267,10 @@ class H3IdeasEnhancementsTests(unittest.TestCase):
         self.assertNotIn("custom_settings", t_t4_pro)
 
     def test_jm_aux_jobs_default_frames_aligned(self):
-        aux_src = (SRC_DIR / "jm_aux_jobs.py").read_text(encoding="utf-8")
+        aux_src = "\n".join(
+            (SRC_DIR / fn).read_text(encoding="utf-8")
+            for fn in ("jm_aux_jobs.py", "jm_prewarm.py", "jm_director.py")
+        )
         self.assertNotIn('"frames_per_act": 121 if beats_per_act == 1 else 360', aux_src)
         self.assertIn('"frames_per_act": 124 if beats_per_act == 1 else 360', aux_src)
 

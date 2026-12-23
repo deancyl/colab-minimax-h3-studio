@@ -2,6 +2,37 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.8.5] - 2026-12-24
+
+一次面向“长期稳跑、不漏停计费、不泄漏本机配置、不卡死”的**全量只读自查复核与 P0→P1→P2 修复**：**堵死官方 MCP 全部释放时静默漏停的隐患**、**补齐云端与本地全部无超时命令**、**外发便携包与 Git 隔离本机配置**、**新增安全清理浏览器缓存脚本（实测释放 426 MB 且不动登录态）**，并完成 **`src/core/` 收口与巨型模块最小风险拆分**。
+
+### Fixed, Security & Changed（白话体验 + 技术细节）
+- **🛡️ 防止“以为全停了、其实云端还在扣费” (`src/core/bridge_adapter.py`)**：
+  - **大白话**：以前在官方 MCP 模式下点“释放账号全部运行时”，如果查询远端机器列表失败，程序会悄悄吞掉错误并返回“释放成功”，可能导致没记在本地缓存里的机器继续扣费。现在只要查列表失败就会如实报错或回退到另一套通道继续释放，绝不报假平安。
+  - **技术细节**：修复 `stop_runtime(stop_all_for_account=True)` 中吞掉 `client.list_runtimes()` 异常的问题：若为 `_is_mcp_fallback_error()` 命中的 `ColabMCPError`（如权限/API 未启用），直接外抛触发 CLI 回退；其他异常保留至 `list_err` 并在清理已知会话后显式抛出 `BridgeAdapterError(..., code="MCP_STOP_ALL_INCOMPLETE")`。
+- **🔒 外发包与 Git 彻底隔离本机配置 (`config/config.example.json`, `.gitignore`, `export-portable.ps1`)**：
+  - **大白话**：以前导出的便携包和 Git 仓库会直接把 `config/config.json` 带走，以后如果你在本地填了代理地址或项目 ID，就容易不小心打包发给别人。现在改成只分发干净的模板 `config.example.json`，并补全了 `.env` / 密钥文件的忽略规则。
+  - **技术细节**：`.gitignore` 新增 `config/*`、`!config/config.example.json`、`.env`、`.env.*`、`*.key`、`*.pem`、`credentials.json`、`secrets/`；双仓执行 `git rm --cached config/config.json`（保留本地运行配置不删盘）；新增包含全部默认字段（`port: 18775`、`heartbeat_interval_sec: 150`、`drive_cache_*`、`colab_backend` 等）的 `config/config.example.json`；`export-portable.ps1` 改打 `config.example.json`。
+- **⏱️ 杜绝云端与本地命令永久卡死，并让错误看得见 (`src/remote_worker.py`, `scripts/bench_attention_ab.py`, `src/static/app.js`, `src/static/workbench_ux.js`)**：
+  - **大白话**：以前云端装依赖、拉代码或等视频进程收尾如果遇上网络抖动，可能一直傻等不退出；网页请求也没超时上限；导演模型把权重上传到网盘如果失败了也没提醒。现在全部加上了合理的超时熔断，卡住会自动止损并说清楚原因。
+  - **技术细节**：
+    - `remote_worker.py` 补齐 8 处超时：`git clone` `180s`、`pip install CORE_PACKAGES` `600s`、`spandrel` `180s`、`transformers`/`llama-cpp-python`（CUDA/CPU）`300s`、`proc.wait(timeout=60)` 超时后 `terminate → wait(10) → kill → wait(5)` 并写入 `code="WGP_WAIT_TIMEOUT"`（`exit 124`）。
+    - `remote_worker.py` 4 处 `subprocess.run(..., text=True)` 统一改为二进制捕获 + `_decode_bytes()`（`utf-8 → gbk → cp936 → latin1 → replace`）降级解码。
+    - 修复视觉导演 Drive 上传 `except Exception: pass`，改为记录 `drive_upload_errors` 并原子回写 `result_payload`。
+    - `bench_attention_ab.py`（2 处）与测试套件（10 处）补齐 `timeout`；前端 `apiJson` / `apiJsonSafe` 新增 `AbortController` 默认 `120s` 超时守卫。
+- **🧹 新增一键安全清理浏览器缓存脚本 (`scripts/clean_edge_cache.ps1`)**：
+  - **大白话**：客户端内置的独立 Edge 浏览器用久了会攒下几百 MB 的扩展包和缓存（实测 **426 MB**）。新脚本默认只做“演练检查不真删”，加 `-Apply` 后只清理可再生缓存，**绝不碰你的登录态和已经生成的视频**。
+  - **技术细节**：前置校验无 `msedge.exe` 占用本工具独立 `data/edge-profile`；白名单清理 `component_crx_cache`、`ProvenanceData`、`Default\Cache`、`Edge Entity Extraction`、`BrowserMetrics`、`GPUPersistentCache`、`Default\{GPU,DawnWebGPU,DawnGraphite}Cache`；仅校验存在性确认保留 `Local State`、`Login Data`、`Web Data`、`Sessions*`、`Sync Data`、`Preferences`。
+- **🧱 `src/core/` 收口与巨型模块最小风险拆分**：
+  - **大白话**：把核心通信层规整到 `src/core/`，并把几个两三千行的“巨无霸文件”拆小，后续改 Bug 和升级更稳、更不容易互相牵连；云端 `remote_worker.py` 刻意保持单文件上传不变，零破坏原有出片流程。
+  - **技术细节**：
+    - `bridge_adapter.py` 与 `bridge_worker_cli.py` 迁入 `src/core/`，原路径保留 `sys.modules` 兼容垫片（完整兼容既有 `mock.patch("bridge_adapter.subprocess.run")` 与属性赋值单测）。
+    - `src/jm_aux_jobs.py`（`2,097L → 22L`）拆分为 `src/jm_prewarm.py`（`457L`）与 `src/jm_director.py`（`1,765L`），清理 `jm_*.py` 与 `job_manager.py` 拆分遗留未使用顶层导入（并补回回归中发现被 `except Exception: pass` 掩盖的 `jm_pro_runtime.py` `datetime, timezone`）。
+    - `src/static/app.js` 抽出 `src/static/storyboard_grid.js`（`87L`），保持 `/static/app.js?v=40` 与现有 DOM 契约不变。
+    - `tests/test_gui_app.py`（`3,637L → 1,167L`）拆分为 `test_drive_resumable.py`（`1,405L`）与 `test_pro_adaptive.py`（`1,210L`）；新增 `tests/test_self_audit_p0.py`（6 项静态与行为守卫），全量回归扩充至 **177 项全绿**。
+
+---
+
 ## [0.8.4] - 2026-12-22
 
 基于对 `ComfyUI-Banzhang-All` (`v2.2.6`) 与上游 `deepbeepmeep/Wan2GP` (`v22.02`, `mmgp 5.3.0`) 的一手源码核查与 Colab 真机闭环测试，**零 GPL 传染独立重写**落地：**中文参考标签自动纠偏**、**`17k+5` 帧栅格与音频切片精准对齐**、**Wan2GP 原生加速开关受控接入（`first_block_cache` / `h3_reference_compression`）**，并在真机实测中**提前抓到并堵死了 `CodecOPSD` 在 T4 上必崩的 `NotImplementedError`**。

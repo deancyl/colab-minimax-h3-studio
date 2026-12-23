@@ -1,5 +1,24 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-24 · v0.8.5 只读自查复核全量修复（P0 安全与超时 / P1 核心收口与缓存清理 / P2 拆分与卫生）
+
+### 变更摘要
+1. **P0 安全、防漏停计费与子进程超时加固**：
+   - 收紧 `.gitignore`（忽略 `config/*`、`.env`、`.env.*`、`*.key`、`*.pem`、`credentials.json`、`secrets/`，保留 `!config/config.example.json`），解除 `config/config.json` Git 跟踪并新增真实默认字段脱敏模板 `config/config.example.json`；同步修改 `export-portable.ps1` 改打 `config.example.json`，防止便携包带出本机配置。
+   - 修复 `src/core/bridge_adapter.py` 官方 MCP 路径 `stop_runtime(stop_all_for_account=True)` 静默吞掉 `list_runtimes()` 异常的问题：可回退 `ColabMCPError` 自动回退 CLI 释放，其他异常显式抛出 `MCP_STOP_ALL_INCOMPLETE`，杜绝假阳性 `ok: True` 导致漏停计费实例。
+   - 为 `src/remote_worker.py` 全部 8 处无超时 `subprocess` / `proc.wait()` 补齐超时（`git clone` `180s`、`pip CORE_PACKAGES` `600s`、`spandrel` `180s`、`llama-cpp`/`transformers` `300s`、`proc.wait(timeout=60)` 超时后 `terminate → kill` 并写 `WGP_WAIT_TIMEOUT`），4 处 `text=True` 统一改为二进制 + `_decode_bytes()` 降级解码；修复 Drive 缓存上传异常静默吞没（记录 `drive_upload_errors`）；同步补齐 `scripts/bench_attention_ab.py`（2 处）及测试脚本（10 处）子进程超时。
+   - 新增 `tests/test_self_audit_p0.py`（6 项静态与行为守卫，TDD 红灯 → 绿灯）。
+2. **P1 `src/core/` 收口与安全缓存清理**：
+   - 将 `bridge_adapter.py` 与 `bridge_worker_cli.py` 迁入 `src/core/`，原路径保留 `sys.modules` 兼容垫片，兼顾既有测试与 `export-portable.ps1` 自闭环打包。
+   - 新增 `scripts/clean_edge_cache.ps1`（默认 Dry-Run，Edge 运行检测，白名单清理可再生缓存、绝不动登录态与 `data/jobs/`）；本机实测 `-Apply` 安全释放 `426.43 MB`（187 个文件）。
+3. **P2 最小风险拆分与代码卫生**：
+   - 清理 `src/jm_*.py` 与 `src/job_manager.py` 拆分遗留未使用顶层导入（补回 `jm_pro_runtime.py` 被 `except Exception: pass` 掩盖的 `datetime, timezone`）。
+   - 为前端 `app.js:apiJson` 与 `workbench_ux.js:apiJsonSafe` 增加 `AbortController` 默认 `120s` 超时守卫。
+   - 拆分 `src/jm_aux_jobs.py`（2,097L → 22L）为 `src/jm_prewarm.py` + `src/jm_director.py`；从 `src/static/app.js` 抽出 `src/static/storyboard_grid.js`；拆分 `tests/test_gui_app.py`（3,637L → 1,167L）为 `test_drive_resumable.py` + `test_pro_adaptive.py`；保持 `src/remote_worker.py` 单文件远端上传契约不变。
+   - 验证：`py_compile` + `node --check` 全过，单元测试 **`177/177 OK`**，便携包冒烟核验不含 `config/config.json`。
+
+---
+
 ## 2026-12-22 · 借鉴 `ComfyUI-Banzhang-All` 高价值思路独立落地与 Colab 真机闭环
 
 ### 变更摘要

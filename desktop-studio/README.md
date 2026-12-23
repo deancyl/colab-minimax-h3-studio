@@ -1,6 +1,6 @@
 # Colab MiniMax-H3 Studio (`colab-minimax-h3-gui`)
 
-[![Release](https://img.shields.io/badge/release-v0.8.4-blue.svg)](https://github.com/deancyl/colab-minimax-h3-gui/releases/tag/v0.8.4)
+[![Release](https://img.shields.io/badge/release-v0.8.5-blue.svg)](https://github.com/deancyl/colab-minimax-h3-gui/releases/tag/v0.8.5)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 

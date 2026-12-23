@@ -181,7 +181,10 @@ class TestTrackAFixes(unittest.TestCase):
         self.assertEqual(parsed["scene_lock"], "cathedral")
         self.assertEqual(parsed["acts"], ["walk"])
 
-        aux_src = Path("src/jm_aux_jobs.py").read_text(encoding="utf-8")
+        aux_src = "\n".join(
+            Path(f"src/{fn}").read_text(encoding="utf-8")
+            for fn in ("jm_aux_jobs.py", "jm_prewarm.py", "jm_director.py")
+        )
         self.assertIn("awaiting_storyboard", aux_src)
         self.assertIn('"issues": [str(x or "").strip() for x in (lint_issues or [])]', aux_src)
         self.assertIn("连接 Free CPU 运行时", aux_src)

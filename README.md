@@ -1,6 +1,6 @@
 # Colab MiniMax-H3 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.8.4-blue.svg)](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.8.4)
+[![Release](https://img.shields.io/badge/release-v0.8.5-blue.svg)](https://github.com/deancyl/colab-minimax-h3-studio/releases/tag/v0.8.5)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Google Colab T4/L4/A100](https://img.shields.io/badge/Colab-Free%20T4%20%7C%20Pro%20L4%2FA100-F9AB00.svg)](notebooks/)

@@ -11,13 +11,9 @@ import re
 import shutil
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-
-from PIL import Image
 
 try:
     from .bridge_adapter import BridgeAdapterError

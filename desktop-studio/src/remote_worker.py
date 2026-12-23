@@ -624,6 +624,19 @@ def resolve_hardware_profile(
     }
 
 
+def _decode_bytes(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk", "cp936", "latin1"):
+        try:
+            return bytes(raw).decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return bytes(raw).decode("utf-8", errors="replace")
+
+
 def detect_runtime_hardware() -> Dict[str, Any]:
     has_tpu = bool(os.environ.get("COLAB_TPU_ADDR") or os.environ.get("TPU_NAME") or Path("/dev/accel0").exists())
     ram_gb = 12.0
@@ -643,11 +656,11 @@ def detect_runtime_hardware() -> Dict[str, Any]:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
             capture_output=True,
-            text=True,
             timeout=10,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+        stdout_s = _decode_bytes(res.stdout)
+        if res.returncode == 0 and stdout_s.strip():
+            parts = [p.strip() for p in stdout_s.strip().splitlines()[0].split(",")]
             gpu_name = parts[0]
             if len(parts) >= 2:
                 vram_mb = int(float(parts[1]))
@@ -1946,7 +1959,10 @@ def _ensure_pro_attn_wheels(
 def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optional[Dict[str, Any]] = None) -> None:
     if not WAN2GP_DIR.exists():
         _atomic_write_json(status_path, {"stage": "installing", "pid": os.getpid(), "step_pct": 3.0, "message": "正在克隆 Wan2GP 引擎...", "elapsed_sec": round(time.time() - t0, 1)})
-        subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/deepbeepmeep/Wan2GP.git", str(WAN2GP_DIR)])
+        subprocess.check_call(
+            ["git", "clone", "--depth", "1", "https://github.com/deepbeepmeep/Wan2GP.git", str(WAN2GP_DIR)],
+            timeout=180,
+        )
 
     need_pip = False
     for mod in ("optimum", "gguf", "comfy_kitchen", "git", "av"):
@@ -1957,7 +1973,7 @@ def _ensure_wan2gp(hw: Dict[str, Any], status_path: Path, t0: float, plan: Optio
             break
     if need_pip:
         _atomic_write_json(status_path, {"stage": "installing", "pid": os.getpid(), "step_pct": 6.0, "message": "正在安装云端推理依赖...", "elapsed_sec": round(time.time() - t0, 1)})
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *CORE_PACKAGES], timeout=600)
 
     if isinstance(plan, dict):
         _write_wgp_config(hw, plan)
@@ -3147,6 +3163,7 @@ def _build_spandrel_2x_upscaler(status_path: Path, t0: float):
             [sys.executable, "-m", "pip", "install", "-q", "spandrel"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=180,
         )
 
     import numpy as np
@@ -3766,7 +3783,26 @@ def _run_remote_spec_impl(
                 clean = buf.strip()
                 lf.write(clean + "\n")
                 tail_lines.append(clean)
-            rc = proc.wait()
+            try:
+                rc = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                _atomic_write_json(
+                    status_path,
+                    {
+                        "stage": "failed",
+                        "code": "WGP_WAIT_TIMEOUT",
+                        "error": "Wan2GP 子进程在输出结束后超时未退出（>60s），已强制终止",
+                        "hardware": hw,
+                        "elapsed_sec": round(time.time() - t0, 1),
+                    },
+                )
+                raise SystemExit(124)
         finally:
             stop_heartbeat.set()
             th.join(timeout=2)
@@ -4605,6 +4641,7 @@ def _run_vision_transformers_4bit(
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing_pkgs],
             check=True,
+            timeout=300,
         )
 
     import torch  # type: ignore
@@ -4956,20 +4993,20 @@ def run_vision_director_suggest(
                         "import llama_cpp; print(int(bool(getattr(llama_cpp, 'llama_supports_gpu_offload', lambda: False)())))",
                     ],
                     capture_output=True,
-                    text=True,
                     timeout=30,
                 )
-                pr_lines = [ln.strip() for ln in (pr.stdout or "").splitlines() if ln.strip()]
+                pr_lines = [ln.strip() for ln in _decode_bytes(pr.stdout).splitlines() if ln.strip()]
                 probe_ok = (pr.returncode == 0 and bool(pr_lines) and pr_lines[-1] == "1")
             if not probe_ok:
                 cuda_major = 0
                 with contextlib.suppress(Exception):
-                    ldc_out = subprocess.run(
-                        ["bash", "-lc", "ldconfig -p 2>/dev/null | grep -E 'libcudart|libcublas'"],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    ).stdout
+                    ldc_out = _decode_bytes(
+                        subprocess.run(
+                            ["bash", "-lc", "ldconfig -p 2>/dev/null | grep -E 'libcudart|libcublas'"],
+                            capture_output=True,
+                            timeout=10,
+                        ).stdout
+                    )
                     if "libcudart.so.13" in ldc_out:
                         cuda_major = 13
                     elif "libcudart.so.12" in ldc_out:
@@ -4986,12 +5023,13 @@ def run_vision_director_suggest(
                                 cuda_major = 12
                 if cuda_major == 0:
                     with contextlib.suppress(Exception):
-                        smi_out = subprocess.run(
-                            ["nvidia-smi"],
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
-                        ).stdout
+                        smi_out = _decode_bytes(
+                            subprocess.run(
+                                ["nvidia-smi"],
+                                capture_output=True,
+                                timeout=10,
+                            ).stdout
+                        )
                         m_cv = re.search(r"CUDA Version:\s*(\d+)\.", smi_out or "")
                         if m_cv:
                             cuda_major = int(m_cv.group(1))
@@ -5012,6 +5050,7 @@ def run_vision_director_suggest(
                         "llama-cpp-python",
                     ],
                     check=True,
+                    timeout=300,
                 )
             import llama_cpp as _lcpp  # type: ignore
             from llama_cpp import Llama  # type: ignore
@@ -5039,6 +5078,7 @@ def run_vision_director_suggest(
                         "llama-cpp-python",
                     ],
                     check=True,
+                    timeout=300,
                 )
                 from llama_cpp import Llama  # type: ignore
                 from llama_cpp import llama_chat_format as _lcpp_chat_fmt  # type: ignore
@@ -5213,6 +5253,7 @@ def run_vision_director_suggest(
         if upload_queue and drive_helper is not None and director_folder_id:
             _write_st("running", 90.0, "☁️ 剧本已生成，正在回写视觉模型至 5TB 网盘缓存...")
             uploaded_count = 0
+            drive_upload_errors: List[str] = []
             for drv_fname, dst, existing_id in upload_queue:
                 if dst.is_file():
                     try:
@@ -5220,13 +5261,15 @@ def run_vision_director_suggest(
                             dst, drv_fname, parent_id=director_folder_id, existing_file_id=existing_id
                         )
                         uploaded_count += 1
-                    except Exception:
-                        pass
+                    except Exception as up_exc:
+                        drive_upload_errors.append(f"{drv_fname}: {up_exc}")
             if uploaded_count > 0:
                 result_payload["drive_uploaded"] = True
                 result_payload["drive_cache_path"] = f"director_gguf/{drive_model_name}"
-                if output_path is not None:
-                    _atomic_write_json(output_path, result_payload)
+            if drive_upload_errors:
+                result_payload["drive_upload_errors"] = drive_upload_errors
+            if (uploaded_count > 0 or drive_upload_errors) and output_path is not None:
+                _atomic_write_json(output_path, result_payload)
 
         _write_st(
             "done",
@@ -5305,6 +5348,7 @@ def run_director_suggest(
                     "llama-cpp-python",
                 ],
                 check=True,
+                timeout=300,
             )
             from llama_cpp import Llama  # type: ignore
 

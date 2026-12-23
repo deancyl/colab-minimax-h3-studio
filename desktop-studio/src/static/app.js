@@ -315,7 +315,19 @@ function $(id) {
 }
 
 async function apiJson(url, options = {}) {
-  const res = await fetch(url, { cache: "no-store", ...options });
+  const { timeoutMs = 120000, signal: userSignal, ...fetchOpts } = options || {};
+  const controller = !userSignal && typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let res;
+  try {
+    res = await fetch(url, {
+      cache: "no-store",
+      ...fetchOpts,
+      signal: userSignal || (controller ? controller.signal : undefined),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   let data = null;
   try {
     data = await res.json();
@@ -4346,90 +4358,6 @@ function renderLivePreviewCarousel(frames, updatedAt) {
     lpHint.textContent = frames.length > 1
       ? `最近预览更新：${updatedAt || "刚刚"}（已拆分为 ${frames.length} 张独立高清帧，支持轮播与点选切换）`
       : `最近预览更新：${updatedAt || "刚刚"}（去噪中间帧，仅供构图/人物实时确认）`;
-  }
-}
-
-function renderStoryboardGrid(jobId, keyframes) {
-  const grid = $("storyboardGrid");
-  if (!grid) return;
-  const sig = keyframes.map((k) => `${k.index}:${k.url}:${k.seed || ""}`).join("|");
-  if (grid.getAttribute("data-sig") === sig) return;
-  grid.setAttribute("data-sig", sig);
-  grid.replaceChildren();
-  for (const kf of keyframes) {
-    const card = document.createElement("div");
-    card.className = "storyboard-kf-card";
-
-    const title = document.createElement("div");
-    title.className = "storyboard-kf-title";
-    title.textContent = `#${kf.index + 1} ${kf.label || ""}`;
-
-    const img = document.createElement("img");
-    img.src = kf.url;
-    img.alt = title.textContent;
-
-    const ta = document.createElement("textarea");
-    ta.className = "storyboard-kf-prompt";
-    ta.value = kf.prompt || "";
-
-    const actions = document.createElement("div");
-    actions.className = "storyboard-kf-actions";
-
-    const btnRegen = document.createElement("button");
-    btnRegen.type = "button";
-    btnRegen.className = "btn xs";
-    btnRegen.textContent = "🔄 重抽此帧";
-    btnRegen.addEventListener("click", async () => {
-      btnRegen.disabled = true;
-      try {
-        const res = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/storyboard/${kf.index}/regenerate`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ prompt: ta.value.trim() }),
-        });
-        renderActiveJob(res.job);
-      } catch (err) {
-        showFormError(`重抽分镜帧失败: ${err.message}`);
-      } finally {
-        btnRegen.disabled = false;
-      }
-    });
-
-    const fileInp = document.createElement("input");
-    fileInp.type = "file";
-    fileInp.accept = "image/*";
-    fileInp.hidden = true;
-    fileInp.addEventListener("change", async () => {
-      const f = fileInp.files && fileInp.files[0];
-      if (!f) return;
-      const fd = new FormData();
-      fd.append("image", f);
-      try {
-        const res = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/storyboard/${kf.index}/upload`, {
-          method: "POST",
-          body: fd,
-        });
-        renderActiveJob(res.job);
-      } catch (err) {
-        showFormError(`替换分镜图片失败: ${err.message}`);
-      }
-    });
-
-    const btnUpload = document.createElement("button");
-    btnUpload.type = "button";
-    btnUpload.className = "btn xs";
-    btnUpload.textContent = "📤 替换图片";
-    btnUpload.addEventListener("click", () => fileInp.click());
-
-    actions.appendChild(btnRegen);
-    actions.appendChild(btnUpload);
-    actions.appendChild(fileInp);
-
-    card.appendChild(title);
-    card.appendChild(img);
-    card.appendChild(ta);
-    card.appendChild(actions);
-    grid.appendChild(card);
   }
 }
 

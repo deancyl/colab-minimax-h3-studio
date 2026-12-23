@@ -430,7 +430,7 @@ class StoryboardAndPreviewTests(unittest.TestCase):
                     os.close(w_fd)
                     self.stdout = os.fdopen(r_fd, "rb")
                     self._wdir = wdir
-                def wait(self) -> int:
+                def wait(self, timeout=None) -> int:
                     for i in range(5):
                         (self._wdir / f"gen_{i:02d}.png").write_bytes(_make_png_bytes((20 + i * 40, 80, 160)))
                     with contextlib.suppress(Exception):

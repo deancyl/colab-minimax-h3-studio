@@ -1,0 +1,16 @@
+﻿.venv/
+__pycache__/
+*.pyc
+logs/
+dist/
+data/
+config/*
+!config/config.example.json
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+secrets/
+*.lnk
+.DS_Store
