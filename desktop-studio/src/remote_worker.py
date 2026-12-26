@@ -672,7 +672,63 @@ def detect_runtime_hardware() -> Dict[str, Any]:
 
 
 FIRST_BLOCK_CACHE_VALID_THRESHOLDS: Tuple[float, ...] = (0.06, 0.08, 0.10, 0.12, 0.14)
+SKIP_STEPS_CACHE_TYPES: Tuple[str, ...] = ("first_block", "mag", "tea", "spectrum")
 H3_REF_COMPRESSION_MODES: Tuple[str, ...] = ("off", "on", "strong")
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val) if val not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_bool(val: Any, default: Optional[bool] = False) -> Optional[bool]:
+    """Safely coerce JSON/form/env boolean values without treating 'false' as True."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    if s in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+def _detect_wan2gp_capabilities(wan2gp_dir: Optional[Path] = None) -> Dict[str, bool]:
+    """Inspect cloned Wan2GP source/presets to verify optional SOTA feature support."""
+    root = Path(wan2gp_dir) if wan2gp_dir is not None else WAN2GP_DIR
+    caps: Dict[str, bool] = {
+        "first_block_cache": False,
+        "mag_cache": False,
+        "tea_cache": False,
+        "spectrum_cache": False,
+        "dwd": False,
+        "lightvae": False,
+        "pdd_2step": False,
+    }
+    try:
+        wgp_py = root / "wgp.py"
+        if wgp_py.is_file():
+            with open(wgp_py, "r", encoding="utf-8-sig", errors="replace") as fh:
+                src = fh.read(512 * 1024).lower()
+            caps["first_block_cache"] = "first_block_cache" in src or '"first_block"' in src
+            caps["mag_cache"] = "mag_cache" in src or '"mag"' in src
+            caps["tea_cache"] = "tea_cache" in src or '"tea"' in src
+            caps["spectrum_cache"] = "spectrum_cache" in src or '"spectrum"' in src
+        defaults_dir = root / "defaults"
+        if defaults_dir.is_dir():
+            names = " ".join(p.name.lower() for p in defaults_dir.iterdir() if p.is_file())
+            caps["dwd"] = "dwd" in names
+            caps["lightvae"] = "lightvae" in names
+            caps["pdd_2step"] = ("2step" in names and "pdd" in names) or "pdd_2" in names
+    except Exception:
+        pass
+    return caps
 
 _CN_PIC_TAG_RE = re.compile(r"[<＜]\s*(?:图片|图像|图)\s*0*(\d+)\s*[>＞]")
 _CN_VID_TAG_RE = re.compile(r"[<＜]\s*视频\s*0*(\d+)\s*[>＞]")
@@ -734,6 +790,7 @@ def resolve_runtime_plan(
     use_32b_te: bool = False,
     lock_single_model: Optional[bool] = None,
     sage2_available: bool = False,
+    sparsegp_t4_available: bool = False,
 ) -> Dict[str, Any]:
     """Jointly resolve optimal Wan2GP model, VAE, attention & mmgp profile for the actual GPU tier.
 
@@ -765,7 +822,7 @@ def resolve_runtime_plan(
             triton_ok = importlib.util.find_spec("triton") is not None
         else:
             triton_ok = bool(triton_available)
-        sm_major = int(hw_d.get("sm_major") or 8)
+        sm_major = _safe_int(hw_d.get("sm_major"), 8) or 8
         can_sol = triton_ok and sm_major >= 8
         ram_gb = float(hw_d.get("ram_gb") or 53.0)
         locked_l4 = True if is_director_cut else (bool(lock_single_model) if lock_single_model is not None else False)
@@ -972,11 +1029,24 @@ def resolve_runtime_plan(
             if (is_audition and isinstance(tgt_cfg, dict) and tgt_cfg.get("config"))
             else str(preset_cfg["config"])
         )
+        if triton_available is None:
+            triton_t4_ok = importlib.util.find_spec("triton") is not None
+        else:
+            triton_t4_ok = bool(triton_available)
+        sm_major_t4 = _safe_int(hw_d.get("sm_major"), 7) or 7
+        t4_can_sol = (
+            bool(sparsegp_t4_available)
+            and tier == "t4_16g"
+            and sm_major_t4 >= 7
+            and triton_t4_ok
+        )
         t4_summary = (
             "Free T4 导演正反打档（FL2VA-14B 6步 + 切机位轻量首帧锚定 · 单模型锁死不切 Ref2VA）"
             if is_director_cut
             else str(hw_d.get("strategy_desc") or preset_cfg.get("free_t4_label") or preset_cfg["label"])
         )
+        if t4_can_sol:
+            t4_summary += " · SparseGP T4 sm_75 (Sol)"
         return {
             "a100_optimized": False,
             "device_tier": tier,
@@ -993,8 +1063,8 @@ def resolve_runtime_plan(
             "transformer_quantization": "int8",
             "text_encoder_quantization": "int8",
             "attention_mode": str(hw_d.get("attention", "sdpa")),
-            "attention_override": "",
-            "attention_sparsity": None,
+            "attention_override": "sol" if t4_can_sol else "",
+            "attention_sparsity": (1.4 if p_key == "speed" else 1.2) if t4_can_sol else None,
             "spatial_upsampling": "",
             "post_upscale_2x": bool(preset_cfg.get("post_upscale_2x", False)),
             "activated_loras": [],
@@ -1015,7 +1085,7 @@ def resolve_runtime_plan(
         triton_ok = importlib.util.find_spec("triton") is not None
     else:
         triton_ok = bool(triton_available)
-    sm_major = int(hw_d.get("sm_major") or 8)
+    sm_major = _safe_int(hw_d.get("sm_major"), 8) or 8
     can_sol = triton_ok and sm_major >= 8
     tgt_key = str(target_preset_key or p_key).strip()
     card_tag = "A100 80GB+" if is_80g else "A100 40GB"
@@ -1556,7 +1626,10 @@ def build_wan2gp_task(
     use_32b_te: bool = False,
     act_env: str = "",
     sage2_available: bool = False,
+    sparsegp_t4_available: bool = False,
     first_block_cache_threshold: Optional[float] = None,
+    skip_steps_cache_type: str = "first_block",
+    wan2gp_caps: Optional[Dict[str, bool]] = None,
     ref_compression: str = "off",
 ) -> Dict[str, Any]:
     cleaned_lock, _ = guard_prompt_text(scene_lock)
@@ -1589,6 +1662,7 @@ def build_wan2gp_task(
         use_32b_te=use_32b_te,
         lock_single_model=lock_single_model,
         sage2_available=sage2_available,
+        sparsegp_t4_available=sparsegp_t4_available,
     )
     locked_single = (
         bool(plan.get("lock_single_model", False))
@@ -1754,8 +1828,10 @@ def build_wan2gp_task(
         task["audio_guide"] = audio_guide
         task["audio_prompt_type"] = "AS"
 
-    # Optional Wan2GP native First Block Cache: strictly non-distilled multi-step runs only.
+    # Optional Wan2GP native step-skipping cache: strictly non-distilled multi-step Pro runs only.
+    # Forbids 4-8 step HyperFlow/distilled runs and validates upstream Wan2GP capability when provided.
     if (not is_still) and first_block_cache_threshold is not None:
+        cache_type = str(skip_steps_cache_type or "first_block").strip().lower()
         try:
             fbc_thr = float(first_block_cache_threshold)
         except (TypeError, ValueError):
@@ -1774,8 +1850,21 @@ def build_wan2gp_task(
             )
             and (not bool(plan.get("lock_single_model", False)))
         )
-        if is_nondistilled and fbc_thr in FIRST_BLOCK_CACHE_VALID_THRESHOLDS:
-            task["skip_steps_cache_type"] = "first_block"
+        caps_ok = (
+            True
+            if not isinstance(wan2gp_caps, dict)
+            else bool(wan2gp_caps.get(f"{cache_type}_cache", False))
+        )
+        thr_ok = (
+            math.isfinite(fbc_thr)
+            and (
+                (fbc_thr in FIRST_BLOCK_CACHE_VALID_THRESHOLDS)
+                if cache_type == "first_block"
+                else (0.0 < fbc_thr <= 0.5)
+            )
+        )
+        if is_nondistilled and cache_type in SKIP_STEPS_CACHE_TYPES and caps_ok and thr_ok:
+            task["skip_steps_cache_type"] = cache_type
             task["skip_steps_multiplier"] = fbc_thr
             task["skip_steps_start_step_perc"] = 20
 
@@ -1788,14 +1877,20 @@ def build_wan2gp_task(
     has_compressible_ref = ("I" in vpt) or ("V" in vpt and "G" not in vpt and "2" not in vpt)
     hw_d = hw if isinstance(hw, dict) else {}
     hw_tier = str(hw_d.get("device_tier") or "")
-    hw_vram_gb = float(hw_d.get("vram_gb") or 0.0)
-    hw_sm_major = int(hw_d.get("sm_major") or (8 if hw_tier in {"l4_24g", "a100_40g", "a100_80g"} else 0))
+    try:
+        hw_vram_gb = float(hw_d.get("vram_gb") or 0.0)
+    except (TypeError, ValueError):
+        hw_vram_gb = 0.0
+    try:
+        hw_sm_major = int(hw_d.get("sm_major") or (8 if hw_tier in {"l4_24g", "a100_40g", "a100_80g"} else 0))
+    except (TypeError, ValueError):
+        hw_sm_major = 0
     rc_hw_ok = (
         str(compute_mode or "free").strip().lower() == "pro"
         and hw_sm_major >= 8
         and hw_vram_gb >= 20.0
     )
-    if (not is_still) and rc_hw_ok and rc_mode in {"on", "strong"} and has_compressible_ref:
+    if (not is_still) and rc_hw_ok and rc_mode in H3_REF_COMPRESSION_MODES and rc_mode != "off" and has_compressible_ref:
         custom = task.setdefault("custom_settings", {})
         if isinstance(custom, dict):
             custom["h3_reference_compression"] = rc_mode
@@ -1953,6 +2048,140 @@ def _ensure_pro_attn_wheels(
         notes.append(f"sagegp=skip({sys.platform},torch={torch_ver},cuda={cuda_ver})")
 
     res["notes"] = ", ".join(notes)
+    return res
+
+
+def _probe_sparsegp_t4_numeric(sm_major: int = 7) -> Tuple[bool, str]:
+    """Run a ~1s FP16 numerical sanity check for SparseGP sol3_attention on Turing sm_75."""
+    if int(sm_major or 0) < 7:
+        return False, f"unsupported_sm({sm_major})"
+    try:
+        import torch  # type: ignore
+        import torch.nn.functional as F  # type: ignore
+
+        try:
+            import sparsegp as sp_mod  # type: ignore
+        except ImportError:
+            import spas_sage_attn as sp_mod  # type: ignore
+
+        sol3_fn = getattr(sp_mod, "sol3_attention", None)
+        if not callable(sol3_fn):
+            return False, "missing_sol3_attention"
+        if not torch.cuda.is_available():
+            return False, "cuda_unavailable"
+        with torch.inference_mode():
+            torch.manual_seed(0)
+            q = torch.randn(1, 1024, 8, 128, device="cuda", dtype=torch.float16)
+            k = torch.randn(1, 1024, 8, 128, device="cuda", dtype=torch.float16)
+            v = torch.randn(1, 1024, 8, 128, device="cuda", dtype=torch.float16)
+            ref = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            ).transpose(1, 2)
+            out = sol3_fn(q, k, v)
+            torch.cuda.synchronize()
+            if not bool(torch.isfinite(out).all().item()):
+                return False, "non_finite_output"
+            cos = float(F.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0).item())
+            if cos <= 0.985:
+                return False, f"low_cosine({cos:.4f})"
+            return True, f"probe_ok(cos={cos:.4f})"
+    except Exception as exc:
+        return False, f"probe_err({type(exc).__name__})"
+
+
+def _ensure_t4_sparsegp_wheel(
+    hw: Dict[str, Any],
+    compute_mode: str,
+    status_path: Path,
+    t0: float,
+) -> Dict[str, Any]:
+    """Safely install & probe SparseGP v1.2.2 (sm_75) on Free T4 with silent SDPA fallback.
+
+    Default OFF on Free T4 (sm_75) based on Colab T4 benchmark (2026-12-27,
+    Tesla T4 15GiB, PyTorch 2.14.1+cu130, Triton 3.8.0, B=1 H=8 D=128 FP16):
+    - N=1024..16384 gaussian (tau=1.9/2.5/3.5): speedup 0.060x..0.071x, cos 0.626..0.710
+    - N=1024..16384 structured_local (tau=1.9/2.5/3.5): speedup 0.087x..0.195x (5.1x-11.5x slower),
+      cos=1.0, peak VRAM +56%~+195% vs SDPA.
+    Set env H3_ENABLE_T4_SPARSEGP=1 to opt in experimentally (probe + SDPA fallback still enforced).
+    """
+    hw_d = hw if isinstance(hw, dict) else {}
+    tier = str(hw_d.get("device_tier") or "")
+    mode_clean = str(compute_mode or "free").strip().lower()
+    try:
+        sm_major = int(hw_d.get("sm_major") or (7 if tier == "t4_16g" else 0))
+    except (TypeError, ValueError):
+        sm_major = 0
+    res: Dict[str, Any] = {
+        "sparsegp_ready": False,
+        "probe_ok": False,
+        "attention_override": "",
+        "reason": "",
+        "notes": "",
+    }
+    if mode_clean == "pro" or tier != "t4_16g" or sm_major < 7:
+        res["reason"] = f"skipped(mode={mode_clean},tier={tier},sm={sm_major})"
+        res["notes"] = res["reason"]
+        return res
+    if not _coerce_bool(os.environ.get("H3_ENABLE_T4_SPARSEGP"), default=False):
+        res["reason"] = "disabled_by_default(t4_sm75_bench_slower_than_sdpa)"
+        res["notes"] = res["reason"]
+        return res
+    if not str(sys.platform or "").lower().startswith("linux"):
+        res["reason"] = f"fallback_sdpa(platform={sys.platform})"
+        res["notes"] = res["reason"]
+        print(f"[SparseGP T4 sm_75] 回退 sdpa: {res['reason']}", flush=True)
+        return res
+    if importlib.util.find_spec("triton") is None:
+        res["reason"] = "fallback_sdpa(no_triton)"
+        res["notes"] = res["reason"]
+        print(f"[SparseGP T4 sm_75] 回退 sdpa: {res['reason']}", flush=True)
+        return res
+
+    has_pkg = (
+        importlib.util.find_spec("sparsegp") is not None
+        or importlib.util.find_spec("spas_sage_attn") is not None
+    )
+    if not has_pkg:
+        try:
+            _atomic_write_json(
+                status_path,
+                {
+                    "stage": "installing",
+                    "pid": os.getpid(),
+                    "step_pct": 7.5,
+                    "message": "⚡ 正在尝试安装 SparseGP v1.2.2（T4 sm_75 可选加速，失败自动回退 sdpa）...",
+                    "elapsed_sec": round(time.time() - t0, 1),
+                },
+            )
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-deps", PRO_SPARSEGP_WHEEL_URL],
+                capture_output=True,
+                timeout=90,
+            )
+            if proc.returncode != 0:
+                res["reason"] = f"fallback_sdpa(pip_rc={proc.returncode})"
+                res["notes"] = res["reason"]
+                print(f"[SparseGP T4 sm_75] 回退 sdpa: {res['reason']}", flush=True)
+                return res
+            has_pkg = True
+        except Exception as exc:
+            res["reason"] = f"fallback_sdpa(pip_err={type(exc).__name__})"
+            res["notes"] = res["reason"]
+            print(f"[SparseGP T4 sm_75] 回退 sdpa: {res['reason']}", flush=True)
+            return res
+
+    res["sparsegp_ready"] = has_pkg
+    probe_ok, probe_reason = _probe_sparsegp_t4_numeric(sm_major)
+    res["probe_ok"] = probe_ok
+    if probe_ok:
+        res["attention_override"] = "sol"
+        res["reason"] = f"enabled({probe_reason})"
+        res["notes"] = f"sparsegp_t4={probe_reason}"
+        print(f"[SparseGP T4 sm_75] 已启用 Sol 稀疏注意力: {probe_reason}", flush=True)
+    else:
+        res["reason"] = f"fallback_sdpa({probe_reason})"
+        res["notes"] = res["reason"]
+        print(f"[SparseGP T4 sm_75] 回退 sdpa: {probe_reason}", flush=True)
     return res
 
 
@@ -3469,11 +3698,14 @@ def _run_remote_spec_impl(
     image_end_val = str(spec.get("image_end", "") or "").strip()
     is_audition = bool(spec.get("is_audition", False))
     target_preset_key = str(spec.get("target_preset_key") or "")
-    lock_single_opt = spec.get("lock_single_model")
-    use_32b_te_opt = bool(spec.get("use_32b_te", False))
+    lock_single_opt = _coerce_bool(spec.get("lock_single_model"), default=None)
+    use_32b_te_opt = bool(_coerce_bool(spec.get("use_32b_te"), default=False))
     _ensure_wan2gp(hw, status_path, t0)
+    wan2gp_caps = _detect_wan2gp_capabilities(WAN2GP_DIR)
     pro_accel = _ensure_pro_attn_wheels(hw, compute_mode, status_path, t0)
+    t4_sparse_accel = _ensure_t4_sparsegp_wheel(hw, compute_mode, status_path, t0)
     sage2_ok = bool(pro_accel.get("sage2_probe_ok", False))
+    sparsegp_t4_ok = bool(t4_sparse_accel.get("probe_ok", False))
     plan = resolve_runtime_plan(
         hw,
         preset_key,
@@ -3484,6 +3716,7 @@ def _run_remote_spec_impl(
         use_32b_te=use_32b_te_opt,
         lock_single_model=lock_single_opt,
         sage2_available=sage2_ok,
+        sparsegp_t4_available=sparsegp_t4_ok,
     )
     _write_wgp_config(hw, plan)
     work_dir = spec_path.parent / "wgp_out"
@@ -3524,6 +3757,7 @@ def _run_remote_spec_impl(
         except ValueError:
             env_fbc_thr = None
     env_ref_comp = os.environ.get("H3_REF_COMPRESSION", "off").strip().lower() or "off"
+    env_cache_type = os.environ.get("H3_SKIP_STEPS_CACHE_TYPE", "first_block").strip().lower() or "first_block"
     batch_tasks_built: List[Dict[str, Any]] = []
     if raw_batch_tasks:
         for sub in raw_batch_tasks:
@@ -3547,11 +3781,14 @@ def _run_remote_spec_impl(
                 target_preset_key=target_preset_key,
                 image_mode=int(sub.get("image_mode", image_mode_val) or 0),
                 batch_size=int(sub.get("batch_size", 1) or 1),
-                lock_single_model=sub.get("lock_single_model", lock_single_opt),
-                use_32b_te=bool(sub.get("use_32b_te", use_32b_te_opt)),
+                lock_single_model=_coerce_bool(sub.get("lock_single_model", lock_single_opt), default=None),
+                use_32b_te=bool(_coerce_bool(sub.get("use_32b_te", use_32b_te_opt), default=False)),
                 act_env=str(sub.get("act_env", spec.get("act_env", "")) or ""),
                 sage2_available=sage2_ok,
+                sparsegp_t4_available=sparsegp_t4_ok,
                 first_block_cache_threshold=sub.get("first_block_cache_threshold", spec.get("first_block_cache_threshold", env_fbc_thr)),
+                skip_steps_cache_type=str(sub.get("skip_steps_cache_type", spec.get("skip_steps_cache_type", env_cache_type)) or "first_block"),
+                wan2gp_caps=wan2gp_caps,
                 ref_compression=str(sub.get("ref_compression", spec.get("ref_compression", env_ref_comp)) or "off"),
             )
             batch_tasks_built.append(sub_task)
@@ -3579,7 +3816,10 @@ def _run_remote_spec_impl(
             use_32b_te=use_32b_te_opt,
             act_env=str(spec.get("act_env", "") or ""),
             sage2_available=sage2_ok,
+            sparsegp_t4_available=sparsegp_t4_ok,
             first_block_cache_threshold=spec.get("first_block_cache_threshold", env_fbc_thr),
+            skip_steps_cache_type=str(spec.get("skip_steps_cache_type", env_cache_type) or "first_block"),
+            wan2gp_caps=wan2gp_caps,
             ref_compression=str(spec.get("ref_compression", env_ref_comp) or "off"),
         )
     )
@@ -3592,6 +3832,8 @@ def _run_remote_spec_impl(
     init_msg = f"已就绪 {hw.get('gpu_name')} · {plan.get('strategy_summary') or '准备加载模型'}..."
     if pro_accel.get("sparsegp_ready") or pro_accel.get("sagegp_ready"):
         init_msg += f"（⚡ {pro_accel.get('notes')}）"
+    elif sparsegp_t4_ok:
+        init_msg += f"（⚡ SparseGP T4 sm_75: {t4_sparse_accel.get('notes')}）"
     if drive_auth and bool(drive_auth.get("allow_ckpt_cache", True)):
         try:
             _atomic_write_json(

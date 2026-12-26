@@ -1,5 +1,25 @@
 # Colab MiniMax-H3 Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-27 · v0.8.6 前后端单一真相源 (SSOT)、WebUI P0-P2 全量修复与 Free T4 SparseGP 实测收口
+
+### 变更摘要
+1. **后端配置契约单一真相源 (`src/main.py`, `src/job_manager.py`, `src/jm_pipeline.py`)**：
+   - 重构 `_build_gpu_preset_matrix()` 直接复用 `remote_worker.resolve_runtime_plan()` 输出 4 桶（`free_t4`/`pro_l4`/`pro_a100_40g`/`pro_a100_80g`）真实步数、阶段数、`steps2`、`upscale_mode`（Free T4 `post_2x` vs Pro `native_x2_vae`）、`*_label`/`*_desc` 与 `est_min_per_5s`；顶层新增 `gpu_tier_routing`（修正 `G4` 与 `A100:high_mem` 归入 `pro_a100_80g`）。
+   - 统一默认值分裂：`lint`/`autofix`/`byo-pack`/`vision-suggest` 的 `pacing_mode` 统一默认为 `narrative`；`jm_pipeline.py` 的 `use_storyboard` fallback 统一为 `False`。
+   - 新增 4 个可选高级推理参数透传（默认 `None` 向后兼容）：`first_block_cache_threshold`、`h3_reference_compression`（映射 `spec["ref_compression"]`）、`use_32b_te`、`lock_single_model`。
+   - 新增 `tests/test_config_contract_ssot.py`（4/4 OK）。
+2. **WebUI 易用性 P0/P1/P2 全量修复 (`src/static/*`)**：
+   - 消费 `/api/presets` 的 `gpu_preset_matrix` 与 `gpu_tier_routing` 作为 SSOT（保留同步兜底），修复 `G4`/`A100+high_mem` 路由及步数/原生 X2 VAE 文案漂移。
+   - **6 项 P0 清零**：`#btnSingleBeatExpand` 改展开内联 `#aiDirectorDrawer`（消除幽灵导演 Tab）；参考图全链路统一 `getSelectedRefFilesSSOT()`（修复 `#btnSkipAudition` 状态漂移）；`submitRemixJob()` 复用 `compatMode`/`compute_mode`/`gpu`（`hybrid` 强锁 `T4`）；`#btnFinalUpgradeHq` 校验 `quality_480p` 支持性并 Toast 引导；解耦 `#simpleAutoFinishCheck` 与 `persistent` 死磕挂机（新增 `#simpleWaitPolicySelect`）；窄屏保留 `#btnAddAccount` 并在空态内置绑号按钮。
+   - **P1/P2**：场景卡联动高亮、节奏卡不强改时长、无 Pro 账号点终稿卡展开引导、历史记录拆分「查看」与「载入配置」、极简模式保留 `#simpleEtaHint`/`#etaBadge`、全局 `#h3ToastHost`、移除隐藏 `#readinessBar` 2.5s 轮询并修 `hybrid` 账号过滤、`storyboard_grid.js` 局部增量更新+换图 loading、4 帧轮播悬停暂停/大图弹窗/`onerror`、AI 分镜 JSON 导入改 `<dialog><textarea>`、CSS 合并去重与 `1440px` 3 栏阈值微调。
+   - 新增 `tests/test_webui_p0_p1.py`（9/9 OK），修复 `tests/test_new_features.py` 版本号硬编码断言（改为正则 `r'/static/app\.js\?v=\d+'`）。
+3. **远端执行器 SOTA 安全升级与 T4 `sm_75` 长序列闭环实测 (`src/remote_worker.py`)**：
+   - 新增 `_detect_wan2gp_capabilities()`、`_safe_int()` / `_coerce_bool()`（修复字符串 `"false"` 误判 `True` 及异常 `sm_major` 报错）并加固 `use_32b_te`、`ref_compression`、`skip_steps_cache_type` 门禁。
+   - 在 Colab Free `Tesla T4`（`14913 MiB`, `sm_75`, PyTorch `2.14.1+cu130`, Triton `3.8.0`）对 `sparsegp==1.2.2` (`sol3_attention`) 与 `SDPA` 完成 `N=1024..16384`、`gaussian`/`structured_local`、`tau=1.9/2.5/3.5` 共 **24 组**闭环实测：全部 `0.060×–0.195×`（比 `SDPA` 慢 **5.1×–16.5×**）且峰值显存多占 **+56%～+195%**。据此将 Free T4 `SparseGP` 默认设为**关闭**（`disabled_by_default(t4_sm75_bench_slower_than_sdpa)`），仅保留 `H3_ENABLE_T4_SPARSEGP=1` 实验开关与探活回退保护。
+   - 新增 `tests/test_sota_worker_upgrades.py`（7/7 OK）；全量回归 **197/197 通过**，临时只读 `/api/health` 与 `/api/presets` 探针 `200 OK`，Colab 测试实例已停机归零。
+
+---
+
 ## 2026-12-24 · v0.8.5 只读自查复核全量修复（P0 安全与超时 / P1 核心收口与缓存清理 / P2 拆分与卫生）
 
 ### 变更摘要

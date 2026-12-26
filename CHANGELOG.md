@@ -2,6 +2,42 @@
 
 All notable changes to **Colab MiniMax-H3 Studio** will be documented in this file.
 
+## [0.8.6] - 2026-12-27
+
+一次围绕“**界面说真话、选项不打架、新手好上手、T4 不踩负优化**”的全链路闭环升级：**打通前后端单一真相源（`/api/presets` SSOT）消除步数/路由/文案漂移**、**清零 WebUI 6 项 P0 易用性隐患与核心 P1/P2 交互痛点**、**透传 4 项高级推理参数并加固类型护栏**，同时通过 **Colab Free T4 (`sm_75`) 24 组长序列真机实测**果断将 `SparseGP` 在 T4 上默认关闭，避免反向减速。
+
+### Fixed, Changed & Verified（白话体验 + 技术细节）
+- **🎯 界面显示的档位、步数与算力路由终于“所见即所行” (`src/main.py`, `src/job_manager.py`, `src/jm_pipeline.py`, `src/static/app.js`)**：
+  - **大白话**：以前前端界面里写死了一套显卡档位表，和后台/云端真正跑的步数、推荐项、超分方式对不上号（比如 `A100 80G` 写 6 步实际跑 4 步，`Pro` 明明走原生高清却还写“2×超分”，`G4` 和 `A100 高内存` 也分错了档）。现在界面直接从后台实时读取同一份真数据，再也不怕改了一边忘了另一边。
+  - **技术细节**：重构 `src/main.py` `_build_gpu_preset_matrix()`，直接复用 `remote_worker.resolve_runtime_plan()` 输出 `free_t4` / `pro_l4` / `pro_a100_40g` / `pro_a100_80g` 4 个桶（修复原 `description` 键恒空问题，正确输出各 GPU 专用 `*_label`、`*_desc`、`steps`、`guidance_phases`、`steps2`、`upscale_mode`：Free T4 为 `post_2x`、Pro 为 `native_x2_vae`）；顶层新增 `gpu_tier_routing`（`G4` 与 `A100:high_mem` 正确映射 `pro_a100_80g`）；前端 `app.js` 消费 `/api/presets` 为 SSOT（保留同步更新的 fallback 兜底）。
+- **🧭 统一默认行为 & 打通 4 项高级推理参数 (`src/main.py`, `src/job_manager.py`, `src/jm_pipeline.py`)**：
+  - **大白话**：以前不同接口的默认剪辑节奏和分镜开关不统一（有的默认叙事、有的默认快剪；有的默认开分镜、有的默认关），直调接口和点网页表现不一致。现在全部统一了默认值，还把几个原本藏在云端环境变量里的高级开关打通到后台接口（默认自动，老用法完全兼容）。
+  - **技术细节**：`lint`/`autofix`/`byo-pack`/`vision-suggest` 的 `pacing_mode` 统一默认为 `"narrative"`；`jm_pipeline.py` 的 `use_storyboard` fallback 从 `True` 统一为 `False`；`/api/jobs` → `create_and_start_job()` → `_attach_optional_inference_opts()` 按需透传 `first_block_cache_threshold`、`h3_reference_compression`（映射为 `spec["ref_compression"]`）、`use_32b_te`、`lock_single_model`（省略或空串/`"auto"` 均为 `None`）。
+- **🛠️ 清零 WebUI 6 项 P0 隐患 (`src/static/index.html`, `app.js`, `workbench_ux.js`, `styles.css`)**：
+  - **大白话**：
+    1. 点“交给 AI 导演扩写”不会再跳进已经隐藏的旧标签页了，现在统一打开内联抽屉；
+    2. 上传/删减多张参考图时，“跳过定妆”按钮不会再误禁用或误报错；
+    3. “视频换主角（Remix）”在混合模式下严格锁定免费 T4，绝不会误扣 Pro 额度；
+    4. 免费 T4 点成片区的“升高清 960p 重拍”不再默默失效，会弹提示引导切换 Pro；
+    5. 极简模式下把“全自动出片”和“6 小时死磕挂机”拆开了，你可以直接看到并切换等待策略；
+    6. 手机/窄屏下也能直接看到“+ 绑定账号”，空账号时不再陷入死胡同。
+  - **技术细节**：`#btnSingleBeatExpand` 改走 `H3WorkbenchUx.openAiDrawer` / `startCpuDirector`；全链路统一 `getSelectedRefFilesSSOT()`（清除残留 `refImageInput.files[0]`）；`submitRemixJob()` 复用 `submitJob()` 的 `compatMode`/`compute_mode`/`gpu` 边界逻辑；`#btnFinalUpgradeHq` 校验 `quality_480p` 选项存在性并调用 `showH3Toast()`；解耦 `#simpleAutoFinishCheck` 与 `persistent` 并新增 `#simpleWaitPolicySelect`（与 `#waitPolicySelect` 双向同步）；窄屏 CSS 保留 `#btnAddAccount` 可见并在 `#accountList` 空态渲染直达绑号按钮。
+- **✨ 核心 P1/P2 交互打磨 (`src/static/*`)**：
+  - **大白话**：场景卡点击后会跟着手动参数联动高亮，节奏卡不再偷偷冲掉你选好的时长；历史记录把“查看详情”和“载入配置”拆开，防止误点覆盖正在写的剧本；极简模式重新显示精简耗时/费用提示；新增右上角全局 Toast 提醒；分镜格子改图时不再冲掉其他格子没保存的文字；4 帧预览支持悬停暂停、点击看大图；导入 AI 分镜 JSON 改成多行弹窗。
+  - **技术细节**：新增 `syncTopScenarioCards()`、`#simpleEtaHint`、`#h3ToastHost`、`#byoJsonDialog`、`#previewLightboxDialog`；清理隐藏 `#readinessBar` 的 2.5s 无效轮询并修复 `hybrid` 账号过滤；`storyboard_grid.js` 改按 `data-kf-index` 局部增量更新+换图禁用/loading；合并重复 `styles.css` 规则，专业 3 栏阈值微调至 `1440px`、`.account-list` `max-height: 160px`。
+- **📊 远端 SOTA 能力探测、护栏加固与 Free T4 `SparseGP v1.2.2` 长序列闭环实测 (`src/remote_worker.py`)**：
+  - **大白话**：本来打算把 `SparseGP v1.2.2` 下放给免费 T4 提速，但我们没有盲目猜，直接上 Colab 免费 T4 真机把从 `1024` 到 `16384` 的长短序列、白噪声和模拟视频局部相关分布测了个遍——结果 **24 组测试全军覆没，最理想情况也比原生 `SDPA` 慢 5 倍多、还多占 68% 显存**。所以我们果断在 T4 上默认关闭它（省下每次白装包的等待时间），同时留了个实验环境变量给后续测试用，并给 A100 18 步终稿与 32B 文本编码器加上了严格的能力检测与安全护栏。
+  - **技术细节**：
+    - 在 Colab `Tesla T4`（`14913 MiB`, `sm_75`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, FP16 `B=1, H=8, D=128`）实测 `sparsegp==1.2.2` `sol3_attention` vs `SDPA`（5 次中位数）：
+      - `gaussian`（`N=1024..16384`, `tau=1.9/2.5/3.5`）：加速比 **`0.060×–0.071×`**（慢 14×–16.5×），`cos_sim 0.6259–0.7095`；
+      - `structured_local`（`N=1024..16384`, `tau=1.9/2.5/3.5`）：加速比 **`0.087×–0.195×`**（慢 5.1×–11.5×），`cos_sim=1.0000`，峰值显存多占 **`+56%～+195%`**。
+    - `_ensure_t4_sparsegp_wheel()` 默认返回 `disabled_by_default(t4_sm75_bench_slower_than_sdpa)`，仅在显式设置 `H3_ENABLE_T4_SPARSEGP=1` 时启用（仍强制探活与 `sdpa` 回退）。
+    - 新增 `_detect_wan2gp_capabilities()`（已在最新 Wan2GP HEAD `339dd1d` / `2026-12-26` 实机核验：`first_block_cache`/`mag_cache`/`tea_cache`/`spectrum_cache`/`dwd`/`pdd_2step` 为 `True`、`lightvae=False`）、`_safe_int()` 与 `_coerce_bool()`（修复字符串 `"false"` 误判 `True` 及异常 `sm_major` 抛 `ValueError`），严禁对 4–8 步 HyperFlow 或 `lock_single_model=True` 开启跳步缓存。
+- **🧪 回归与实测基线**：
+  - 新增 `test_config_contract_ssot.py` (4)、`test_webui_p0_p1.py` (9)、`test_sota_worker_upgrades.py` (7)，修复 `test_new_features.py` 版本号硬编码断言（改正则匹配 `?v=\d+`）；本地全量单测 **`197/197 OK`**，`py_compile` + `node --check` 全过，临时只读 `/api/health` 与 `/api/presets` 探针 `200 OK`。
+
+---
+
 ## [0.8.5] - 2026-12-24
 
 一次面向“长期稳跑、不漏停计费、不泄漏本机配置、不卡死”的**全量只读自查复核与 P0→P1→P2 修复**：**堵死官方 MCP 全部释放时静默漏停的隐患**、**补齐云端与本地全部无超时命令**、**外发便携包与 Git 隔离本机配置**、**新增安全清理浏览器缓存脚本（实测释放 426 MB 且不动登录态）**，并完成 **`src/core/` 收口与巨型模块最小风险拆分**。

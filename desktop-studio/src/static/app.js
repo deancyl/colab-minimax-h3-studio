@@ -123,7 +123,7 @@ const GPU_PRESET_MATRIX = {
       key: "speed",
       title: "极速验证",
       badge: "480p · 4步",
-      meta: "832×480 · Euler · CFG 1 · 单模型锁定 · ~5–6m/5s",
+      meta: "832×480 · 4步 · 单模型锁定 · ~5–6m/5s",
       label: "极速验证（480p · 4步 · Euler · CFG 1）",
       defaultSelected: false,
     },
@@ -131,16 +131,16 @@ const GPU_PRESET_MATRIX = {
       key: "balanced",
       title: "均衡稳拍",
       badge: "推荐 · 480p 6步",
-      meta: "832×480 · Euler · CFG 1 · 单模型锁定 · ~8–10m/5s",
+      meta: "832×480 · 6步 · 单模型锁定 · ~8–10m/5s",
       label: "均衡稳拍（480p · 6步 · Euler · CFG 1）",
       defaultSelected: true,
     },
     {
-      key: "director_cut",
-      title: "导演正反打",
-      badge: "双机位 · 480p 6步",
-      meta: "832×480 · Euler · CFG 1 · 单模型锁定 · 正反打切镜 · ~9–11m/5s",
-      label: "导演正反打（480p · 6步 · 双机位切镜）",
+      key: "quality_480p",
+      title: "高清快出",
+      badge: "480p→960p · 8步",
+      meta: "832×480 + 2×超分 · 8步 · 单模型锁定 · ~11–14m/5s",
+      label: "高清快出（480p 8步 + 2×超分至960p）",
       defaultSelected: false,
     },
   ],
@@ -149,23 +149,23 @@ const GPU_PRESET_MATRIX = {
       key: "speed",
       title: "L4 极速草稿",
       badge: "480p · 4步",
-      meta: "832×480 · 14B HyperFlow · Euler · CFG 1 · ~2–3m/5s",
+      meta: "832×480 · 14B HyperFlow · 4步 · ~2–3m/5s",
       label: "L4 极速草稿（480p · 4步 · Euler）",
       defaultSelected: false,
     },
     {
       key: "quality_480p",
       title: "L4 高清快出",
-      badge: "推荐 · 480p→960p",
-      meta: "832×480 2×超分 · 8步 · Euler · CFG 1 · ~4–5m/5s",
-      label: "L4 高清快出（480p 8步 + 2×超分至960p）",
+      badge: "推荐 · 原生 X2 VAE",
+      meta: "832×480 原生 X2 VAE→960p · 8步 · ~4–5m/5s",
+      label: "L4 高清快出（480p 8步 + 原生 X2 VAE 至 960p）",
       defaultSelected: true,
     },
     {
       key: "quality",
       title: "L4 原生 720p",
       badge: "720p · 6+3步",
-      meta: "1280×720 · 14B · Euler · CFG 1 · ~7–9m/5s",
+      meta: "1280×720 · 14B · 6+3步 · ~7–9m/5s",
       label: "L4 原生 720p（1280×720 · 6+3步 · CFG 1）",
       defaultSelected: false,
     },
@@ -175,61 +175,140 @@ const GPU_PRESET_MATRIX = {
       key: "balanced",
       title: "A100 40G 均衡稳拍",
       badge: "Profile 3 · 480p",
-      meta: "832×480 · 8步 · Euler · CFG 1 · Profile 3 · ~2–3m/5s",
+      meta: "832×480 · 8步 · Profile 3 · ~2–3m/5s",
       label: "A100 40G 均衡稳拍（480p · 8步 · Profile 3）",
       defaultSelected: false,
     },
     {
       key: "quality_480p",
-      title: "A100 40G 高清超分",
-      badge: "推荐 · 480p→960p",
-      meta: "832×480 2×超分 · 8步 · Euler · CFG 1 · ~3–4m/5s",
-      label: "A100 40G 高清超分（480p 8步 + 2×超分）",
-      defaultSelected: true,
+      title: "A100 40G 高清 X2",
+      badge: "480p→960p · 原生 X2 VAE",
+      meta: "832×480 原生 X2 VAE · 8步 · ~3–4m/5s",
+      label: "A100 40G 高清（480p 8步 + 原生 X2 VAE）",
+      defaultSelected: false,
     },
     {
       key: "quality",
       title: "A100 40G 原生 720p",
-      badge: "720p · 旗舰",
-      meta: "1280×720 · 8步 · Euler · CFG 1 · ~5–6m/5s",
-      label: "A100 40G 原生 720p（1280×720 · 8步 · CFG 1）",
-      defaultSelected: false,
+      badge: "推荐 · 8+3 两阶段",
+      meta: "1280×720 · 8+3 两阶段 · ~5–6m/5s",
+      label: "A100 40G 原生 720p（1280×720 · 8+3 两阶段）",
+      defaultSelected: true,
     },
   ],
   a100_80g: [
     {
       key: "speed",
       title: "80G 极速预览",
-      badge: "Profile 1 · 480p",
-      meta: "832×480 · 6步 · Euler · CFG 1 · Profile 1 全常驻 · ~1m/5s",
-      label: "80G 极速预览（480p · 6步 · Profile 1）",
+      badge: "Profile 1 · 4步",
+      meta: "832×480 · 4步 · Profile 1 全常驻 · ~1m/5s",
+      label: "80G 极速预览（480p · 4步 · Profile 1）",
       defaultSelected: false,
     },
     {
       key: "quality_480p",
-      title: "80G 高清超分",
-      badge: "480p→960p · 8步",
-      meta: "832×480 2×超分 · 8步 · Euler · CFG 1 · Profile 1 · ~2m/5s",
-      label: "80G 高清超分（480p 8步 + 2×超分 · Profile 1）",
+      title: "80G 高清 X2",
+      badge: "480p→960p · 原生 X2 VAE",
+      meta: "832×480 原生 X2 VAE · 8步 · Profile 1 · ~2m/5s",
+      label: "80G 高清（480p 8步 + 原生 X2 VAE · Profile 1）",
       defaultSelected: false,
     },
     {
       key: "quality",
       title: "80G 原生 720p 无损",
-      badge: "推荐 · 16+步零LoRA",
-      meta: "1280×720 · 16+步 · res_multistep · CFG 1 · 零LoRA · Profile 1 · ~3–4m/5s",
-      label: "80G 原生 720p 无损（res_multistep · 16+步 · 零LoRA）",
+      badge: "推荐 · 18步零LoRA",
+      meta: "1280×720 · 18步 · res_multistep · 零LoRA · Profile 1 · ~3–4m/5s",
+      label: "80G 原生 720p 无损（res_multistep · 18步 · 零LoRA）",
       defaultSelected: true,
     },
   ],
 };
 
+function _normalizeServerPresetMatrix(rawMatrix) {
+  if (!rawMatrix || typeof rawMatrix !== "object") return null;
+  const keyMap = {
+    free_t4: "free_t4",
+    pro_l4: "l4",
+    l4: "l4",
+    pro_a100_40g: "a100_40g",
+    a100_40g: "a100_40g",
+    pro_a100_80g: "a100_80g",
+    a100_80g: "a100_80g",
+  };
+  const fallbackMap = GPU_PRESET_MATRIX;
+  const out = {};
+  for (const [srvKey, bucket] of Object.entries(rawMatrix)) {
+    const normKey = keyMap[srvKey];
+    if (!normKey || !bucket || !Array.isArray(bucket.tiers) || bucket.tiers.length === 0) continue;
+    const fbList = fallbackMap[normKey] || [];
+    out[normKey] = bucket.tiers.map((t) => {
+      const pk = String(t.preset_key || t.key || "balanced");
+      const fb = fbList.find((x) => x.key === pk) || {};
+      const dims = t.resolution || (t.width && t.height ? `${t.width}×${t.height}` : "");
+      const stepsTxt = t.steps
+        ? (t.guidance_phases >= 2 && t.steps2 ? `${t.steps}+${t.steps2}步` : `${t.steps}步`)
+        : "";
+      const badgeParts = [];
+      if (t.recommended) badgeParts.push("推荐");
+      if (t.upscale_mode === "native_x2_vae") badgeParts.push("原生 X2 VAE");
+      else if (t.upscale_mode === "post_2x") badgeParts.push("480p→960p");
+      else if (dims && pk === "quality") badgeParts.push("720p");
+      if (stepsTxt) badgeParts.push(stepsTxt);
+      const rawLabel = String(t.label || fb.label || pk);
+      const metaParts = [];
+      if (t.strategy_summary) metaParts.push(String(t.strategy_summary));
+      else if (t.description) metaParts.push(String(t.description));
+      else {
+        if (dims) metaParts.push(dims);
+        if (stepsTxt) metaParts.push(stepsTxt);
+        if (t.profile != null) metaParts.push(`Profile ${t.profile}`);
+      }
+      if (t.est_min_per_5s) metaParts.push(`~${t.est_min_per_5s}m/5s`);
+      return {
+        key: pk,
+        title: fb.title || rawLabel.split(/[（(]/)[0].trim() || pk,
+        badge: badgeParts.join(" · ") || fb.badge || "",
+        meta: metaParts.join(" · ") || fb.meta || rawLabel,
+        label: rawLabel,
+        defaultSelected: Boolean(t.recommended),
+        upscaleMode: t.upscale_mode || "",
+        estMinPer5s: t.est_min_per_5s || null,
+      };
+    });
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function getEffectiveGpuPresetMatrix() {
+  return state.gpuPresetMatrix || GPU_PRESET_MATRIX;
+}
+
 function getActiveGpuTierKey() {
+  const keyMap = {
+    free_t4: "free_t4",
+    pro_l4: "l4",
+    pro_a100_40g: "a100_40g",
+    pro_a100_80g: "a100_80g",
+  };
+  const routing = state.gpuTierRouting;
+  if (routing && typeof routing === "object") {
+    if (state.mode !== "pro") {
+      const rKey = routing[state.mode] || routing.free || "free_t4";
+      return keyMap[rKey] || "free_t4";
+    }
+    const gpu = String(($("gpuSelect") && $("gpuSelect").value) || "L4").toUpperCase();
+    const highMem = Boolean($("highMemCheck") && $("highMemCheck").checked);
+    const lookup = highMem && routing[`${gpu}:high_mem`] ? `${gpu}:high_mem` : gpu;
+    if (routing[lookup] && keyMap[routing[lookup]]) {
+      return keyMap[routing[lookup]];
+    }
+  }
   if (state.mode !== "pro") return "free_t4";
-  const gpu = ($("gpuSelect") && $("gpuSelect").value) || "L4";
+  const gpu = String(($("gpuSelect") && $("gpuSelect").value) || "L4").toUpperCase();
+  const highMem = Boolean($("highMemCheck") && $("highMemCheck").checked);
   if (gpu === "T4") return "free_t4";
   if (gpu === "L4") return "l4";
-  if (gpu === "H100") return "a100_80g";
+  if (gpu === "H100" || gpu === "G4" || (gpu === "A100" && highMem)) return "a100_80g";
   return "a100_40g";
 }
 
@@ -249,8 +328,9 @@ function renderPresetTierCards() {
   const host = $("presetTierCards");
   const sel = $("presetSelect");
   if (!host || !sel) return;
+  const matrix = getEffectiveGpuPresetMatrix();
   const tierKey = getActiveGpuTierKey();
-  const tiers = GPU_PRESET_MATRIX[tierKey] || GPU_PRESET_MATRIX.free_t4;
+  const tiers = matrix[tierKey] || matrix.free_t4 || GPU_PRESET_MATRIX.free_t4;
   const currentVal = sel.value || (tiers.find((t) => t.defaultSelected) || tiers[0]).key;
   host.replaceChildren();
   for (const item of tiers) {
@@ -294,8 +374,9 @@ function renderPresetTierCards() {
 function syncPresetOptionLabels() {
   const sel = $("presetSelect");
   if (!sel) return;
+  const matrix = getEffectiveGpuPresetMatrix();
   const tierKey = getActiveGpuTierKey();
-  const tiers = GPU_PRESET_MATRIX[tierKey] || GPU_PRESET_MATRIX.free_t4;
+  const tiers = matrix[tierKey] || matrix.free_t4 || GPU_PRESET_MATRIX.free_t4;
   const prevVal = sel.value || "";
   sel.replaceChildren();
   for (const item of tiers) {
@@ -344,15 +425,44 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
+function showH3Toast(msg, kind = "info", durationMs = 4200) {
+  const host = $("h3ToastHost");
+  if (!host || !msg) return;
+  const el = document.createElement("div");
+  el.className = `h3-toast is-${kind}`;
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
+  el.textContent = String(msg);
+  host.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("is-show"));
+  window.setTimeout(() => {
+    el.classList.remove("is-show");
+    window.setTimeout(() => el.remove(), 220);
+  }, durationMs);
+}
+window.showH3Toast = showH3Toast;
+
+function getSelectedRefFilesSSOT() {
+  if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.getRefFiles === "function") {
+    return window.H3WorkbenchUx.getRefFiles();
+  }
+  const inp = $("refImageInput");
+  return inp && inp.files ? Array.from(inp.files) : [];
+}
+
 function showFormError(msg) {
   const el = $("formError");
   if (!msg) {
-    el.hidden = true;
-    el.textContent = "";
+    if (el) {
+      el.hidden = true;
+      el.textContent = "";
+    }
     return;
   }
-  el.textContent = msg;
-  el.hidden = false;
+  if (el) {
+    el.textContent = msg;
+    el.hidden = false;
+  }
+  showH3Toast(msg, "error", 5200);
 }
 
 function getSelectedDuration() {
@@ -867,6 +977,30 @@ function updateEtaBadge() {
     badgeEl.textContent = `${scopePrefix}${dur}s (${segLabel}) · ${gpuDisplayLabel} 约 ${totalMin}–${maxMin}m${ccuTip}${reuseTip}`;
     badgeEl.title = `${scopePrefix}${dur} 秒 (${segLabel}) · ${gpuDisplayLabel} 预计 ${totalMin}–${maxMin} 分钟${ccuTip}${reuseTip}${coldTip}${modeExtraTip}`;
   }
+  const simpleEtaEl = $("simpleEtaHint");
+  if (simpleEtaEl) {
+    simpleEtaEl.textContent = `约 ${totalMin}–${maxMin} 分钟${ccuTip || " · 免费"}`;
+    simpleEtaEl.title = badgeEl ? badgeEl.title : simpleEtaEl.textContent;
+  }
+  syncTopScenarioCards();
+}
+
+function syncTopScenarioCards() {
+  const box = $("quickScenarioCards");
+  if (!box) return;
+  const dur = typeof getSelectedDuration === "function" ? getSelectedDuration() : 15;
+  const preset = ($("presetSelect") && $("presetSelect").value) || "balanced";
+  let activeKey = "";
+  if (state.mode === "pro" && (preset === "quality" || preset === "quality_480p")) {
+    activeKey = "pro_cinema";
+  } else if (state.mode === "free" && dur >= 60) {
+    activeKey = "free_story";
+  } else if (state.mode === "free" && dur <= 15 && (preset === "speed" || preset === "balanced")) {
+    activeKey = "free_fast";
+  }
+  box.querySelectorAll(".scenario-card[data-scenario]").forEach((el) => {
+    el.classList.toggle("is-active", Boolean(activeKey) && el.getAttribute("data-scenario") === activeKey);
+  });
 }
 
 function renderModeControls() {
@@ -903,8 +1037,8 @@ function renderModeControls() {
   const freeBanner = $("freeWorkflowBanner");
   if (freeBanner) freeBanner.hidden = isPro;
   const freeRefTip = $("freeRefTip");
-  if (freeRefTip && $("refImageInput")) {
-    freeRefTip.hidden = !($("refImageInput").files[0] && !isPro);
+  if (freeRefTip) {
+    freeRefTip.hidden = !(getSelectedRefFilesSSOT().length === 1 && !isPro);
   }
   syncPresetOptionLabels();
   renderAccountList();
@@ -923,10 +1057,20 @@ function renderAccountList() {
   if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "hint account-row is-empty";
-    empty.textContent =
+    const msg = document.createElement("span");
+    msg.textContent =
       state.mode === "pro"
-        ? "暂无 Pro 账号，可切回免费模式或点击右上角「+ 绑定 Google 账号」。"
-        : "暂无 Free 账号，请点击右上角「+ 绑定 Google 账号」。";
+        ? "暂无 Pro 账号，可切回免费模式或绑定新账号。"
+        : "暂无 Free 账号，请先绑定 Google 账号。";
+    const bindBtn = document.createElement("button");
+    bindBtn.type = "button";
+    bindBtn.className = "btn xs primary account-empty-bind";
+    bindBtn.textContent = "+ 绑定账号";
+    bindBtn.addEventListener("click", () => {
+      if ($("btnAddAccount")) $("btnAddAccount").click();
+    });
+    empty.appendChild(msg);
+    empty.appendChild(bindBtn);
     container.appendChild(empty);
     return;
   }
@@ -1369,7 +1513,7 @@ function restoreJobPrompts(job) {
   if (job.seed != null) {
     $("seedInput").value = String(job.seed);
   }
-  if ($("refImageInput") && !$("refImageInput").files[0] && $("refImageName")) {
+  if ($("refImageInput") && getSelectedRefFilesSSOT().length === 0 && $("refImageName")) {
     $("refImageName").textContent = job.user_ref_path
       ? `历史任务曾使用定妆照：${String(job.user_ref_path).split(/[\\/]/).pop()}（重跑需重新上传）`
       : "未选择定妆图";
@@ -1578,10 +1722,15 @@ function checkHallucinationWarning() {
 }
 
 function updateUploadControls() {
-  const refFile = $("refImageInput").files[0] || null;
+  const refFiles = getSelectedRefFilesSSOT();
+  const refFile = refFiles.length === 1 ? refFiles[0] : null;
   $("refImageName").textContent = refFile ? `已选定妆图：${refFile.name}` : "未选择定妆图";
   $("btnClearRef").hidden = !refFile;
-  $("btnSkipAudition").disabled = !refFile;
+  const skipBtn = $("btnSkipAudition");
+  if (skipBtn) {
+    skipBtn.disabled = refFiles.length !== 1;
+    skipBtn.hidden = refFiles.length !== 1;
+  }
   const freeRefTip = $("freeRefTip");
   if (freeRefTip) freeRefTip.hidden = !(refFile && state.mode !== "pro");
   if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.refreshFlowUi === "function") {
@@ -2426,11 +2575,24 @@ function renderJobHistory() {
     viewBtn.type = "button";
     viewBtn.className = "btn small";
     viewBtn.textContent = "查看";
+    viewBtn.title = "仅切换右侧任务详情与成品，不覆盖当前表单草稿";
     viewBtn.addEventListener("click", () => {
       renderActiveJob(j);
-      restoreJobPrompts(j);
     });
     right.appendChild(viewBtn);
+
+    if (!isAuxJob(j)) {
+      const loadCfgBtn = document.createElement("button");
+      loadCfgBtn.type = "button";
+      loadCfgBtn.className = "btn small";
+      loadCfgBtn.textContent = "载入配置";
+      loadCfgBtn.title = "将该任务的剧本、时长与画质载入当前编辑表单";
+      loadCfgBtn.addEventListener("click", () => {
+        restoreJobPrompts(j);
+        showH3Toast(`已载入「${j.title || j.job_id}」的配置到编辑区`, "ok");
+      });
+      right.appendChild(loadCfgBtn);
+    }
 
     if (!isAuxJob(j) && (j.state === "paused" || j.state === "failed" || j.state === "cancelled")) {
       const hasCompletedAct =
@@ -2617,6 +2779,14 @@ async function loadPresets() {
   const data = await apiJson("/api/presets");
   state.presets = data.presets || {};
   state.durations = data.durations || state.durations;
+  if (data.gpu_tier_routing && typeof data.gpu_tier_routing === "object") {
+    state.gpuTierRouting = data.gpu_tier_routing;
+  }
+  const serverMatrix = _normalizeServerPresetMatrix(data.gpu_preset_matrix);
+  if (serverMatrix) {
+    state.gpuPresetMatrix = serverMatrix;
+    syncPresetOptionLabels();
+  }
   if (data.pacing_modes && typeof data.pacing_modes === "object") {
     state.pacingModes = data.pacing_modes;
     const pmSel = $("pacingModeSelect");
@@ -2814,9 +2984,10 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
     return;
   }
 
-  const refFile = $("refImageInput").files[0] || null;
-  if (skipAudition && !refFile) {
-    showFormError("必须先选择一张主角定妆参考图，才能跳过 5 秒试镜直接全片连拍。");
+  const multiRefFiles = getSelectedRefFilesSSOT();
+  const refFile = multiRefFiles.length === 1 ? multiRefFiles[0] : null;
+  if (skipAudition && multiRefFiles.length !== 1) {
+    showFormError("必须先选择 1 张主角定妆参考图，才能跳过试镜直接连拍全片。");
     return;
   }
 
@@ -2863,10 +3034,6 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
   fd.append("soundscape", $("soundscapeInput").value.trim());
   fd.append("seed", String(parseInt($("seedInput").value || "2028", 10) || 2028));
   fd.append("title", $("titleInput").value.trim());
-  const multiRefFiles =
-    window.H3WorkbenchUx && typeof window.H3WorkbenchUx.getRefFiles === "function"
-      ? window.H3WorkbenchUx.getRefFiles()
-      : (refFile ? [refFile] : []);
   const isMultiRefSubmit = multiRefFiles.length >= 2;
   fd.append("skip_audition", (skipAudition || isMultiRefSubmit) ? "true" : "false");
   fd.append("wait_policy", $("waitPolicySelect").value || "balanced_15m");
@@ -2927,7 +3094,7 @@ async function submitJob(skipAudition, forceInterrupt = false, allowParallel = f
     showFormError(err.message);
   } finally {
     btnStart.disabled = false;
-    btnSkip.disabled = !$("refImageInput").files[0];
+    btnSkip.disabled = getSelectedRefFilesSSOT().length !== 1;
   }
 }
 
@@ -3233,6 +3400,7 @@ function wireEvents() {
   if ($("highMemCheck")) {
     $("highMemCheck").addEventListener("change", () => {
       syncProHighMemHint();
+      syncPresetOptionLabels();
       updateEtaBadge();
       markSpecFormEditedByUser();
     });
@@ -3748,12 +3916,14 @@ function wireEvents() {
       rAct2 || "Smoothly bridge from keyframe 2 to keyframe 3 with coherent staging.",
     ];
     const fd = new FormData();
+    const compatMode = state.mode === "pro" ? "pro" : "free";
     fd.append("job_type", "remix");
     fd.append("remix_staging_id", state.remixStagingId);
-    fd.append("mode", state.mode);
+    fd.append("mode", compatMode);
+    fd.append("compute_mode", state.mode);
     fd.append("accounts_json", JSON.stringify(accounts));
     fd.append("account_tiers_json", JSON.stringify(tiers));
-    fd.append("gpu", state.mode === "free" ? "T4" : ($("gpuSelect").value || "L4"));
+    fd.append("gpu", state.mode === "pro" ? ($("gpuSelect").value || "L4") : "T4");
     fd.append("high_mem", state.mode === "pro" && $("highMemCheck").checked ? "true" : "false");
     fd.append("duration_sec", "15");
     fd.append("preset_key", $("presetSelect").value || "balanced");
@@ -4032,9 +4202,19 @@ function wireEvents() {
         const dc = $("driveCacheCheck");
         if (dc && !dc.checked) { dc.checked = true; dc.dispatchEvent(new Event("change", { bubbles: true })); }
       } else if (key === "pro_cinema") {
+        const hasProAcct = (state.accounts || []).some((a) => String(a.tier || "free").toLowerCase() === "pro");
         const r = $("modePro");
         if (r) { r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); }
         _selectPresetOption(["quality", "quality_480p", "balanced"]);
+        if (!hasProAcct) {
+          document.body.classList.add("simple-config-open");
+          const cfgBtn = $("btnToggleSimpleConfig");
+          if (cfgBtn) {
+            cfgBtn.setAttribute("aria-expanded", "true");
+            cfgBtn.textContent = "收起配置";
+          }
+          showH3Toast("当前尚未绑定 Pro 账号，已为你展开配置区，请先绑定 Pro 账号或切回免费模式。", "warn", 5600);
+        }
       }
       if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.refreshFlowUi === "function") {
         window.H3WorkbenchUx.refreshFlowUi();
@@ -4304,6 +4484,38 @@ function _applyLivePreviewFrame(idx) {
 
 function _syncLivePreviewTimer() {
   stopLivePreviewAutoplay();
+  const lpImg = $("livePreviewImg");
+  if (lpImg && !lpImg.dataset.uxBound) {
+    lpImg.dataset.uxBound = "1";
+    lpImg.style.cursor = "zoom-in";
+    lpImg.title = "点击查看大图（悬停暂停轮播）";
+    lpImg.addEventListener("mouseenter", () => {
+      if (_livePrevState.timer) stopLivePreviewAutoplay();
+    });
+    lpImg.addEventListener("mouseleave", () => {
+      if (_livePrevState.autoplay && _livePrevState.frames.length > 1) _syncLivePreviewTimer();
+    });
+    lpImg.addEventListener("error", () => {
+      const lpHint = $("livePreviewHint");
+      if (lpHint) lpHint.textContent = "⚠️ 预览帧暂不可用，等待下次心跳刷新...";
+    });
+    lpImg.addEventListener("click", () => {
+      const dlg = $("previewLightboxDialog");
+      const lbImg = $("previewLightboxImg");
+      const lbTitle = $("previewLightboxTitle");
+      if (!dlg || !lbImg || !lpImg.src) return;
+      lbImg.src = lpImg.src;
+      if (lbTitle) lbTitle.textContent = `去噪实时预览大图（第 ${_livePrevState.idx + 1}/${Math.max(1, _livePrevState.frames.length)} 帧）`;
+      if (typeof dlg.showModal === "function") dlg.showModal();
+    });
+    const closeLb = $("btnClosePreviewLightbox");
+    if (closeLb) {
+      closeLb.addEventListener("click", () => {
+        const dlg = $("previewLightboxDialog");
+        if (dlg && typeof dlg.close === "function") dlg.close();
+      });
+    }
+  }
   const autoBtn = $("btnPreviewAutoplay");
   if (autoBtn) {
     autoBtn.textContent = _livePrevState.autoplay ? "⏸ 自动轮播中" : "▶ 自动轮播";
@@ -4362,6 +4574,38 @@ function renderLivePreviewCarousel(frames, updatedAt) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const lpImg = $("livePreviewImg");
+  if (lpImg && !lpImg.dataset.uxBound) {
+    lpImg.dataset.uxBound = "1";
+    lpImg.style.cursor = "zoom-in";
+    lpImg.title = "点击查看大图（悬停暂停轮播）";
+    lpImg.addEventListener("mouseenter", () => {
+      if (_livePrevState.timer) stopLivePreviewAutoplay();
+    });
+    lpImg.addEventListener("mouseleave", () => {
+      if (_livePrevState.autoplay && _livePrevState.frames.length > 1) _syncLivePreviewTimer();
+    });
+    lpImg.addEventListener("error", () => {
+      const lpHint = $("livePreviewHint");
+      if (lpHint) lpHint.textContent = "⚠️ 预览帧暂不可用，等待下次心跳刷新...";
+    });
+    lpImg.addEventListener("click", () => {
+      const dlg = $("previewLightboxDialog");
+      const lbImg = $("previewLightboxImg");
+      const lbTitle = $("previewLightboxTitle");
+      if (!dlg || !lbImg || !lpImg.src) return;
+      lbImg.src = lpImg.src;
+      if (lbTitle) lbTitle.textContent = `去噪实时预览大图（第 ${_livePrevState.idx + 1}/${Math.max(1, _livePrevState.frames.length)} 帧）`;
+      if (typeof dlg.showModal === "function") dlg.showModal();
+    });
+    const closeLb = $("btnClosePreviewLightbox");
+    if (closeLb) {
+      closeLb.addEventListener("click", () => {
+        const dlg = $("previewLightboxDialog");
+        if (dlg && typeof dlg.close === "function") dlg.close();
+      });
+    }
+  }
   const autoBtn = $("btnPreviewAutoplay");
   if (autoBtn) {
     autoBtn.addEventListener("click", () => {
@@ -4418,7 +4662,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (lbl) lbl.textContent = text;
   };
   const syncReadinessFromState = () => {
-    const modeAccts = (state.accounts || []).filter((a) => (a.tier || "free") === state.mode);
+    const modeAccts = (state.accounts || []).filter((a) => {
+      const t = String(a.tier || "free").toLowerCase();
+      return state.mode === "pro" ? t === "pro" : t !== "pro";
+    });
     if (modeAccts.length > 0) {
       setReadyLight("readyAccountDot", "readyAccountText", "ok", `① Google 账号就绪（${modeAccts.length} 个）`);
     } else {
@@ -4443,7 +4690,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
   probeCloudReadiness();
-  setInterval(syncReadinessFromState, 2500);
+  window._syncReadinessFromState = syncReadinessFromState;
   setTimeout(syncReadinessFromState, 1200);
 
   // --- 3 Scenario Cards Auto-Linkage ---
@@ -4455,11 +4702,6 @@ document.addEventListener("DOMContentLoaded", () => {
         if ($("pacingModeSelect")) $("pacingModeSelect").value = "fast_cut";
         switchWorkbenchTab("remix");
         return;
-      }
-      const dur30 = $("dur30");
-      if (dur30 && !dur30.checked) {
-        dur30.checked = true;
-        dur30.dispatchEvent(new Event("change", { bubbles: true }));
       }
       if (sc === "drama_fast") {
         if ($("pacingModeSelect")) {
@@ -4513,11 +4755,21 @@ document.addEventListener("DOMContentLoaded", () => {
         const ta = $(`act${i}Input`);
         if (ta && ta.value.trim()) parts.push(`第${i}幕：${ta.value.trim()}`);
       }
-      triggerDirectorWithIdea(parts.join("\n"));
+      const combined = parts.join("\n");
+      if (window.H3WorkbenchUx && typeof window.H3WorkbenchUx.openAiDrawer === "function") {
+        window.H3WorkbenchUx.openAiDrawer(combined);
+        if (typeof window.H3WorkbenchUx.startCpuDirector === "function") {
+          window.H3WorkbenchUx.startCpuDirector("optimize");
+        }
+      } else {
+        const drawer = $("aiDirectorDrawer");
+        if (drawer) drawer.hidden = false;
+        if ($("btnCpuOptimizeScript")) $("btnCpuOptimizeScript").click();
+      }
     });
   }
 
-  // --- Simple Auto-Finish Switch Sync ---
+  // --- Simple Auto-Finish Switch Sync (decoupled from persistent wait policy) ---
   const simpleAuto = $("simpleAutoFinishCheck");
   const syncAutoFinish = () => {
     if (!simpleAuto) return;
@@ -4528,7 +4780,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if ($("goalAutoAnchorCheck")) {
       $("goalAutoAnchorCheck").checked = on;
     }
-    syncGoalWaitPolicyLink(on, false);
+    if ($("goalModeOptions")) {
+      $("goalModeOptions").hidden = !on;
+    }
     if (typeof window._syncStartLabel === "function") window._syncStartLabel();
   };
   if (simpleAuto) {
@@ -4568,12 +4822,23 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   if ($("btnFinalUpgradeHq")) {
     $("btnFinalUpgradeHq").addEventListener("click", () => {
-      if ($("presetSelect")) {
-        $("presetSelect").value = "quality_480p";
-        $("presetSelect").dispatchEvent(new Event("change", { bubbles: true }));
+      const pSel = $("presetSelect");
+      const hasHq = pSel && [...pSel.options].some((o) => o.value === "quality_480p");
+      if (!hasHq) {
+        showH3Toast("当前显卡档位不支持「高清 960p (quality_480p)」，请先切换至 Pro L4/A100 后再重试。", "warn", 5600);
+        document.body.classList.add("simple-config-open");
+        const cfgBtn = $("btnToggleSimpleConfig");
+        if (cfgBtn) {
+          cfgBtn.setAttribute("aria-expanded", "true");
+          cfgBtn.textContent = "收起配置";
+        }
+        return;
       }
+      pSel.value = "quality_480p";
+      pSel.dispatchEvent(new Event("change", { bubbles: true }));
       switchWorkbenchTab("script");
       syncScenarioCards();
+      showH3Toast("已切换至「高清 960p」档位，点击开始即可重拍", "ok");
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
   }
@@ -4747,11 +5012,30 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   const btnImportByo = $("btnImportByoJson");
+  const byoDlg = $("byoJsonDialog");
+  const byoTa = $("byoJsonTextarea");
+  const btnByoCancel = $("btnByoJsonCancel");
+  const btnByoConfirm = $("btnByoJsonConfirm");
   if (btnImportByo) {
-    btnImportByo.addEventListener("click", async () => {
-      const raw = window.prompt("请粘贴网页 AI 返回的 JSON 分镜文本（支持含 ```json 代码块）：", "");
-      if (!raw || !raw.trim()) return;
-      btnImportByo.disabled = true;
+    btnImportByo.addEventListener("click", () => {
+      if (byoDlg && typeof byoDlg.showModal === "function") {
+        if (byoTa) byoTa.value = "";
+        byoDlg.showModal();
+        if (byoTa) byoTa.focus();
+      }
+    });
+  }
+  if (btnByoCancel && byoDlg) {
+    btnByoCancel.addEventListener("click", () => byoDlg.close());
+  }
+  if (btnByoConfirm && byoDlg) {
+    btnByoConfirm.addEventListener("click", async () => {
+      const raw = byoTa ? byoTa.value : "";
+      if (!raw || !raw.trim()) {
+        showH3Toast("请先粘贴 AI 分镜 JSON 内容", "warn");
+        return;
+      }
+      btnByoConfirm.disabled = true;
       try {
         const res = await apiJson("/api/prompt/import-json", {
           method: "POST",
@@ -4764,11 +5048,13 @@ document.addEventListener("DOMContentLoaded", () => {
           }),
         });
         _applyScriptPayload(res);
+        byoDlg.close();
         _showPromptQualityInfo(`✅ 已成功解析并回填 AI 分镜 JSON（健康分 ${(res.lint && res.lint.score) || 100}/100）！`);
+        showH3Toast("已成功解析并回填 AI 分镜 JSON", "ok");
       } catch (err) {
         showFormError(`解析 JSON 失败: ${err.message}`);
       } finally {
-        btnImportByo.disabled = false;
+        btnByoConfirm.disabled = false;
       }
     });
   }

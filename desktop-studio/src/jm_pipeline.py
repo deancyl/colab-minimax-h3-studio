@@ -176,6 +176,21 @@ def _is_valid_image_file(path: Path) -> bool:
         return False
 
 
+def _attach_optional_inference_opts(spec: Dict[str, Any], job: Dict[str, Any]) -> Dict[str, Any]:
+    """Forward optional advanced inference overrides only when explicitly set (None => worker auto)."""
+    if job.get("first_block_cache_threshold") is not None:
+        spec["first_block_cache_threshold"] = float(job["first_block_cache_threshold"])
+    if job.get("h3_reference_compression"):
+        rc_val = str(job["h3_reference_compression"]).strip().lower()
+        if rc_val in {"off", "on", "strong"}:
+            spec["ref_compression"] = rc_val
+    if job.get("use_32b_te") is not None:
+        spec["use_32b_te"] = bool(job["use_32b_te"])
+    if job.get("lock_single_model") is not None:
+        spec["lock_single_model"] = bool(job["lock_single_model"])
+    return spec
+
+
 class ProductionPipelineMixin:
     def _run_audition_worker(self, job_id: str) -> None:
         job = self.get_job(job_id)
@@ -232,6 +247,7 @@ class ProductionPipelineMixin:
             "audio_guide": audio_guide,
             "drive_check_updates": bool(job.get("drive_check_updates", True)),
         }
+        _attach_optional_inference_opts(spec, job)
         try:
             aud_probe_png = job_dir / "audition" / ".audition_verify_last.png"
             aud_valid, _ = self._validate_clip_integrity(aud_mp4, aud_probe_png)
@@ -423,6 +439,7 @@ class ProductionPipelineMixin:
             "audio_guide": "",
             "drive_check_updates": bool(job.get("drive_check_updates", True)),
         }
+        _attach_optional_inference_opts(spec, job)
         try:
             primary_png = aud_dir / "still_00.png"
             acct, sess = self._run_remote_single_clip(
@@ -479,11 +496,11 @@ class ProductionPipelineMixin:
                     j = self._jobs[job_id]
                     j["anchor_ref_path"] = str(anchor_dst)
                     j["anchor_choice"] = f"cand_{best_idx}"
-                    j["phase"] = "storyboard" if bool(j.get("use_storyboard", True)) else "production"
+                    j["phase"] = "storyboard" if bool(j.get("use_storyboard", False)) else "production"
                     j["state"] = "running"
                     j["status_text"] = f"🎯 挂机模式已自动锁定定妆图 #{best_idx}，继续推进流程..."
                     self._save_job_locked(j)
-                if bool(job.get("use_storyboard", True)):
+                if bool(job.get("use_storyboard", False)):
                     self._run_storyboard_worker(job_id, auto_confirm=True)
                 else:
                     self._run_production_worker(job_id)
@@ -662,6 +679,7 @@ class ProductionPipelineMixin:
                     "audio_guide": "",
                     "drive_check_updates": bool(job.get("drive_check_updates", True)),
                 }
+                _attach_optional_inference_opts(spec, job)
 
                 batch_work_dir = sb_dir / "batch_work"
                 batch_work_dir.mkdir(parents=True, exist_ok=True)
@@ -830,6 +848,7 @@ class ProductionPipelineMixin:
                 "audio_guide": "",
                 "drive_check_updates": bool(job.get("drive_check_updates", True)),
             }
+            _attach_optional_inference_opts(spec, job)
             kf_work_dir = sb_dir / f"kf_{k_idx:02d}_work"
             kf_work_dir.mkdir(parents=True, exist_ok=True)
             kf_tmp_out = kf_work_dir / "still_00.png"
@@ -1199,6 +1218,7 @@ class ProductionPipelineMixin:
                         "audio_guide": f"/{r_audio}" if r_audio else "",
                         "drive_check_updates": bool(job.get("drive_check_updates", True)),
                     }
+                    _attach_optional_inference_opts(spec, job)
                     span_lo = round(25.0 + 70.0 * ((idx - 1) / num_acts), 1)
                     span_hi = round(25.0 + 70.0 * (idx / num_acts), 1)
                     act_goal_mode = bool(job.get("goal_mode"))

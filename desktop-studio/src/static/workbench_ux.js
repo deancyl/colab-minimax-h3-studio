@@ -1045,16 +1045,26 @@
       if (global.H3AppBridge && typeof global.H3AppBridge.reloadJobs === "function") {
         await global.H3AppBridge.reloadJobs();
       }
-      const stEl = $("cpuOptimizeStatus");
-      if (stEl) {
-        stEl.textContent = `🧹 已清理 ${res.deleted || 0} 条失败/辅助历史记录，当前保留 ${res.remaining || 0} 条任务。`;
-        stEl.hidden = false;
+      const msg = `🧹 已清理 ${res.deleted || 0} 条失败/辅助历史记录，当前保留 ${res.remaining || 0} 条任务。`;
+      if (typeof global.showH3Toast === "function") {
+        global.showH3Toast(msg, "ok");
+      } else {
+        const stEl = $("cpuOptimizeStatus");
+        if (stEl) {
+          stEl.textContent = msg;
+          stEl.hidden = false;
+        }
       }
     } catch (err) {
-      const stEl = $("cpuOptimizeStatus");
-      if (stEl) {
-        stEl.textContent = `❌ 清理失败：${err.message}`;
-        stEl.hidden = false;
+      const errMsg = `❌ 清理失败：${err.message}`;
+      if (typeof global.showH3Toast === "function") {
+        global.showH3Toast(errMsg, "error");
+      } else {
+        const stEl = $("cpuOptimizeStatus");
+        if (stEl) {
+          stEl.textContent = errMsg;
+          stEl.hidden = false;
+        }
       }
     } finally {
       if (btn) btn.disabled = false;
@@ -1166,10 +1176,28 @@
 
     const toggleBtn = $("btnToggleAiDrawer");
     const drawer = $("aiDirectorDrawer");
+    const syncDrawerBtn = () => {
+      if (!toggleBtn || !drawer) return;
+      toggleBtn.setAttribute("aria-expanded", drawer.hidden ? "false" : "true");
+      toggleBtn.textContent = drawer.hidden ? "🧠 展开 AI 帮写" : "🧠 收起 AI 帮写";
+    };
     if (toggleBtn && drawer) {
+      syncDrawerBtn();
       toggleBtn.addEventListener("click", () => {
         drawer.hidden = !drawer.hidden;
-        toggleBtn.textContent = drawer.hidden ? "🧠 展开 0-CCU AI 助手" : "🧠 收起 0-CCU AI 助手";
+        syncDrawerBtn();
+      });
+    }
+    const simpleWp = $("simpleWaitPolicySelect");
+    const mainWp = $("waitPolicySelect");
+    if (simpleWp && mainWp) {
+      simpleWp.value = mainWp.value || "balanced_15m";
+      simpleWp.addEventListener("change", () => {
+        mainWp.value = simpleWp.value;
+        mainWp.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      mainWp.addEventListener("change", () => {
+        if (simpleWp.value !== mainWp.value) simpleWp.value = mainWp.value;
       });
     }
     const btnOpt = $("btnCpuOptimizeScript");
@@ -1251,11 +1279,29 @@
     init();
   }
 
+  function openAiDrawer(ideaText) {
+    const drawer = $("aiDirectorDrawer");
+    const toggleBtn = $("btnToggleAiDrawer");
+    if (drawer) {
+      drawer.hidden = false;
+      if (toggleBtn) {
+        toggleBtn.setAttribute("aria-expanded", "true");
+        toggleBtn.textContent = "🧠 收起 AI 帮写";
+      }
+      try { drawer.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
+    }
+    if (ideaText && $("quickIdeaInput")) {
+      $("quickIdeaInput").value = String(ideaText);
+    }
+  }
+
   global.H3WorkbenchUx = {
     collectActEnvs,
     clearActEnvs,
     getRefFiles,
     getMultiRefConfig,
     refreshFlowUi,
+    openAiDrawer,
+    startCpuDirector: _startCpuDirector,
   };
 })(window);

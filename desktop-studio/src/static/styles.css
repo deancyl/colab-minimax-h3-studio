@@ -1920,8 +1920,9 @@ body.ui-simple .pro-only-control {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  max-width: 1480px;
-  margin: 8px auto 0;
+  max-width: 1408px;
+  width: calc(100% - 32px);
+  margin: 10px auto 0;
   padding: 8px 14px;
   border-radius: 10px;
   border: 1px solid var(--border);
@@ -1949,13 +1950,15 @@ body.ui-simple.simple-config-open .workspace > .sidebar {
   position: static;
   max-height: none;
 }
-/* Simple Mode expanded config: strip duplicated/low-signal banners so only core choices remain */
+/* Simple Mode expanded config: keep ETA & core choices visible, hide duplicated low-signal banners */
 body.ui-simple #modeNotice,
-body.ui-simple #freeGpuBox,
 body.ui-simple #specSyncHint,
-body.ui-simple #etaBadge,
 body.ui-simple section[aria-labelledby="spec-heading"] .clean-fieldset,
 body.ui-simple section[aria-labelledby="spec-heading"] label[for="presetSelect"] {
+  display: none !important;
+}
+body.ui-simple #bridgePill,
+body.ui-simple #ffmpegPill {
   display: none !important;
 }
 body.ui-simple.simple-config-open .workspace > .sidebar .card {
@@ -2049,13 +2052,9 @@ body.ui-simple.simple-config-open .workspace > .sidebar .card {
   .brand-title {
     font-size: 1rem;
   }
-  body.ui-simple .topbar #bridgePill,
-  body.ui-simple .topbar #ffmpegPill,
-  body.ui-simple .topbar #btnAddAccount {
-    display: none;
-  }
   .simple-config-bar {
-    margin: 6px 8px 0;
+    width: calc(100% - 16px);
+    margin: 6px auto 0;
     padding: 8px 10px;
     font-size: 0.78rem;
   }
@@ -2134,26 +2133,70 @@ body.ui-simple.simple-config-open .workspace > .sidebar .card {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
-.workflow-quick-strip {
-  display: flex;
-  flex-wrap: wrap;
+.simple-wait-wrap {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: 0 0 10px;
-  padding: 6px 10px;
-  border-radius: 8px;
+  flex: 0 0 auto;
+}
+
+.rhythm-cards .scenario-card {
   background: var(--surface-alt);
-  font-size: 0.78rem;
-  color: var(--muted);
+  border-style: dashed;
 }
-.workflow-quick-strip strong {
+.rhythm-cards .scenario-card.active {
+  background: rgba(37, 99, 235, 0.08);
+  border-style: solid;
+  border-color: var(--accent);
+}
+
+.account-row.is-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.h3-toast-host {
+  position: fixed;
+  right: 16px;
+  bottom: 18px;
+  z-index: 10050;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.h3-toast {
+  pointer-events: auto;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
   color: var(--text);
-  font-weight: 600;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.22);
+  font-size: 0.84rem;
+  line-height: 1.45;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
-.workflow-quick-strip .strip-sep {
-  opacity: 0.45;
+.h3-toast.is-show {
+  opacity: 1;
+  transform: translateY(0);
+}
+.h3-toast.is-ok {
+  border-color: rgba(22, 163, 74, 0.45);
+}
+.h3-toast.is-warn {
+  border-color: rgba(217, 119, 6, 0.55);
+}
+.h3-toast.is-error {
+  border-color: rgba(220, 38, 38, 0.55);
 }
 
 #tabPanelScript .flow-step-card {
@@ -2237,19 +2280,9 @@ body.ui-simple.simple-config-open .workspace > .sidebar .card {
 }
 
 /* ===== Final Visual Cohesion & De-clutter Overrides ===== */
-body.ui-simple #bridgePill,
-body.ui-simple #ffmpegPill {
-  display: none !important;
-}
-
 .workspace {
   max-width: 1440px;
   margin-inline: auto;
-}
-.simple-config-bar {
-  max-width: 1408px;
-  width: calc(100% - 32px);
-  margin: 10px auto 0;
 }
 
 .studio-monitor-col .history-list {
@@ -2292,10 +2325,6 @@ body.ui-simple #ffmpegPill {
 }
 
 @media (max-width: 768px) {
-  .simple-config-bar {
-    width: calc(100% - 16px);
-    margin: 6px auto 0;
-  }
   .studio-monitor-col .history-list {
     min-height: 0;
     max-height: none;
@@ -2348,7 +2377,7 @@ body:not(.ui-simple) .studio-columns {
   font-size: 0.7rem;
 }
 .sidebar .account-list {
-  max-height: 112px;
+  max-height: 160px;
 }
 .sidebar .preset-tier-cards {
   gap: 5px;
@@ -2367,8 +2396,8 @@ body:not(.ui-simple) .studio-columns {
   padding: 6px 8px;
 }
 
-/* Medium laptops (1081px-1359px) in Pro Mode: keep left config + spacious create/tasks tab switch */
-@media (max-width: 1359px) and (min-width: 769px) {
+/* Medium laptops (1081px-1439px) in Pro Mode: keep left config + spacious create/tasks tab switch */
+@media (max-width: 1439px) and (min-width: 769px) {
   body:not(.ui-simple) .studio-columns {
     grid-template-columns: minmax(0, 1fr);
   }

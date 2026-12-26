@@ -92,7 +92,7 @@ try:
         import_byo_chat_json,
         lint_prompts,
     )
-    from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES
+    from .remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, resolve_runtime_plan
     from .video_media import extract_bridge_keyframes, find_ffmpeg_binaries
 except (ImportError, ValueError):
     from bridge_adapter import BridgeAdapterError, ColabBridgeAdapter
@@ -108,7 +108,7 @@ except (ImportError, ValueError):
         import_byo_chat_json,
         lint_prompts,
     )
-    from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES
+    from remote_worker import DIRECTOR_MODELS, DURATION_MAP, PACING_MODES, PRESET_MAP, TEMPLATES, resolve_runtime_plan
     from video_media import extract_bridge_keyframes, find_ffmpeg_binaries
 
 APP_ID = "colab-minimax-h3-gui"
@@ -686,9 +686,21 @@ def create_app(
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
 
+    def _build_gpu_tier_routing() -> Dict[str, str]:
+        return {
+            "free": "free_t4",
+            "hybrid": "free_t4",
+            "T4": "free_t4",
+            "L4": "pro_l4",
+            "A100": "pro_a100_40g",
+            "A100:high_mem": "pro_a100_80g",
+            "H100": "pro_a100_80g",
+            "G4": "pro_a100_80g",
+        }
+
     def _build_gpu_preset_matrix() -> Dict[str, Any]:
         all_keys = list(PRESET_MAP.keys())
-        free_keys = [k for k in ("speed", "balanced", "quality_480p") if k in PRESET_MAP]
+        free_keys = [k for k in ("speed", "balanced", "director_cut", "quality_480p") if k in PRESET_MAP]
         if len(free_keys) < 3:
             for k in all_keys:
                 if k not in free_keys:
@@ -696,30 +708,74 @@ def create_app(
                 if len(free_keys) >= 3:
                     break
 
-        def _parse_wh(cfg_p: Dict[str, Any]) -> tuple[int, int]:
+        def _parse_wh(res_s: str, cfg_p: Dict[str, Any]) -> tuple[int, int]:
             w = int(cfg_p.get("width") or 0)
             h = int(cfg_p.get("height") or 0)
-            if w > 0 and h > 0:
-                return w, h
-            res_s = str(cfg_p.get("resolution") or "").lower()
-            if "x" in res_s:
-                parts = res_s.split("x", 1)
+            res_low = str(res_s or cfg_p.get("resolution") or "").lower()
+            if "x" in res_low:
+                parts = res_low.split("x", 1)
                 if parts[0].strip().isdigit() and parts[1].strip().isdigit():
                     return int(parts[0].strip()), int(parts[1].strip())
             return w, h
 
-        def _tier_item(pk: str, *, label_field: str = "label", recommended_key: str = "balanced") -> Dict[str, Any]:
+        def _tier_item(
+            pk: str,
+            *,
+            compute_mode: str,
+            hw: Dict[str, Any],
+            label_fields: tuple[str, ...],
+            desc_fields: tuple[str, ...],
+            est_field: str,
+            recommended_key: str,
+        ) -> Dict[str, Any]:
             cfg_p = PRESET_MAP[pk]
-            w, h = _parse_wh(cfg_p)
+            plan = resolve_runtime_plan(hw, pk, compute_mode=compute_mode, triton_available=True)
+            res_str = str(plan.get("resolution") or cfg_p.get("resolution") or "")
+            w, h = _parse_wh(res_str, cfg_p)
+            label_val = ""
+            for lf in label_fields:
+                if cfg_p.get(lf):
+                    label_val = str(cfg_p[lf])
+                    break
+            desc_val = ""
+            for df in desc_fields:
+                if cfg_p.get(df):
+                    desc_val = str(cfg_p[df])
+                    break
+            post_up = bool(plan.get("post_upscale_2x", False))
+            spatial_up = str(plan.get("spatial_upsampling") or "")
+            if post_up:
+                upscale_mode = "post_2x"
+            elif spatial_up == "h3_vae*2":
+                upscale_mode = "native_x2_vae"
+            else:
+                upscale_mode = "none"
             return {
                 "preset_key": pk,
-                "label": str(cfg_p.get(label_field) or cfg_p.get("label") or pk),
-                "description": str(cfg_p.get("description") or ""),
+                "label": label_val or str(cfg_p.get("label") or pk),
+                "description": desc_val or str(plan.get("strategy_summary") or ""),
+                "resolution": res_str,
                 "width": w,
                 "height": h,
-                "steps": int(cfg_p.get("steps") or 0),
+                "steps": int(plan.get("steps") or cfg_p.get("steps") or 0),
+                "guidance_phases": int(plan.get("guidance_phases") or 1),
+                "steps2": int(plan.get("steps2") or 0),
+                "post_upscale_2x": post_up,
+                "spatial_upsampling": spatial_up,
+                "upscale_mode": upscale_mode,
+                "profile": int(plan.get("profile") or 0),
+                "backbone_family": str(plan.get("backbone_family") or "14b"),
+                "sample_solver": str(plan.get("sample_solver") or ""),
+                "lock_single_model": bool(plan.get("lock_single_model", False)),
+                "est_min_per_5s": float(cfg_p.get(est_field) or 0.0),
+                "strategy_summary": str(plan.get("strategy_summary") or ""),
                 "recommended": pk == recommended_key,
             }
+
+        hw_free_t4 = {"device_tier": "t4_16g", "device_type": "t4_gpu", "vram_gb": 15.0, "ram_gb": 12.7, "sm_major": 7, "profile": 5}
+        hw_pro_l4 = {"device_tier": "l4_24g", "device_type": "l4_gpu", "vram_gb": 22.5, "ram_gb": 53.0, "sm_major": 8, "profile": 4}
+        hw_pro_a40 = {"device_tier": "a100_40g", "device_type": "a100_gpu", "vram_gb": 40.0, "ram_gb": 83.5, "sm_major": 8, "profile": 3}
+        hw_pro_a80 = {"device_tier": "a100_80g", "device_type": "high_vram_gpu", "vram_gb": 80.0, "ram_gb": 167.0, "sm_major": 8, "profile": 1}
 
         return {
             "free_t4": {
@@ -727,28 +783,72 @@ def create_app(
                 "gpu": "T4",
                 "high_mem": False,
                 "label": "Free T4 (15GB)",
-                "tiers": [_tier_item(k, label_field="label", recommended_key="balanced") for k in free_keys[:3]],
+                "tiers": [
+                    _tier_item(
+                        k,
+                        compute_mode="free",
+                        hw=hw_free_t4,
+                        label_fields=("free_t4_label", "label"),
+                        desc_fields=("free_t4_desc",),
+                        est_field="t4_min_per_5s",
+                        recommended_key="balanced",
+                    )
+                    for k in free_keys
+                ],
             },
             "pro_l4": {
                 "mode": "pro",
                 "gpu": "L4",
                 "high_mem": False,
                 "label": "Pro L4 (24GB)",
-                "tiers": [_tier_item(k, label_field="l4_label", recommended_key="quality_480p" if "quality_480p" in PRESET_MAP else "balanced") for k in all_keys],
+                "tiers": [
+                    _tier_item(
+                        k,
+                        compute_mode="pro",
+                        hw=hw_pro_l4,
+                        label_fields=("l4_label", "label"),
+                        desc_fields=("l4_desc",),
+                        est_field="l4_min_per_5s",
+                        recommended_key="quality_480p" if "quality_480p" in PRESET_MAP else "balanced",
+                    )
+                    for k in all_keys
+                ],
             },
             "pro_a100_40g": {
                 "mode": "pro",
                 "gpu": "A100",
                 "high_mem": False,
                 "label": "Pro A100 40GB",
-                "tiers": [_tier_item(k, label_field="a100_label", recommended_key="quality" if "quality" in PRESET_MAP else "balanced") for k in all_keys],
+                "tiers": [
+                    _tier_item(
+                        k,
+                        compute_mode="pro",
+                        hw=hw_pro_a40,
+                        label_fields=("a100_40g_label", "a100_label", "label"),
+                        desc_fields=("a100_40g_desc", "a100_desc"),
+                        est_field="a100_min_per_5s",
+                        recommended_key="quality" if "quality" in PRESET_MAP else "balanced",
+                    )
+                    for k in all_keys
+                ],
             },
             "pro_a100_80g": {
                 "mode": "pro",
                 "gpu": "A100",
                 "high_mem": True,
-                "label": "Pro A100 80GB (High-RAM)",
-                "tiers": [_tier_item(k, label_field="a100_label", recommended_key="quality" if "quality" in PRESET_MAP else "balanced") for k in all_keys],
+                "label": "Pro A100 / H100 / G4 80GB+",
+                "tiers": [
+                    _tier_item(
+                        k,
+                        compute_mode="pro",
+                        hw=hw_pro_a80,
+                        label_fields=("a100_80g_label", "a100_label", "label"),
+                        desc_fields=("a100_80g_desc", "a100_desc"),
+                        est_field="a100_min_per_5s",
+                        recommended_key="quality" if "quality" in PRESET_MAP else "balanced",
+                    )
+                    for k in all_keys
+                ],
             },
         }
 
@@ -761,6 +861,7 @@ def create_app(
             "ok": True,
             "presets": PRESET_MAP,
             "gpu_preset_matrix": _build_gpu_preset_matrix(),
+            "gpu_tier_routing": _build_gpu_tier_routing(),
             "compute_modes": ["free", "pro", "hybrid"],
             "durations": DURATION_MAP,
             "pacing_modes": PACING_MODES,
@@ -787,7 +888,7 @@ def create_app(
         res = lint_prompts(
             str(body.get("scene_lock") or ""),
             list(body.get("acts") or []),
-            pacing_mode=str(body.get("pacing_mode") or "fast_cut"),
+            pacing_mode=str(body.get("pacing_mode") or "narrative"),
             preset_key=str(body.get("preset_key") or "balanced"),
             seam_mode=str(body.get("seam_mode") or ""),
             skip_audition=bool(body.get("skip_audition", False)),
@@ -801,7 +902,7 @@ def create_app(
         res = auto_fix_prompts(
             str(body.get("scene_lock") or ""),
             list(body.get("acts") or []),
-            pacing_mode=str(body.get("pacing_mode") or "fast_cut"),
+            pacing_mode=str(body.get("pacing_mode") or "narrative"),
             preset_key=str(body.get("preset_key") or "balanced"),
         )
         return {"ok": True, **res}
@@ -817,8 +918,8 @@ def create_app(
         body = payload if isinstance(payload, dict) else {}
         try:
             dur = int(body.get("duration_sec") or 30)
-            pm = str(body.get("pacing_mode") or "fast_cut").strip().lower()
-            plan = (PACING_MODES.get(pm) or PACING_MODES["fast_cut"])["plans"].get(str(dur), {"acts": 6, "beats_per_act": 1})
+            pm = str(body.get("pacing_mode") or "narrative").strip().lower()
+            plan = (PACING_MODES.get(pm) or PACING_MODES["narrative"])["plans"].get(str(dur), {"acts": 2, "beats_per_act": 4})
             actual_num_acts = int(body.get("num_acts") or plan["acts"])
             actual_beats_per_act = int(body.get("beats_per_act") or plan["beats_per_act"])
         except (ValueError, TypeError) as exc:
@@ -838,8 +939,8 @@ def create_app(
         body = payload if isinstance(payload, dict) else {}
         try:
             dur = int(body.get("duration_sec") or 30)
-            pm = str(body.get("pacing_mode") or "fast_cut").strip().lower()
-            plan = (PACING_MODES.get(pm) or PACING_MODES["fast_cut"])["plans"].get(str(dur), {"acts": 6, "beats_per_act": 1})
+            pm = str(body.get("pacing_mode") or "narrative").strip().lower()
+            plan = (PACING_MODES.get(pm) or PACING_MODES["narrative"])["plans"].get(str(dur), {"acts": 2, "beats_per_act": 4})
             res = import_byo_chat_json(
                 str(body.get("raw_text") or ""),
                 num_acts=int(body.get("num_acts") or plan["acts"]),
@@ -940,7 +1041,7 @@ def create_app(
         ref_image: Optional[UploadFile] = File(default=None),
         multi_ref_mode: str = Form(default="chain"),
         duration_sec: int = Form(default=15),
-        pacing_mode: str = Form(default="fast_cut"),
+        pacing_mode: str = Form(default="narrative"),
         compute_mode: str = Form(default="free"),
         user_hint: str = Form(default=""),
         vision_backend: str = Form(default="cpu_3b"),
@@ -1351,6 +1452,10 @@ def create_app(
         remix_staging_id: str = Form(default=""),
         multi_ref_mode: str = Form(default="chain"),
         multi_ref_aspect: str = Form(default="auto"),
+        first_block_cache_threshold: Optional[str] = Form(default=None),
+        h3_reference_compression: Optional[str] = Form(default=None),
+        use_32b_te: Optional[str] = Form(default=None),
+        lock_single_model: Optional[str] = Form(default=None),
         ref_image: Optional[UploadFile] = File(default=None),
         ref_images: Optional[List[UploadFile]] = File(default=None),
         bgm_audio: Optional[UploadFile] = File(default=None),
@@ -1419,6 +1524,38 @@ def create_app(
             else:
                 remix_tuples.append(None)
 
+        def _parse_opt_float(raw: Optional[str], field_name: str) -> Optional[float]:
+            s = str(raw or "").strip().lower()
+            if not s or s in {"auto", "none", "null"}:
+                return None
+            try:
+                return float(s)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"{field_name} 必须是合法数字") from exc
+
+        def _parse_opt_bool(raw: Optional[str]) -> Optional[bool]:
+            s = str(raw or "").strip().lower()
+            if not s or s in {"auto", "none", "null"}:
+                return None
+            if s in {"true", "1", "yes", "on"}:
+                return True
+            if s in {"false", "0", "no", "off"}:
+                return False
+            return None
+
+        def _parse_opt_ref_comp(raw: Optional[str]) -> Optional[str]:
+            s = str(raw or "").strip().lower()
+            if not s or s in {"auto", "none", "null"}:
+                return None
+            if s not in {"off", "on", "strong"}:
+                raise HTTPException(status_code=400, detail="h3_reference_compression 仅支持 off / on / strong")
+            return s
+
+        fbc_opt = _parse_opt_float(first_block_cache_threshold, "first_block_cache_threshold")
+        ref_comp_opt = _parse_opt_ref_comp(h3_reference_compression)
+        use_32b_te_opt = _parse_opt_bool(use_32b_te)
+        lock_single_opt = _parse_opt_bool(lock_single_model)
+
         try:
             job = await asyncio.to_thread(
                 job_mgr.create_and_start_job,
@@ -1462,6 +1599,10 @@ def create_app(
                 job_type=job_type,
                 remix_staging_id=remix_staging_id,
                 remix_frames=remix_tuples if job_type.strip().lower() == "remix" else None,
+                first_block_cache_threshold=fbc_opt,
+                h3_reference_compression=ref_comp_opt,
+                use_32b_te=use_32b_te_opt,
+                lock_single_model=lock_single_opt,
             )
             _persist_drive_prefs(
                 enabled=bool(drive_cache),

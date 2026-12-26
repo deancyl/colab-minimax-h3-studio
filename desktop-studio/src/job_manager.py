@@ -583,6 +583,10 @@ class H3JobManager(
         compute_mode: Optional[str] = None,
         source_hybrid_job_id: str = "",
         gpu_type: str = "",
+        first_block_cache_threshold: Optional[float] = None,
+        h3_reference_compression: Optional[str] = None,
+        use_32b_te: Optional[bool] = None,
+        lock_single_model: Optional[bool] = None,
         auto_start: bool = True,
     ) -> Dict[str, Any]:
         cm_raw = (compute_mode or "").strip().lower()
@@ -881,6 +885,17 @@ class H3JobManager(
         else:
             _resolved_preset_label = str(_preset_cfg["label"])
 
+        fbc_clean: Optional[float] = None
+        if first_block_cache_threshold is not None:
+            fbc_clean = float(first_block_cache_threshold)
+        ref_comp_clean: Optional[str] = None
+        if h3_reference_compression is not None:
+            rc_val = str(h3_reference_compression).strip().lower()
+            if rc_val in {"off", "on", "strong"}:
+                ref_comp_clean = rc_val
+        use_32b_te_clean: Optional[bool] = None if use_32b_te is None else bool(use_32b_te)
+        lock_single_clean: Optional[bool] = None if lock_single_model is None else bool(lock_single_model)
+
         job: Dict[str, Any] = {
             "job_id": job_id,
             "job_type": job_type_clean,
@@ -934,6 +949,10 @@ class H3JobManager(
             "audition_mode": "t2i" if str(audition_mode or "").strip().lower() == "t2i" else "video_5s",
             "audition_candidates": max(1, min(4, int(audition_candidates or 4))),
             "use_storyboard": bool(use_storyboard),
+            "first_block_cache_threshold": fbc_clean,
+            "h3_reference_compression": ref_comp_clean,
+            "use_32b_te": use_32b_te_clean,
+            "lock_single_model": lock_single_clean,
             "storyboard": {"keyframes": [], "confirmed": False},
             "live_preview_frames": [],
             "auto_preview": bool(auto_preview),

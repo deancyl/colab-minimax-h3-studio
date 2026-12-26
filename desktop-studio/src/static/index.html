@@ -71,44 +71,45 @@
   <div id="simpleConfigBar" class="simple-config-bar" role="region" aria-label="当前算力与画质摘要">
     <div class="simple-config-left">
       <span id="simpleConfigSummary" class="simple-config-summary">Free 零成本 · 15s · 均衡画质 · 网盘缓存开</span>
+      <span id="simpleEtaHint" class="pill nowrap-pill" title="当前配置预计耗时与 CCU 预估">预计计算中...</span>
       <button type="button" class="info-i-btn" data-info-title="算力与画质配置" data-info-body="显示当前生效的算力模式、视频时长、画质档位与 5TB 网盘缓存。|点击右侧「配置」可随时展开修改账号、时长、画质或预热缓存。">i</button>
     </div>
     <button type="button" id="btnToggleSimpleConfig" class="btn xs" aria-expanded="false">配置</button>
   </div>
 
   <section id="quickScenarioCards" class="quick-scenario-bar" aria-label="傻瓜最优场景预设">
-    <button type="button" class="scenario-card is-active" data-scenario="free_fast">
+    <button type="button" class="scenario-card is-active" data-scenario="free_fast" title="使用免费 T4 显卡与 FL2VA-14B 单模型锁定">
       <div class="scenario-head">
         <span class="scenario-title">⚡ 免费极速试拍</span>
-        <span class="scenario-cost">0 CCU</span>
+        <span class="scenario-cost">免费</span>
       </div>
-      <div class="scenario-desc">15s 快速验证构图与动作 · 完片自动释放</div>
+      <div class="scenario-desc">15s 快速看构图与动作 · 完片自动释放</div>
       <div class="scenario-badges">
-        <span class="sc-badge">Free T4</span>
-        <span class="sc-badge">锁单模型 FL2VA-14B</span>
+        <span class="sc-badge">免费显卡</span>
+        <span class="sc-badge">15 秒试拍</span>
       </div>
     </button>
-    <button type="button" class="scenario-card" data-scenario="free_story">
+    <button type="button" class="scenario-card" data-scenario="free_story" title="使用免费 T4 显卡多号接力与 5TB 云端网盘断点续拍">
       <div class="scenario-head">
         <span class="scenario-title">🎬 免费连贯长片</span>
-        <span class="scenario-cost">0 CCU</span>
+        <span class="scenario-cost">免费</span>
       </div>
-      <div class="scenario-desc">60s 多幕连贯成片 · 多号接力与网盘断点续拍</div>
+      <div class="scenario-desc">60s 多幕连贯成片 · 支持断线续拍</div>
       <div class="scenario-badges">
-        <span class="sc-badge">Free T4</span>
-        <span class="sc-badge">Drive 缓存开</span>
-        <span class="sc-badge">60s 长片</span>
+        <span class="sc-badge">免费显卡</span>
+        <span class="sc-badge">云端缓存开</span>
+        <span class="sc-badge">60 秒长片</span>
       </div>
     </button>
-    <button type="button" class="scenario-card" data-scenario="pro_cinema">
+    <button type="button" class="scenario-card" data-scenario="pro_cinema" title="默认使用 Pro L4 24GB；切 A100/H100 可获原生 720p 无损 18 步终稿">
       <div class="scenario-head">
         <span class="scenario-title">🏆 Pro 电影终稿</span>
         <span class="scenario-cost">Pro 止损</span>
       </div>
-      <div class="scenario-desc">高画质 20B 终稿 · 3 分钟热机续拍后自动止费</div>
+      <div class="scenario-desc">L4 720p 高清 / A100 旗舰终稿 · 完片止费</div>
       <div class="scenario-badges">
         <span class="sc-badge pro">L4 / A100</span>
-        <span class="sc-badge pro">高画质</span>
+        <span class="sc-badge pro">高清终稿</span>
         <span class="sc-badge pro">热机宽限</span>
       </div>
     </button>
@@ -422,18 +423,18 @@
                     <button type="button" class="btn xs quick-dur-btn" data-quick-dur="30">30s</button>
                     <button type="button" class="btn xs quick-dur-btn" data-quick-dur="60">60s</button>
                   </div>
-                  <button type="button" id="btnToggleAiDrawer" class="btn xs">AI 帮写 / 优化</button>
+                  <button type="button" id="btnToggleAiDrawer" class="btn xs" aria-expanded="false">🧠 展开 AI 帮写</button>
                 </div>
               </div>
 
-              <div id="scenarioCards" class="scenario-cards compact-scenarios" role="group" aria-label="选择拍片节奏">
-                <button type="button" class="scenario-card active" data-scenario="drama_fast">
-                  <span class="sc-title">快切短剧 · 5s/镜</span>
-                  <span class="sc-desc">多镜尾帧接力 · 推荐防冻结</span>
+              <div id="scenarioCards" class="scenario-cards compact-scenarios rhythm-cards" role="group" aria-label="选择拍片节奏">
+                <button type="button" class="scenario-card active" data-scenario="drama_fast" title="快切节奏（5s/镜），动作更稳防冻结">
+                  <span class="sc-title">快切短剧 · 每镜 5 秒</span>
+                  <span class="sc-desc">多镜衔接 · 动作更稳推荐</span>
                 </button>
-                <button type="button" class="scenario-card" data-scenario="continuous">
-                  <span class="sc-title">连贯长镜 · 15s/幕</span>
-                  <span class="sc-desc">4拍滑窗衔接 · 一镜到底</span>
+                <button type="button" class="scenario-card" data-scenario="continuous" title="连续叙事节奏（15s/幕 · 4 拍滑窗）">
+                  <span class="sc-title">连贯长镜 · 每幕 15 秒</span>
+                  <span class="sc-desc">分段推进 · 一镜到底</span>
                 </button>
               </div>
 
@@ -685,7 +686,15 @@
                   <input type="checkbox" id="simpleAutoFinishCheck" checked>
                   <span><strong>全自动出片</strong>（自动定妆并连拍全片，完成后释放显卡）</span>
                 </label>
-                <button type="button" class="info-i-btn" data-info-title="全自动出片 vs 先拍样片" data-info-body="勾选全自动：自动挑最清晰定妆照并直接连拍全片，拍完自动释放云端显卡。|取消勾选：先生成定妆照/5s 样片暂停等你确认，满意后再拍全片。|多图直出模式下会自动跳过定妆直接连拍。">i</button>
+                <div class="simple-wait-wrap">
+                  <label for="simpleWaitPolicySelect" class="visually-hidden">抢卡等待策略</label>
+                  <select id="simpleWaitPolicySelect" class="btn xs" title="遇云端显卡暂满时的等待策略（与专业模式同步）">
+                    <option value="balanced_15m" selected>守卡 15m（默认）</option>
+                    <option value="fast_3m">快速重试 3m</option>
+                    <option value="persistent">死磕挂机（不限）</option>
+                  </select>
+                  <button type="button" class="info-i-btn" data-info-title="全自动出片与守卡策略" data-info-body="全自动出片：自动挑最清晰定妆照并直接连拍全片，拍完自动释放云端显卡。|等待策略独立可控：默认「守卡 15m」避免无感长时挂机；如需夜间蹲卡可手动切「死磕挂机」。|多图直出模式下会自动跳过定妆直接连拍。">i</button>
+                </div>
               </div>
 
               <div class="form-actions">
@@ -1019,14 +1028,37 @@
     </div>
   </dialog>
 
+  <dialog id="byoJsonDialog" aria-labelledby="byoJsonDialogTitle" closedby="closerequest">
+    <h1 id="byoJsonDialogTitle" style="margin-top:0;font-size:1.05rem;">📥 导入外部 AI 分镜 JSON</h1>
+    <p class="hint" style="margin-top:4px;">请粘贴网页 AI 返回的分镜 JSON（支持包含 <code>```json</code> 代码块），确认后将自动校验并回填剧本。</p>
+    <div class="field">
+      <label for="byoJsonTextarea" class="visually-hidden">分镜 JSON 文本</label>
+      <textarea id="byoJsonTextarea" rows="10" placeholder='{"scene_lock": "...", "acts": ["...", "..."], "soundscape": "..."}'></textarea>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="btnByoJsonCancel" class="btn">取消</button>
+      <button type="button" id="btnByoJsonConfirm" class="btn primary">解析并回填</button>
+    </div>
+  </dialog>
+
+  <dialog id="previewLightboxDialog" aria-label="实时预览大图" closedby="any">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+      <strong id="previewLightboxTitle">去噪实时预览大图</strong>
+      <button type="button" id="btnClosePreviewLightbox" class="btn xs">关闭</button>
+    </div>
+    <img id="previewLightboxImg" alt="实时预览放大图" style="max-width:86vw;max-height:78vh;border-radius:8px;display:block;margin:0 auto;">
+  </dialog>
+
+  <div id="h3ToastHost" class="h3-toast-host" aria-live="polite" aria-atomic="false"></div>
+
   <div id="h3InfoPopover" class="h3-info-popover" role="tooltip" hidden>
     <div id="h3InfoPopTitle" class="h3-info-pop-title"></div>
     <ul id="h3InfoPopList" class="h3-info-pop-list"></ul>
   </div>
 
-  <script src="/static/workbench_ux.js?v=17"></script>
-  <script src="/static/storyboard_grid.js?v=1"></script>
-  <script src="/static/app.js?v=40"></script>
+  <script src="/static/workbench_ux.js?v=18"></script>
+  <script src="/static/storyboard_grid.js?v=2"></script>
+  <script src="/static/app.js?v=41"></script>
 </body>
 </html>
 
